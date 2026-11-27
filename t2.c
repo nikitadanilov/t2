@@ -689,6 +689,7 @@ struct node {
         void                      *typedata;
         struct cds_list_head       free;
         struct radixmap           *radix;
+        struct node              **hint; /* Children hints, see hint_peek(). */
         lsn_t                      lsn_lo;
         lsn_t                      lsn_hi;
         uint64_t                   cookie;
@@ -869,6 +870,8 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t alloc_fresh;
         int64_t traverse;
         int64_t traverse_restart;
+        int64_t hint_hit;
+        int64_t hint_miss;
         int64_t traverse_iter;
         int64_t chain;
         int64_t cookie_miss;
@@ -3568,6 +3571,78 @@ static int traverse_complete(struct path *p, int result) {
         }
 }
 
+/*
+ * Hints map a child position in an internal node to the child's struct node, bypassing the hash table.
+ *
+ * A hint is never trusted: it is used only if the node it points to has the address read from the parent and has not
+ * heard the banshee. This is safe because struct node memory is type-stable (nodes are recycled through the pool and
+ * freed only by pool_clean()), so a stale hint still points to some struct node. A node seen live under rcu cannot be
+ * recycled before rcu_unlock(). A node seen in the middle of recycling has NULL ntype (see free_get()), which sends
+ * traverse() to get(). Hints are stored without locks or sequence increments, because they do not change the meaning
+ * of the node. Arrays are indexed by position modulo their size, so collisions merely miss.
+ */
+enum { HINT_SHIFT = 4 }; /* One hint per 16 bytes of node: more than the fan-out. */
+
+#if defined(__x86_64__) || defined(__i386__)
+#define HINT_FENCE() BARRIER() /* Loads are not reordered with other loads. */
+#else
+#define HINT_FENCE() read_fence()
+#endif
+
+static int32_t hint_mask(const struct node *n) {
+        return (taddr_ssize(n->addr) >> HINT_SHIFT) - 1;
+}
+
+static struct node **hint_install(struct node *n) {
+        struct node **hint = mem_alloc(sizeof hint[0] * (hint_mask(n) + 1));
+        struct node **old  = NULL;
+        if (hint != NULL && !__atomic_compare_exchange_n(&n->hint, &old, hint, false, __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) {
+                mem_free(hint); /* Lost the race. */
+                hint = old;
+        }
+        return hint;
+}
+
+static struct node *hint_peek(struct path *p, struct t2 *mod) {
+        struct node **slot = NULL;
+        struct node  *n;
+        if (LIKELY(p->used >= 0)) {
+                struct rung  *r      = &p->rung[p->used];
+                struct node  *parent = r->page.node;
+                struct node **hint   = __atomic_load_n(&parent->hint, __ATOMIC_ACQUIRE) ?: hint_install(parent);
+                if (LIKELY(hint != NULL)) {
+                        slot = &hint[r->pos & hint_mask(parent)];
+                        n = READ_ONCE(*slot);
+                        if (LIKELY(n != NULL && READ_ONCE(n->addr) == p->next)) {
+                                HINT_FENCE();
+                                if (LIKELY((READ_ONCE(n->flags) & HEARD_BANSHEE) == 0)) {
+                                        HINT_FENCE(); /* Order flags before the ntype check in traverse(). */
+                                        __builtin_prefetch(n->data); /* As ht_lookup() does. */
+                                        CINC(hint_hit);
+                                        return n;
+                                }
+                        }
+                }
+        }
+        CINC(hint_miss);
+        n = peek(mod, p->next);
+        if (slot != NULL && n != NULL && READ_ONCE(*slot) != n) {
+                WRITE_ONCE(*slot, n);
+        }
+        return n;
+}
+
+static void hint_set(struct path *p, struct node *n) { /* Remember a node that traverse() had to get(). */
+        if (LIKELY(p->used >= 0)) {
+                struct rung  *r      = &p->rung[p->used];
+                struct node  *parent = r->page.node;
+                struct node **hint   = __atomic_load_n(&parent->hint, __ATOMIC_ACQUIRE);
+                if (LIKELY(hint != NULL)) {
+                        WRITE_ONCE(hint[r->pos & hint_mask(parent)], n);
+                }
+        }
+}
+
 static int traverse(struct path *p) {
         struct t2 *mod   = p->tree->ttype->mod;
 #define PREPARE(p, expr) TIMED(traverse_complete(p, (expr)), mod, time_prepare)
@@ -3583,7 +3658,7 @@ static int traverse(struct path *p) {
                 uint64_t     flags = 0;
                 COUNTERS_ASSERT(CVAL(rcu) == 1);
                 CINC(traverse_iter);
-                n = peek(mod, p->next);
+                n = hint_peek(p, mod);
                 if (UNLIKELY(n == NULL || rcu_dereference(n->ntype) == NULL)) {
                         rcu_leave(p, NULL);
                         n = TIMED(get(mod, p->next), mod, time_get);
@@ -3602,6 +3677,7 @@ static int traverse(struct path *p) {
                                         continue;
                                 }
                                 flags |= PINNED;
+                                hint_set(p, n);
                         }
                 } else {
                         NINC(n, traverse_hit);
@@ -5495,6 +5571,8 @@ static void counters_print(uint64_t flags) {
                 printf("alloc.fresh:         %10"PRId64"\n", GVAL(alloc_fresh));
                 printf("traverse:            %10"PRId64"\n", GVAL(traverse));
                 printf("traverse.restart:    %10"PRId64"\n", GVAL(traverse_restart));
+                printf("hint.hit:            %10"PRId64"\n", GVAL(hint_hit));
+                printf("hint.miss:           %10"PRId64"\n", GVAL(hint_miss));
                 printf("traverse.iter:       %10"PRId64"\n", GVAL(traverse_iter));
                 counter_var_print1(&GVAL(shift_moved), "shift.moved:");
                 printf("cookie.miss:         %10"PRId64"\n", GVAL(cookie_miss));
@@ -6100,8 +6178,10 @@ static struct node *free_get(struct freelist *free) {
         }
         cookie_invalidate(&n->cookie);
         n->seq   = 0;
-        n->flags = 0;
-        n->ntype = NULL;
+        /* A stale hint can reach a recycled node: once it sees cleared flags, it must see NULL ntype too. */
+        WRITE_ONCE(n->ntype, NULL);
+        write_fence();
+        WRITE_ONCE(n->flags, 0);
         if (n->radix != NULL) {
                 n->radix->prefix.len = -1;
         }
@@ -6150,6 +6230,7 @@ static void pool_clean(struct t2 *mod) {
                         }
                         NOFAIL(pthread_rwlock_destroy(&n->lock));
                         mem_free(n->radix);
+                        mem_free(n->hint);
                         mem_free(n->data);
                         mem_free(n);
                 }
