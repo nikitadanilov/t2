@@ -9862,7 +9862,9 @@ static void *file_end(struct t2_storage *storage, struct t2_io_ctx *ioctx, int32
         if (ctx == NULL) {
                 return NULL;
         }
-        result = (wait ? io_uring_wait_cqe : io_uring_peek_cqe)(&ctx->ring, &cqe);
+        do { /* A signal (e.g., from a profiler) interrupts the wait, but not the io. */
+                result = (wait ? io_uring_wait_cqe : io_uring_peek_cqe)(&ctx->ring, &cqe);
+        } while (UNLIKELY(result == -EINTR));
         if (LIKELY(result == 0)) {
                 void *arg = io_uring_cqe_get_data(cqe);
                 *nob = cqe->res;
@@ -9966,7 +9968,7 @@ static void *file_end(struct t2_storage *storage, struct t2_io_ctx *ioctx, int32
                         }
                         ASSERT(pos == ARRAY_SIZE(wait));
                         result = aio_suspend(wait, ARRAY_SIZE(wait), NULL);
-                        if (result != 0) {
+                        if (result != 0 && errno != EINTR) { /* On EINTR, re-scan the queue. */
                                 return EPTR(-errno);
                         }
                 }
