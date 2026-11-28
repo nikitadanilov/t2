@@ -654,6 +654,13 @@ struct radixmap {
         int32_t       rebuild;
 };
 
+struct heads { /* Key heads of an internal node, see heads_update(). */
+        struct rcu_head rcu;
+        int32_t         cap;
+        bool            valid;
+        uint64_t        h[];
+};
+
 enum node_flags {
         HEARD_BANSHEE = 1u << 0,
         NOCACHE       = 1u << 1,
@@ -690,6 +697,7 @@ struct node {
         struct cds_list_head       free;
         struct radixmap           *radix;
         struct node              **hint; /* Children hints, see hint_peek(). */
+        struct heads              *heads; /* Key heads, see heads_update(). */
         lsn_t                      lsn_lo;
         lsn_t                      lsn_hi;
         uint64_t                   cookie;
@@ -872,6 +880,8 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t traverse_restart;
         int64_t hint_hit;
         int64_t hint_miss;
+        int64_t heads_hit;
+        int64_t heads_miss;
         int64_t traverse_iter;
         int64_t chain;
         int64_t cookie_miss;
@@ -1122,6 +1132,7 @@ static void unlock(struct node *n, enum lock_mode mode);
 static void unlock_unsafe(struct node *n, bool unsafe);
 static void dirty(struct page *g, bool hastx);
 static void radixmap_update(struct node *n);
+static void heads_update(struct node *n);
 static struct header *nheader(const struct node *n);
 static void node_state_print(struct node *n, char state);
 static void header_print(struct node *n);
@@ -2024,6 +2035,7 @@ static void unlock(struct node *n, enum lock_mode mode) {
         } else if (mode == WRITE) {
                 node_state_print(n, 'U');
                 radixmap_update(n);
+                heads_update(n);
                 node_seq_increase_end(n);
                 NOFAIL(pthread_rwlock_unlock(&n->lock));
                 CDEC(wlock);
@@ -2035,10 +2047,12 @@ static void unlock(struct node *n, enum lock_mode mode) {
 }
 
 #define RADIX_SKIP ((uintptr_t)1) /* Tag in n->radix: skip the next radixmap_update(), see unlock_unsafe(). */
+#define HEADS_SKIP ((uintptr_t)1) /* Tag in n->heads: skip the next heads_update(), see unlock_unsafe(). */
 
 static void unlock_unsafe(struct node *n, bool unsafe) {
-        if (unsafe) { /* Suppress radixmap update of a possibly inconsistent node. Keep the map of a recycled node. */
+        if (unsafe) { /* Suppress radixmap and heads updates of a possibly inconsistent node. Keep a recycled node's. */
                 n->radix = (void *)((uintptr_t)n->radix | RADIX_SKIP);
+                n->heads = (void *)((uintptr_t)n->heads | HEADS_SKIP);
         }
         unlock(n, WRITE);
 }
@@ -2407,6 +2421,108 @@ static void radixmap_update(struct node *n) {
         }
         for (; prev < ARRAY_SIZE(m->idx); ++prev) {
                 m->idx[prev] = (struct mapel){ pidx, i - pidx };
+        }
+}
+
+/*
+ * Key heads.
+ *
+ * An internal node keeps, in memory, the head of each of its keys: the first 8 bytes of the key (padded with zeroes),
+ * read as a big-endian integer, so that comparing heads as integers orders keys as memcmp() does. odir_search()
+ * compares heads in this dense array and reads a key only when the heads are equal.
+ *
+ * Heads are not part of the node data: they are neither stored nor logged. They are built by the first write unlock
+ * after the node is loaded and are then kept up to date by odir_insert() and odir_delete(), under the node write lock
+ * (so lockless readers validate them, as other node contents, with the node sequence number). The array grows by
+ * replacement: the old array is freed after an rcu grace period. A reader indexes the array only below its cap.
+ */
+
+enum { HEADS_MIN_LEVEL = 1, HEADS_MIN_CAP = 64 };
+
+static uint64_t hhead(const void *key, int32_t klen) {
+        uint64_t head = 0;
+        memcpy(&head, key, min_32(max_32(klen, 0), SOF(head)));
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+        head = __builtin_bswap64(head);
+#endif
+        return head;
+}
+
+static void heads_free_cb(struct rcu_head *head) {
+        mem_free(COF(head, struct heads, rcu));
+}
+
+static struct heads *heads_grow(struct node *n, int32_t need, int32_t nr) { /* Replaces the array, keeping nr heads. */
+        struct heads *old = n->heads;
+        struct heads *hb;
+        int32_t       cap = HEADS_MIN_CAP;
+        while (cap < need) {
+                cap *= 2;
+        }
+        hb = mem_alloc(sizeof *hb + cap * sizeof hb->h[0]);
+        if (LIKELY(hb != NULL)) {
+                hb->cap = cap;
+                if (old != NULL && old->valid) {
+                        memcpy(hb->h, old->h, min_32(nr, old->cap) * sizeof hb->h[0]);
+                        hb->valid = true;
+                }
+                rcu_assign_pointer(n->heads, hb);
+                if (old != NULL) {
+                        call_rcu_memb(&old->rcu, &heads_free_cb);
+                }
+        }
+        return hb;
+}
+
+static void heads_build(struct node *n) {
+        int32_t       cnt = nr(n);
+        struct heads *hb  = n->heads;
+        SLOT_DEFINE(s, n);
+        if (hb == NULL || hb->cap < cnt + 1) {
+                hb = heads_grow(n, cnt + 1, 0);
+                if (UNLIKELY(hb == NULL)) {
+                        return;
+                }
+        }
+        for (int32_t i = 0; i < cnt; ++i) {
+                rec_get(&s, i);
+                buf_clip_node(s.rec.key, n);
+                hb->h[i] = hhead(s.rec.key->addr, s.rec.key->len);
+        }
+        hb->valid = true;
+}
+
+static void heads_update(struct node *n) { /* Called by unlock(n, WRITE). */
+        if (UNLIKELY((uintptr_t)n->heads & HEADS_SKIP)) { /* Skip a possibly inconsistent node, see unlock_unsafe(). */
+                n->heads = (void *)((uintptr_t)n->heads & ~HEADS_SKIP);
+                if (n->heads != NULL) {
+                        n->heads->valid = false;
+                }
+        } else if (n->ntype != NULL && n->ntype->ops == &odir_ops && level(n) >= HEADS_MIN_LEVEL && /* Used by odir_search(). */
+                   (n->heads == NULL || !n->heads->valid)) {
+                heads_build(n);
+        }
+}
+
+static void heads_insert(struct node *n, int32_t idx, int32_t nr, const void *key, int32_t klen) { /* nr: before. */
+        struct heads *hb = n->heads;
+        if (hb != NULL && hb->valid) {
+                if (UNLIKELY(nr + 1 > hb->cap)) {
+                        hb = heads_grow(n, nr + 1, nr);
+                        if (UNLIKELY(hb == NULL)) {
+                                n->heads->valid = false; /* Rebuilt by heads_update(). */
+                                return;
+                        }
+                }
+                memmove(&hb->h[idx + 1], &hb->h[idx], (nr - idx) * sizeof hb->h[0]);
+                hb->h[idx] = hhead(key, klen);
+        }
+}
+
+static void heads_delete(struct node *n, int32_t idx, int32_t nr) { /* nr: before. */
+        struct heads *hb = n->heads;
+        if (hb != NULL && hb->valid) {
+                memmove(&hb->h[idx], &hb->h[idx + 1], (nr - idx - 1) * sizeof hb->h[0]);
         }
 }
 
@@ -5575,6 +5691,8 @@ static void counters_print(uint64_t flags) {
                 printf("traverse.restart:    %10"PRId64"\n", GVAL(traverse_restart));
                 printf("hint.hit:            %10"PRId64"\n", GVAL(hint_hit));
                 printf("hint.miss:           %10"PRId64"\n", GVAL(hint_miss));
+                printf("heads.hit:           %10"PRId64"\n", GVAL(heads_hit));
+                printf("heads.miss:          %10"PRId64"\n", GVAL(heads_miss));
                 printf("traverse.iter:       %10"PRId64"\n", GVAL(traverse_iter));
                 counter_var_print1(&GVAL(shift_moved), "shift.moved:");
                 printf("cookie.miss:         %10"PRId64"\n", GVAL(cookie_miss));
@@ -6187,6 +6305,9 @@ static struct node *free_get(struct freelist *free) {
         if (n->radix != NULL) {
                 n->radix->prefix.len = -1;
         }
+        if (n->heads != NULL) {
+                n->heads->valid = false;
+        }
         return n;
 }
 
@@ -6233,6 +6354,7 @@ static void pool_clean(struct t2 *mod) {
                         NOFAIL(pthread_rwlock_destroy(&n->lock));
                         mem_free(n->radix);
                         mem_free(n->hint);
+                        mem_free(n->heads);
                         mem_free(n->data);
                         mem_free(n);
                 }
@@ -7602,6 +7724,15 @@ static bool odir_invariant(const struct node *n) {
                 printf("Wrong used %d != %d.\n", used, oh->used);
                 return false;
         }
+        if (n->heads != NULL && n->heads->valid) {
+                for (int32_t i = 0; i < oh->nr; ++i) {
+                        struct orec *rec = oat(n, i);
+                        if (i >= n->heads->cap || n->heads->h[i] != hhead(n->data + rec->off, rec->klen)) {
+                                printf("Wrong head at %d.\n", i);
+                                return false;
+                        }
+                }
+        }
         return true;
 }
 
@@ -7666,6 +7797,7 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         memcpy(n->data + end + klen, s->rec.val->addr, vlen);
         ext_merge(&cap->ext[DIR], dend - ORSIZE, nsize(n) - idx * ORSIZE);
         ext_merge(&cap->ext[VAL], end, end + klen + vlen);
+        heads_insert(n, idx, oh->nr, s->rec.key->addr, klen);
         ++oh->nr;
         oh->used += incr;
         oh->end += klen + vlen;
@@ -7697,6 +7829,7 @@ static void odir_delete(struct slot *s, struct cap *cap) {
         }
         move(n->data, dend, off - ORSIZE, ORSIZE);
         ext_merge(&cap->ext[DIR], dend + ORSIZE, off);
+        heads_delete(n, idx, oh->nr);
         --oheader(n)->nr;
         ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
         update_utmost(n, onr(n), idx);
@@ -7760,6 +7893,18 @@ static int okeycmp(struct node *n, int32_t idx, int32_t prefix, void *key, int32
         return mcmp(n->data + koff, ksize, key + prefix, klen - prefix);
 }
 
+static int okeycmph(struct node *n, const struct heads *hb, int32_t idx, uint64_t head, int32_t prefix, void *key, int32_t klen, uint32_t mask) {
+        if (hb != NULL && LIKELY((uint32_t)idx < (uint32_t)hb->cap)) { /* Compare heads, see heads_update(). */
+                uint64_t h = READ_ONCE(hb->h[idx]);
+                if (LIKELY(h != head)) {
+                        CINC(heads_hit);
+                        return h < head ? -1 : +1;
+                }
+        }
+        CINC(heads_miss);
+        return okeycmp(n, idx, prefix, key, klen, mask);
+}
+
 static bool odir_search(struct node *n, struct path *p, struct slot *out) {
         struct t2_rec  *rec   = p->rec;
         bool            found = false;
@@ -7771,9 +7916,16 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
         int32_t         plen  = 0;
         int32_t         nr    = onr(n);
         int             delta = nr + 1;
+        struct heads   *hb    = (void *)((uintptr_t)rcu_dereference(n->heads) & ~HEADS_SKIP);
+        uint64_t        head  = 0;
         int32_t         span;
         ASSERT((nsize(n) & mask) == 0);
         ASSERT(((uint64_t)n->data & mask) == 0);
+        if (hb != NULL && READ_ONCE(hb->valid)) {
+                head = hhead(kaddr, klen);
+        } else {
+                hb = NULL;
+        }
         if (UNLIKELY(nr == 0)) {
                 goto here;
         } else if (LIKELY(n->radix != NULL && n->radix->prefix.len != -1)) {
@@ -7790,7 +7942,7 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                 if (UNLIKELY(l < 0)) {
                         goto here;
                 }
-                cmp = okeycmp(n, l, plen, kaddr, klen, mask);
+                cmp = okeycmph(n, hb, l, head, plen, kaddr, klen, mask);
                 if (cmp > 0) {
                         l--;
                 } else if (cmp == 0) {
@@ -7802,17 +7954,17 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
         }
         node_counters(n, p, &out->rec, odir_free(n), nr, l, delta);
         span = 1 << ilog2(delta);
-        if (span != delta && okeycmp(n, l + span, plen, kaddr, klen, mask) <= 0) {
+        if (span != delta && okeycmph(n, hb, l + span, head, plen, kaddr, klen, mask) <= 0) {
                 l += delta - span;
         }
 #define RANGE(x, prefetchp)                                                  \
         case 1 << (x):                                                       \
                 span >>= 1;                                                  \
                 if (prefetchp) {                                             \
-                        __builtin_prefetch(oat(n, l + span + (span >> 1)));  \
-                        __builtin_prefetch(oat(n, l + span - (span >> 1)));  \
+                        __builtin_prefetch(hb != NULL ? (void *)&hb->h[l + span + (span >> 1)] : (void *)oat(n, l + span + (span >> 1))); \
+                        __builtin_prefetch(hb != NULL ? (void *)&hb->h[l + span - (span >> 1)] : (void *)oat(n, l + span - (span >> 1))); \
                 }                                                            \
-                cmp = okeycmp(n, l + span, plen, kaddr, klen, mask);         \
+                cmp = okeycmph(n, hb, l + span, head, plen, kaddr, klen, mask); \
                 if (cmp <= 0) {                                              \
                         l += span;                                           \
                         if (cmp == 0) {                                      \
