@@ -439,7 +439,8 @@ enum {
 };
 
 struct maxwell_data {
-        alignas(MAX_CACHELINE) _Atomic(uint32_t) pos;
+        alignas(MAX_CACHELINE) _Atomic(uint32_t) cursor; /* Next hash table bucket to scan, see scan(). */
+        alignas(MAX_CACHELINE) _Atomic(uint32_t) pos;    /* Next slot in window[]. */
         uint32_t                                 window[1 << WINDOW_SHIFT];
         uint32_t                                 crittemp;
         uint32_t                                 critfrac;
@@ -5079,7 +5080,7 @@ static void scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, in
 }
 
 static void scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac) {
-        uint32_t pos = atomic_fetch_add(&mod->cache.md.pos, nr) & MASK(mod->ht.shift);
+        uint32_t pos = atomic_fetch_add(&mod->cache.md.cursor, nr) & MASK(mod->ht.shift);
         CINC(scan);
         rcu_lock();
         while (nr-- > 0) {
