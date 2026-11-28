@@ -96,6 +96,7 @@ struct bphase {
         bool shutdown;
         uint64_t begin;
         uint64_t last;
+        uint64_t end;
 #if defined(__cplusplus)
         uint64_t __undef;
 #else

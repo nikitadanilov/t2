@@ -641,6 +641,7 @@ static void bphase(struct bphase *ph, int i) {
                         pthread_join(ph->group[i].thread.rt[j].self, NULL);
                 }
         }
+        ph->end = now();
         blog(BINFO, "    Phase %2i done.\n", i);
         if (counters_level > 0 && kvt == T2) {
                 t2_stats_print(mod, stats_flags);
@@ -664,7 +665,7 @@ static const char *bot_name[] = {
 
 static void bphase_report(struct bphase *ph, bool final) {
         int lev = final ? BRESULTS : BPROGRESS;
-        uint64_t duration = now() - (final ? ph->begin : ph->last);
+        uint64_t duration = final ? ph->end - ph->begin : now() - ph->last; /* Final reports are printed after all phases. */
         for (int i = 0; i < ph->nr; ++i) {
                 struct bthread *bt = &ph->group[i].thread;
                 uint64_t total = REDUCE(i, bt->nr, 0ULL, + bt->choice[i].option.var.nr);
