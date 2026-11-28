@@ -444,6 +444,7 @@ enum {
 static int ht_shift = 20;
 static int cache_shift = 22;
 static int ioc_shift = 22;
+static int min_radix_level = 0; /* 0: t2 default. */
 static int counters_level = 0;
 static int shift_internal = 9;
 static int shift_twig     = 9;
@@ -748,6 +749,7 @@ static void t_mount(struct benchmark *b) {
                                 .hshift  = ht_shift,
                                 .cshift  = cache_shift,
                                 .ishift  = ioc_shift,
+                                .min_radix_level = min_radix_level,
                                 .ttypes  = ttypes,
                                 .ntypes  = ntypes,
                                 .make    = (wal_flags & MAKE)
@@ -1216,7 +1218,7 @@ int main(int argc, char **argv) {
 #if USE_MAP
         kv[MAP] = mapkv;
 #endif
-        while ((ch = getopt(argc, argv, "vr:f:t:Tn:N:h:i:ck:I:C:KMF:p")) != -1) {
+        while ((ch = getopt(argc, argv, "vr:f:t:Tn:N:h:i:ck:I:C:KMF:pR:")) != -1) {
                 switch (ch) {
                 case 'v':
                         blog_level++;
@@ -1278,6 +1280,9 @@ int main(int argc, char **argv) {
                         break;
                 case 'p':
                         wal_flags |= FILL;
+                        break;
+                case 'R':
+                        min_radix_level = atoi(optarg);
                         break;
                 case 'F':
                         stats_flags = t2_stats_flags_parse(optarg);
