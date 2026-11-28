@@ -2034,12 +2034,11 @@ static void unlock(struct node *n, enum lock_mode mode) {
         }
 }
 
-#define RADIX_SKIP ((void *)1)
+#define RADIX_SKIP ((uintptr_t)1) /* Tag in n->radix: skip the next radixmap_update(), see unlock_unsafe(). */
 
 static void unlock_unsafe(struct node *n, bool unsafe) {
-        if (unsafe) {
-                ASSERT(n->radix == NULL);
-                n->radix = RADIX_SKIP; /* Suppress radixmap update of a possibly inconsistent node. */
+        if (unsafe) { /* Suppress radixmap update of a possibly inconsistent node. Keep the map of a recycled node. */
+                n->radix = (void *)((uintptr_t)n->radix | RADIX_SKIP);
         }
         unlock(n, WRITE);
 }
@@ -2350,8 +2349,11 @@ static void radixmap_update(struct node *n) {
         int32_t          pidx = -1;
         int32_t          plen;
         SLOT_DEFINE(s, n);
-        if (UNLIKELY(n->radix == RADIX_SKIP)) { /* Skip updates during recovery or read. */
-                n->radix = NULL;
+        if (UNLIKELY((uintptr_t)n->radix & RADIX_SKIP)) { /* Skip updates during recovery or read. */
+                n->radix = (void *)((uintptr_t)n->radix & ~RADIX_SKIP);
+                if (n->radix != NULL) {
+                        n->radix->prefix.len = -1; /* Stale: ignored by searches, rebuilt by the next update. */
+                }
                 return;
         }
         if (level(n) < n->mod->min_radix_level) {
