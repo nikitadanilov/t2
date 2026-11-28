@@ -529,7 +529,7 @@ static void *bworker(void *arg) {
                                 .tv_nsec = (brnd(seed + 1) % opt->delay) * 1000
                         };
                         start = now();
-                        NOFAIL(nanosleep(&sleep, NULL));
+                        (void)nanosleep(&sleep, NULL); /* EINTR (e.g., from a profiler) only shortens the sleep. */
                 } else if (opt->opt == BREMOUNT) {
                         start = now();
                         kv[kvt].umount(b);
@@ -603,7 +603,7 @@ static void *breport_thread(void *arg) {
                 .tv_nsec = 1000000000.0 * (report_interval - (int)report_interval)
         };
         while (!ph->shutdown) {
-                NOFAIL(nanosleep(&sleep, NULL));
+                (void)nanosleep(&sleep, NULL); /* EINTR (e.g., from a profiler) only shortens the interval. */
                 bphase_report(ph, false);
                 if (counters_level > 1 && kvt == T2) {
                         t2_stats_print(mod, stats_flags);
