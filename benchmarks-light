@@ -1,0 +1,153 @@
+#!/usr/bin/env bash
+
+# Copyright 2024--2026 Nikita Danilov <danilov@gmail.com>
+# See https://github.com/nikitadanilov/t2/blob/master/LICENCE for licencing information.
+
+# A light version of ./benchmarks: the same backends and the same configuration, smaller data and fewer points, so
+# that it completes in about 10--15 minutes.
+#
+# - Inserts, lookups (1, 4, 16, 64 threads), cursor operations and deletes run in one bn process per backend, on one
+#   store of 5M records. Hence lookups, cursor operations and deletes see a warm cache (./benchmarks drops caches
+#   before each lookup run). A cursor operation iterates over up to 1000 records; its rate is in operations per second.
+# - Parallel random inserts: 2M records, 1, 16 and 64 threads, a fresh store each.
+# - Each point is the mean of 2 runs (error bars show the standard deviation).
+# - Sequential inserts and key-value sizes of ./benchmarks are not included.
+#
+# Build bn with the backends first, for example: ./build -x -f -B bftree -B rocksdb -B map
+
+set -o pipefail
+
+hash=$(git rev-parse HEAD)
+now=$(date +%Y-%m-%d-%H-%M)
+dir=$now-$hash-light
+mkdir $dir
+
+echo "Light benchmarking $hash at $now."
+
+c='-C24 -h24 -I26 -n9 -t14 -N14 -T -p -r 0.1'
+prepare='rm -fr pages/* log/* lmdb testdb'
+clean='sudo sh -c "echo 3 > /proc/sys/vm/drop_caches"'
+nr=2
+N=5000000
+N_RND=2000000
+threads="1 4 16 64"
+threads_rnd="1 16 64"
+versions="bftree rocksdb t2"
+export BFTREE_BN_LIB=${BFTREE_BN_LIB:-$PWD/libbftree_bn.so}
+results=$dir/results.txt
+
+run() { # LABEL VERSION RUN WORKLOAD: one bn run on a fresh store; appends "LABEL VERSION RUN <bn final report>".
+        local label=$1 version=$2 r=$3 workload=$4 out
+        eval $prepare
+        eval $clean
+        out=$(./bn $c -k$version -f "$workload" 2>&1 | grep '^ + ')
+        if [ $? != 0 ] || [ -z "$out" ] ;then
+                echo "        $label $version run $r failed."
+                return
+        fi
+        echo "$out" | sed "s/^/$label $version $r /" >> $results
+}
+
+suite() { # VERSION: the workload of the suite run.
+        local w="100*$((N/100))*100:insert\$rec8-16/seq10-20" t
+        for t in $threads ;do
+                w="$w;$t*$((N/t))*100:lookup\$rec8-16/20"
+        done
+        # bf-tree cursors run at a few operations per second: give it fewer, as only the rate is reported.
+        w="$w;16*$([ $1 = bftree ] && echo 10 || echo $((N/16/1000)))*100:next\$rec8-16/1000"
+        echo "$w;16*$((N/16))*100:delete\$rec8-16"
+}
+echo "    5M inserts, lookups, cursor operations, deletes."
+for r in $(seq $nr) ;do
+        for v in $versions ;do
+                run suite $v $r "$(suite $v)"
+        done
+        run suite map $r "100*$((N/100))*100:insert\$rec8-16/seq10-20" # As in ./benchmarks: map only for inserts.
+done
+
+echo "    2M parallel random inserts."
+for r in $(seq $nr) ;do
+        for t in $threads_rnd ;do
+                for v in $versions ;do
+                        run rnd$t $v $r "$t*$((N_RND/t))*100:insert\$rnd4-4/seq0-20"
+                done
+        done
+done
+
+/usr/bin/python3 - "$results" "$dir" "$threads" "$threads_rnd" <<'EOF'
+import sys, collections
+import numpy as np
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+sys.path.insert(0, '.')
+import experiment
+
+results, dir = sys.argv[1], sys.argv[2]
+threads, threads_rnd = sys.argv[3].split(), sys.argv[4].split()
+rate = collections.defaultdict(list)            # (label, version, phase) -> [op/wsec, one per run]
+for line in open(results):
+    f = line.split()                            # label version run + phase group choice op: ops: N (P%) ... op/wsec: W ...
+    rate[(f[0], f[1], int(f[4]))].append(float(f[f.index('op/wsec:') + 1]))
+
+def stat(key):
+    v = rate.get(key)
+    return (np.mean(v), np.std(v)) if v else (np.nan, np.nan)
+
+versions = sorted({k[1] for k in rate if k[0] == 'suite'}, key=lambda v: ['bftree', 'rocksdb', 't2', 'map'].index(v) if v in ['bftree', 'rocksdb', 't2', 'map'] else 9)
+colours = experiment.assign_colors_to_versions(versions)
+
+# Lookups: phases 1..len(threads) of the suite.
+res = {}
+for v in versions:
+    if v == 'map':
+        continue
+    s = [stat(('suite', v, 1 + i)) for i in range(len(threads))]
+    res[v] = {'means': [x[0] for x in s], 'std_devs': [x[1] for x in s]}
+experiment.plot_results_2d(threads, res, f'{dir}/lookup-5M.png', 'Threads', 'Cumulative lookups per second', '5M lookups (warm)')
+
+# Random inserts.
+res = {}
+for v in versions:
+    if v == 'map':
+        continue
+    s = [stat((f'rnd{t}', v, 0)) for t in threads_rnd]
+    res[v] = {'means': [x[0] for x in s], 'std_devs': [x[1] for x in s]}
+experiment.plot_results_2d(threads_rnd, res, f'{dir}/insert-rnd.png', 'Threads', 'Cumulative inserts per second', '2M parallel inserts, random 4-byte keys, 10-byte values')
+
+# Single-point operations: inserts (100 threads), cursor iterations and deletes (16 threads).
+ops = [('5M inserts, 100 threads', 0), ('cursor operations (up to 1000\nrecords each), 16 threads', 1 + len(threads)), ('5M deletes, 16 threads', 2 + len(threads))]
+x = np.arange(len(ops))
+width = 0.8 / len(versions)
+plt.figure(figsize=(9, 5))
+for i, v in enumerate(versions):
+    s = [stat(('suite', v, ph)) for _, ph in ops]
+    plt.bar(x + i * width - 0.4 + width / 2, [m for m, _ in s], width, yerr=[d for _, d in s], label=v, color=colours[v], capsize=3)
+plt.xticks(x, [o for o, _ in ops])
+plt.ylabel('Operations per second (log scale)')
+plt.yscale('log')
+plt.title('Inserts, cursor operations and deletes (5M records)')
+plt.legend()
+plt.grid(True, axis='y')
+plt.tight_layout()
+plt.savefig(f'{dir}/operations-5M.png')
+plt.close()
+
+# Text summary.
+rows = [('insert@100', 'suite', 0)] + [(f'lookup@{t}', 'suite', 1 + i) for i, t in enumerate(threads)] + \
+       [('next@16', 'suite', 1 + len(threads)), ('delete@16', 'suite', 2 + len(threads))] + \
+       [(f'rnd-insert@{t}', f'rnd{t}', 0) for t in threads_rnd]
+with open(f'{dir}/summary.txt', 'w') as out:
+    line = '+' + '-' * 16 + ''.join('+' + '-' * 21 for _ in versions) + '+'
+    out.write(line + '\n|' + ' %-14s ' % 'ops/s (+/-)' + ''.join('| %-19s ' % v for v in versions) + '|\n' + line + '\n')
+    for name, label, ph in rows:
+        cells = ''
+        for v in versions:
+            m, d = stat((label, v, ph))
+            cells += '| %19s ' % ('-' if np.isnan(m) else '%.0f +/- %.0f' % (m, d))
+        out.write('| %-14s %s|\n' % (name, cells))
+    out.write(line + '\n')
+print(open(f'{dir}/summary.txt').read())
+EOF
+
+echo "Done in $dir"
