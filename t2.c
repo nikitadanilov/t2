@@ -11401,7 +11401,8 @@ static void delete_ut() {
  *     - the keys of a node are sorted;
  *     - the keys of a sub-tree are within the bounds that its separators set: not less than the separator of the
  *       sub-tree and less than the separator of the next sub-tree (the key of the first record of an internal node is
- *       not a separator).
+ *       not a separator);
+ *     - valid key heads (see heads_update()) match the keys.
  *
  * Return the number of records in the leaves.
  */
@@ -11420,14 +11421,20 @@ static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const stru
         if (EISERR(n)) {
                 IMMANENTISE("Tree check: cannot get %"PRIx64": %i.", addr, ERRCODE(n));
         }
+        struct heads *hb;
         SLOT_DEFINE(s, n);
         TREE_CHECK(n, lev < 0 || level(n) == lev);
         TREE_CHECK(n, nr(n) > 0 || (is_leaf(n) && only));
+        hb = (void *)((uintptr_t)n->heads & ~HEADS_SKIP);
+        if (hb != NULL && !hb->valid) {
+                hb = NULL;
+        }
         for (int32_t i = 0; i < nr(n); ++i) {
                 struct t2_buf key;
                 rec_get(&s, i);
                 key = *s.rec.key;
                 TREE_CHECK(n, i == 0 || buf_cmp(&prev, &key) < 0);
+                TREE_CHECK(n, hb == NULL || (i < hb->cap && hb->h[i] == hhead(key.addr, key.len)));
                 if (i > 0 || is_leaf(n)) {
                         TREE_CHECK(n, lo == NULL || buf_cmp(lo, &key) <= 0);
                         TREE_CHECK(n, hi == NULL || buf_cmp(&key, hi) < 0);
