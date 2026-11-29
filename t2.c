@@ -11996,6 +11996,218 @@ static void node_format_ut() {
         utestdone();
 }
 
+/*
+ * Cursors: check that iterations in both directions, from present and absent keys, from before the first and after
+ * the last key, return exactly the records of a model in order, with their values, also after deletes that empty and
+ * remove leaves; that a call-back can stop an iteration or fail it; and that a key longer than the cursor buffer fails
+ * the iteration with -ENAMETOOLONG.
+ */
+enum {
+        CU_N     = 20000,  /* Keys 0, 2, ..., 2 * (CU_N - 1). */
+        CU_SCANS = 200
+};
+
+static struct {
+        uint8_t *present;
+        uint64_t prev;
+        int64_t  nr;
+        int64_t  stop;     /* Stop after this many records (-1: never). */
+        int      fail;     /* Return this after the first record (0: do not). */
+        bool     sentinel; /* The sentinel (empty key) was seen. */
+        enum t2_dir dir;
+} cu;
+
+static int cu_next(struct t2_cursor *c, const struct t2_rec *rec) {
+        uint64_t key;
+        uint64_t val;
+        if (buf_len(rec->key) == 0) { /* The sentinel: the smallest key. */
+                if (cu.dir != T2_LESS || cu.sentinel) {
+                        IMMANENTISE("Unexpected sentinel.");
+                }
+                cu.sentinel = true;
+                return +1;
+        }
+        if (buf_len(rec->key) != sizeof key || buf_len(rec->val) != sizeof val || cu.sentinel) {
+                IMMANENTISE("Wrong record: %i %i.", buf_len(rec->key), buf_len(rec->val));
+        }
+        memcpy(&key, rec->key->addr, sizeof key);
+        memcpy(&val, rec->val->addr, sizeof val);
+        key = __builtin_bswap64(key);
+        if (key >= 2 * CU_N || !cu.present[key / 2] || val != key * 3 ||
+            (cu.nr > 0 && (cu.dir == T2_MORE ? key <= cu.prev : key >= cu.prev))) {
+                IMMANENTISE("Wrong key: %"PRIu64" (val: %"PRIu64", prev: %"PRIu64").", key, val, cu.prev);
+        }
+        cu.prev = key;
+        if (++cu.nr == cu.stop) {
+                return 0;
+        }
+        return cu.fail != 0 ? cu.fail : +1;
+}
+
+static int cu_count(struct t2_cursor *c, const struct t2_rec *rec) {
+        cu.nr++;
+        return +1;
+}
+
+static void cu_long(struct t2 *mod, struct t2_tx *tx) { /* Keys longer than the cursor buffer. */
+        struct t2_tree     *t = WITH_TX(mod, tx, t2_tree_create(&ttype, tx));
+        uint64_t            key[2] = {};
+        uint64_t            kscr[2];
+        uint64_t            val = 0;
+        uint8_t             cbuf[sizeof key[0]];
+        uint8_t             sbuf[sizeof key[0]];
+        struct t2_buf       start = BUF_VAL(key[0]);
+        struct t2_cursor_op cop   = { .next = &cu_count };
+        struct t2_cursor    c     = {
+                .curkey = BUF_VAL(cbuf),
+                .scr    = BUF_VAL(sbuf),
+                .tree   = t,
+                .op     = &cop,
+                .dir    = T2_MORE
+        };
+        int                 result;
+        ASSERT(EISOK(t));
+        for (uint64_t i = 0; i < 1000; ++i) { /* More than a leaf. */
+                struct t2_buf keyb = BUF_VAL(key);
+                struct t2_buf valb = BUF_VAL(val);
+                struct t2_buf copy = BUF_VAL(kscr);
+                struct t2_rec r    = { .key = &keyb, .val = &valb, .scr = &copy };
+                key[0] = __builtin_bswap64(i);
+                UT_NOFAIL(WITH_TX(mod, tx, t2_insert(t, &r, tx)));
+        }
+        key[0] = 0;
+        cu.nr = 0;
+        t2_cursor_init(&c, &start);
+        while ((result = t2_cursor_next(&c)) > 0) {
+                ;
+        }
+        t2_cursor_fini(&c);
+        if (result != -ENAMETOOLONG || cu.nr == 0) {
+                IMMANENTISE("Long keys: %i, %"PRId64" records.", result, cu.nr);
+        }
+        t2_tree_close(t);
+}
+
+static int cu_op(struct t2 *mod, struct t2_tree *t, struct t2_tx *tx, uint64_t i, bool insert) {
+        uint64_t      key  = __builtin_bswap64(2 * i);
+        uint64_t      val  = 2 * i * 3;
+        uint64_t      kscr;
+        struct t2_buf keyb = BUF_VAL(key);
+        struct t2_buf valb = BUF_VAL(val);
+        struct t2_buf copy = BUF_VAL(kscr);
+        struct t2_rec r    = { .key = &keyb, .val = &valb, .scr = &copy };
+        int           result = insert ? WITH_TX(mod, tx, t2_insert(t, &r, tx)) : WITH_TX(mod, tx, t2_delete(t, &r, tx));
+        if (result != 0) {
+                IMMANENTISE("Cursor op failed: %i.", result);
+        }
+        cu.present[i] = insert;
+        return result;
+}
+
+static int64_t cu_expect(uint64_t from, enum t2_dir dir) { /* Number of present keys from the given one on. */
+        int64_t n = 0;
+        for (uint64_t i = 0; i < CU_N; ++i) {
+                n += cu.present[i] && (dir == T2_MORE ? 2 * i >= from : 2 * i <= from);
+        }
+        return n;
+}
+
+static int cu_scan(struct t2_tree *t, uint64_t from, enum t2_dir dir, int64_t stop, int fail) {
+        uint64_t            key  = __builtin_bswap64(from);
+        uint8_t             cbuf[sizeof key];
+        uint8_t             sbuf[sizeof key];
+        struct t2_buf       kb   = BUF_VAL(key);
+        struct t2_cursor_op cop  = { .next = &cu_next };
+        struct t2_cursor    c    = {
+                .curkey = BUF_VAL(cbuf),
+                .scr    = BUF_VAL(sbuf),
+                .tree   = t,
+                .op     = &cop,
+                .dir    = dir
+        };
+        int                 result;
+        cu.nr       = 0;
+        cu.prev     = from;
+        cu.stop     = stop;
+        cu.fail     = fail;
+        cu.sentinel = false;
+        cu.dir      = dir;
+        t2_cursor_init(&c, &kb);
+        while ((result = t2_cursor_next(&c)) > 0) {
+                ;
+        }
+        t2_cursor_fini(&c);
+        return result;
+}
+
+static void cu_check(struct t2_tree *t) {
+        for (int i = 0; i < CU_SCANS; ++i) {
+                uint64_t    from   = i == 0 ? 0 : i == 1 ? 2 * CU_N : rand() % (2 * CU_N + 2); /* Even keys are present. */
+                enum t2_dir dir    = i % 2 == 0 ? T2_MORE : T2_LESS;
+                int64_t     expect = cu_expect(from, dir);
+                int         result = cu_scan(t, from, dir, -1, 0);
+                if (result != 0 || cu.nr != expect || cu.sentinel != (dir == T2_LESS)) {
+                        IMMANENTISE("Scan from %"PRIu64" %s: %i, %"PRId64" records, expected %"PRId64".", from, dir == T2_MORE ? "up" : "down", result, cu.nr, expect);
+                }
+                if (expect > 1) { /* Stop in the middle. */
+                        int64_t stop = 1 + rand() % (expect - 1);
+                        result = cu_scan(t, from, dir, stop, 0);
+                        if (result != 0 || cu.nr != stop) {
+                                IMMANENTISE("Stopped scan: %i, %"PRId64" records, expected %"PRId64".", result, cu.nr, stop);
+                        }
+                        result = cu_scan(t, from, dir, -1, -EINVAL);
+                        if (result != -EINVAL || cu.nr != 1) {
+                                IMMANENTISE("Failed scan: %i, %"PRId64" records.", result, cu.nr);
+                        }
+                }
+        }
+}
+
+static void cursor_ut_with(struct t2 *mod, struct t2_tx *tx) {
+        struct t2_tree *t = WITH_TX(mod, tx, t2_tree_create(&ttype, tx));
+        ASSERT(EISOK(t));
+        cu.present = SAFE_ALLOC(mem_alloc(CU_N));
+        memset(cu.present, 0, CU_N);
+        utest("empty");
+        cu_check(t);
+        utest("populate");
+        for (uint64_t i = 0; i < CU_N; ++i) {
+                cu_op(mod, t, tx, (i * 7919) % CU_N, true); /* 7919 is a prime: a permutation. */
+        }
+        cu_check(t);
+        utest("holes");
+        for (uint64_t i = 0; i < CU_N; ++i) {
+                if ((i / 500) % 3 == 1 || rand() % 4 == 0) { /* Ranges that empty leaves, and random keys. */
+                        cu_op(mod, t, tx, i, false);
+                }
+        }
+        cu_check(t);
+        utest("drain");
+        for (uint64_t i = 0; i < CU_N; ++i) {
+                if (cu.present[i]) {
+                        cu_op(mod, t, tx, i, false);
+                }
+                if (i % (CU_N / 8) == 0) {
+                        cu_check(t);
+                }
+        }
+        cu_check(t);
+        utest("long");
+        cu_long(mod, tx);
+        t2_tree_close(t);
+        mem_free(cu.present);
+}
+
+static void cursor_ut() {
+        usuite("cursor");
+        utest("init");
+        struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        cursor_ut_with(mod, NULL);
+        utest("fini");
+        t2_fini(mod);
+        utestdone();
+}
+
 static long cit;
 static int cnext(struct t2_cursor *c, const struct t2_rec *rec) {
         ++cit;
@@ -13285,6 +13497,7 @@ static void ut() {
         delete_ut();
         gdelete_ut();
         next_ut();
+        cursor_ut();
         cookie_ut();
         error_ut();
         seq_ut();
