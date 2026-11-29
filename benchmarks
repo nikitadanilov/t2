@@ -59,17 +59,18 @@ cmd='o=$$((50000000/${scale}/1000)); ./bn ${constant_param} -k${version} -f "${s
     --benchmark_cmd "$clean; $cmd"
 
 echo "    Deletes."
-cmd='o=$$((50000000/${scale})); ./bn ${constant_param} -k${version} -f "${scale}*$$o*100:delete\$$rec8-16" | awk "{ print \$$14 }"'
+# Each run deletes from a freshly populated store: a store reused across runs (-M) is empty after the first run.
+cmd='o=$$((10000000/${scale})); ./bn ${constant_param} -k${version} -f "100*100000*100:insert\$$rec8-16/seq10-20;${scale}*$$o*100:delete\$$rec8-16" | grep "^ +  1 " | awk "{ print \$$14 }"'
 ./experiment.py \
-    --title '50M deletes' \
-    --constant_param "$c -r1 -M -i1" \
+    --title '10M deletes (each run populates a fresh store)' \
+    --constant_param "$c" \
     --version bftree --version rocksdb --version t2 \
     --x_label 'Threads' \
     --y_label 'Cumulative deletes per second' \
     $scale128 \
     --num_runs $nr \
-    --output_file $dir/deletes-50M.png \
-    --benchmark_cmd "$clean; $cmd"
+    --output_file $dir/deletes-10M.png \
+    --benchmark_cmd "$prepare; $clean; $cmd"
 
 echo "    Parallel random inserts."
 cmd='o=$$((10000000/${scale})); ./bn ${constant_param} -k${version} -f "${scale}*$$o*100:insert\$$rnd4-4/seq0-20" | awk "{ print \$$14 }"'
