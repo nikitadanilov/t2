@@ -3925,6 +3925,9 @@ static int cookie_node_complete(struct path *p, struct node *n) {
                         }
                 } else {
                         result = p->opt == INSERT ? -EEXIST : -ENOENT;
+                        if (!page_seq_is_valid(&rung->page)) { /* As for LOOKUP: n could change under the search. */
+                                result = -ESTALE;
+                        }
                 }
                 break;
         case NEXT:
