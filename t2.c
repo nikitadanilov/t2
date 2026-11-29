@@ -7225,8 +7225,11 @@ static struct node_type_ops simple_ops = {
         .insert     = &simple_insert,
         .delete     = &simple_delete,
         .get        = &simple_get,
+        .load       = &simple_load,
+        .check      = &simple_check,
         .make       = &simple_make,
         .print      = &simple_print,
+        .fini       = &simple_fini,
         .search     = &simple_search,
         .can_merge  = &simple_can_merge,
         .can_insert = &simple_can_insert,
@@ -11687,6 +11690,305 @@ static void gdelete_ut() {
         utestdone();
 }
 
+/*
+ * Node formats: run the operations of every format on stand-alone leaves and internal nodes, against a model (a sorted
+ * array of records), and check that
+ *
+ *     - make() creates an empty node that check() accepts and nr() and free() agree;
+ *     - insert() puts the record at the given index, and fails (with -ENOSPC) if and only if can_insert() is false;
+ *     - can_fit() agrees with can_insert() for one record and with can_merge() for all the records of another node;
+ *     - delete() removes the record at the given index;
+ *     - get() returns the records of the model;
+ *     - search() finds every present key and, for an absent key, returns the index of the last smaller key (or -1);
+ *     - free() decreases on insert and increases on delete;
+ *     - can_merge() is true if and only if the records of another node fit, and then shifting them all succeeds;
+ *     - fini() leaves a node that check() rejects.
+ *
+ * Radix maps and key heads (odir, internal nodes) are updated as unlock() does. Radix maps are built through NCALL(),
+ * that is, only for the default format, if there is one.
+ */
+enum {
+        NF_KEY = 40,
+        NF_VAL = 24,
+        NF_MAX = 512,
+        NF_OPS = 20000
+};
+
+struct nf_rec {
+        int32_t klen;
+        int32_t vlen;
+        uint8_t key[NF_KEY];
+        uint8_t val[NF_VAL];
+};
+
+struct nf_node {
+        struct node   n;
+        struct cap    cap;
+        struct nf_rec rec[NF_MAX];
+        int32_t       nr;
+};
+
+static struct t2_node_type nf_types[] = {
+        { .id = 9,  .name = "ut-simple", .shift = 9, .ops = &simple_ops },
+        { .id = 10, .name = "ut-lazy",   .shift = 9, .ops = &lazy_ops   },
+        { .id = 11, .name = "ut-odir",   .shift = 9, .ops = &odir_ops   }
+};
+
+static struct t2_node_type *nf_ntypes[] = {
+        &ntype,
+        &nf_types[0],
+        &nf_types[1],
+        &nf_types[2],
+        NULL
+};
+
+#define NF_ASSERT(cond)                                                                                         \
+({                                                                                                              \
+        if (UNLIKELY(!(cond))) {                                                                                \
+                IMMANENTISE("Node format %s level %i: %s.", nf.nt->name, nf.level, #cond);                      \
+        }                                                                                                       \
+})
+
+static struct {
+        struct t2           *mod;
+        struct t2_node_type *nt;
+        int                  level;
+} nf;
+
+static void nf_sync(struct nf_node *x) { /* As unlock() does. */
+        if (!HAS_DEFAULT_FORMAT || nf.nt->ops == &CONCAT(DEFAULT_FORMAT, _ops)) {
+                radixmap_update(&x->n); /* Reads keys through NCALL(). */
+        }
+        heads_update(&x->n);
+}
+
+static void nf_make(struct nf_node *x) {
+        struct header *h;
+        SET0(x);
+        x->n = (struct node) {
+                .ntype = nf.nt,
+                .addr  = taddr_make(0x100000, nf.nt->shift),
+                .data  = SAFE_ALLOC(mem_alloc_align(1ul << nf.nt->shift, 1ul << nf.nt->shift)),
+                .seq   = 1,
+                .mod   = nf.mod
+        };
+        memset(x->n.data, 0, 1ul << nf.nt->shift);
+        h = nheader(&x->n);
+        h->magix = NODE_MAGIX;
+        h->ntype = nf.nt->id;
+        h->level = nf.level;
+        cap_init(&x->cap, nsize(&x->n));
+        nf.nt->ops->make(&x->n, &x->cap);
+        NF_ASSERT(nf.nt->ops->load(&x->n, nf.nt) == 0);
+        nf_sync(x);
+        NF_ASSERT(nf.nt->ops->check(&x->n));
+        NF_ASSERT(nf.nt->ops->nr(&x->n) == 0);
+        NF_ASSERT(0 < nf.nt->ops->free(&x->n) && nf.nt->ops->free(&x->n) < nsize(&x->n));
+}
+
+static void nf_fini(struct nf_node *x) {
+        nf.nt->ops->fini(&x->n);
+        NF_ASSERT(!nf.nt->ops->check(&x->n));
+        mem_free(x->n.radix);
+        mem_free((void *)((uintptr_t)x->n.heads & ~HEADS_SKIP));
+        mem_free(x->n.data);
+}
+
+static struct t2_buf nf_key(struct nf_rec *r) {
+        return (struct t2_buf) { .len = r->klen, .addr = r->key };
+}
+
+static struct t2_buf nf_val(struct nf_rec *r) {
+        return (struct t2_buf) { .len = r->vlen, .addr = r->val };
+}
+
+static int nf_cmp(const struct nf_rec *a, const struct nf_rec *b) {
+        return mcmp((void *)a->key, a->klen, (void *)b->key, b->klen);
+}
+
+static void nf_random(struct nf_rec *r) { /* Few distinct first bytes, so that keys share prefixes. */
+        r->klen = 1 + rand() % NF_KEY;
+        r->vlen = rand() % (NF_VAL + 1);
+        for (int32_t i = 0; i < r->klen; ++i) {
+                r->key[i] = i < 2 ? 'a' + rand() % 4 : rand();
+        }
+        for (int32_t i = 0; i < r->vlen; ++i) {
+                r->val[i] = rand();
+        }
+}
+
+static int32_t nf_search(struct nf_node *x, struct nf_rec *r, bool *found) { /* Search the node. */
+        struct t2_buf key = nf_key(r);
+        struct t2_buf val = {};
+        struct t2_buf scr = key;
+        struct t2_rec rec = { .key = &key, .val = &val, .scr = &scr };
+        struct path   p   = { .rec = &rec };
+        SLOT_DEFINE(s, &x->n);
+        *found = nf.nt->ops->search(&x->n, &p, &s);
+        return s.idx;
+}
+
+static int32_t nf_position(struct nf_node *x, struct nf_rec *r, bool *found) { /* Search the model. */
+        int32_t i;
+        for (i = 0; i < x->nr && nf_cmp(&x->rec[i], r) <= 0; ++i) {
+                ;
+        }
+        *found = i > 0 && nf_cmp(&x->rec[i - 1], r) == 0;
+        return i - 1;
+}
+
+static void nf_verify(struct nf_node *x) {
+        struct heads *hb = (void *)((uintptr_t)x->n.heads & ~HEADS_SKIP);
+        SLOT_DEFINE(s, &x->n);
+        if (hb != NULL && !hb->valid) {
+                hb = NULL;
+        }
+        NF_ASSERT((hb != NULL) == (nf.nt->ops == &odir_ops && nf.level >= HEADS_MIN_LEVEL));
+        NF_ASSERT(nf.nt->ops->nr(&x->n) == x->nr);
+        NF_ASSERT(nf.nt->ops->free(&x->n) >= 0);
+        for (int32_t i = 0; i < x->nr; ++i) {
+                struct t2_buf key = nf_key(&x->rec[i]);
+                struct t2_buf val = nf_val(&x->rec[i]);
+                bool          found;
+                s.idx = i;
+                nf.nt->ops->get(&s);
+                NF_ASSERT(buf_cmp(s.rec.key, &key) == 0);
+                NF_ASSERT(buf_cmp(s.rec.val, &val) == 0);
+                NF_ASSERT(hb == NULL || (i < hb->cap && hb->h[i] == hhead(key.addr, key.len)));
+                NF_ASSERT(nf_search(x, &x->rec[i], &found) == i && found);
+        }
+        for (int i = 0; i < 16; ++i) {
+                struct nf_rec r;
+                bool          mfound;
+                bool          found;
+                int32_t       pos;
+                nf_random(&r);
+                pos = nf_position(x, &r, &mfound);
+                if (!mfound) {
+                        NF_ASSERT(nf_search(x, &r, &found) == pos && !found);
+                }
+        }
+}
+
+static bool nf_insert(struct nf_node *x, struct nf_rec *r) {
+        struct t2_buf key = nf_key(r);
+        struct t2_buf val = nf_val(r);
+        struct slot   s   = { .node = &x->n, .rec = { .key = &key, .val = &val } };
+        struct rec_batch none = {};
+        struct rec_batch one  = { .nr = 1, .klen = r->klen, .vlen = r->vlen };
+        bool          found;
+        int32_t       free = nf.nt->ops->free(&x->n);
+        int           can;
+        int           result;
+        s.idx = nf_position(x, r, &found) + 1;
+        if (found) {
+                return true;
+        }
+        can = nf.nt->ops->can_insert(&s);
+        NF_ASSERT(!!can == nf.nt->ops->can_fit(&x->n, &none, &one));
+        result = nf.nt->ops->insert(&s, &x->cap);
+        NF_ASSERT(result == 0 || result == -ENOSPC);
+        NF_ASSERT((result == 0) == !!can);
+        if (result == 0) {
+                memmove(&x->rec[s.idx + 1], &x->rec[s.idx], (x->nr - s.idx) * sizeof x->rec[0]);
+                x->rec[s.idx] = *r;
+                x->nr++;
+                NF_ASSERT(nf.nt->ops->free(&x->n) < free);
+                nf_sync(x);
+        }
+        return result == 0;
+}
+
+static void nf_delete(struct nf_node *x, int32_t idx) {
+        struct slot s    = { .node = &x->n, .idx = idx };
+        int32_t     free = nf.nt->ops->free(&x->n);
+        nf.nt->ops->delete(&s, &x->cap);
+        memmove(&x->rec[idx], &x->rec[idx + 1], (x->nr - idx - 1) * sizeof x->rec[0]);
+        x->nr--;
+        NF_ASSERT(nf.nt->ops->free(&x->n) > free);
+        nf_sync(x);
+}
+
+static void nf_merge(struct nf_node *x, struct nf_node *y) { /* Move all records of y to x (keys of y are greater). */
+        struct rec_batch none = {};
+        struct rec_batch all  = { .nr = y->nr };
+        bool             can  = nf.nt->ops->can_merge(&x->n, &y->n);
+        for (int32_t i = 0; i < y->nr; ++i) {
+                all.klen += y->rec[i].klen;
+                all.vlen += y->rec[i].vlen;
+        }
+        NF_ASSERT(can == nf.nt->ops->can_fit(&x->n, &none, &all));
+        while (can && y->nr > 0) { /* As merge() does, through the operations of the format. */
+                struct nf_rec r = y->rec[0];
+                nf_delete(y, 0);
+                NF_ASSERT(nf_insert(x, &r));
+        }
+}
+
+static void nf_format(void) {
+        struct nf_node *x = SAFE_ALLOC(mem_alloc(sizeof *x));
+        struct nf_node *y = SAFE_ALLOC(mem_alloc(sizeof *y));
+        struct nf_rec   r;
+        int             full = 0;
+        nf_make(x);
+        nf_verify(x);
+        for (int i = 0; i < NF_OPS; ++i) { /* Random inserts and deletes, the node mostly full. */
+                if (x->nr > 0 && (rand() % 3 == 0 || full > 0)) {
+                        nf_delete(x, rand() % x->nr);
+                        full = max_32(full - 1, 0);
+                } else {
+                        nf_random(&r);
+                        if (!nf_insert(x, &r)) {
+                                full = 2;
+                        }
+                }
+                if (i % 100 == 0) {
+                        nf_verify(x);
+                }
+        }
+        while (x->nr > 0) { /* Delete from both ends and the middle. */
+                nf_delete(x, (x->nr % 3) * (x->nr - 1) / 2);
+        }
+        nf_verify(x);
+        for (int i = 0; i < 100; ++i) { /* Merges: the keys of y are greater than the keys of x. */
+                int32_t nx = rand() % 20;
+                int32_t ny = rand() % 20;
+                nf_fini(x);
+                nf_make(x);
+                nf_make(y);
+                for (int32_t j = 0; j < nx + ny; ++j) {
+                        nf_random(&r);
+                        r.key[0] = j < nx ? 'A' : 'z';
+                        (void)nf_insert(j < nx ? x : y, &r);
+                }
+                nf_merge(x, y);
+                nf_verify(x);
+                nf_verify(y);
+                nf_fini(y);
+        }
+        nf_fini(x);
+        mem_free(x);
+        mem_free(y);
+}
+
+static void node_format_ut() {
+        usuite("node-format");
+        utest("init");
+        nf.mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, nf_ntypes);
+        for (int i = 0; i < ARRAY_SIZE(nf_types); ++i) {
+                nf.nt = &nf_types[i];
+                for (nf.level = 0; nf.level < 3; ++nf.level) {
+                        char label[32];
+                        snprintf(label, sizeof label, "%s/%i", nf.nt->name + 3, nf.level);
+                        utest(label);
+                        nf_format();
+                }
+        }
+        utest("fini");
+        t2_fini(nf.mod);
+        utestdone();
+}
+
 static long cit;
 static int cnext(struct t2_cursor *c, const struct t2_rec *rec) {
         ++cit;
@@ -12967,6 +13269,7 @@ static void mt_ut_tx() {
 static void ut() {
         lib_ut();
         simple_ut();
+        node_format_ut();
         ht_ut();
         traverse_ut();
         insert_ut();
