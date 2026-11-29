@@ -4709,7 +4709,7 @@ static void sh_add(struct t2 *mod, struct node **ns, int nr) {
                 for (int i = 0; i < nr; ++i) {
                         struct node *n = ns[i];
                         ASSERT(n->flags & DIRTY);
-                        ASSERT(!(n->flags & (PAGING|HEARD_BANSHEE|NOCACHE)));
+                        ASSERT(!(n->flags & (PAGING|HEARD_BANSHEE))); /* NOCACHE is only a hint, see node_clean(). */
                         ref(n);
                         NINC(n, shepherd_queued);
                         n->shidx = idx;
