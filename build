@@ -270,7 +270,10 @@ function bft() {
             return 0
         fi
     else
-        run git -C "$repo_dir" pull --ff-only >/dev/null 2>/dev/null
+        # Not run(): a failed update (e.g., local changes in $repo_dir) must not abort the build.
+        if ! git -C "$repo_dir" pull --ff-only >/dev/null 2>&1 ;then
+            echo "bf-tree: cannot update '$repo_dir' (local changes or no network), using it as is."
+        fi
     fi
     if [ ! -f "$manifest" ] ;then
         echo "$warn_prefix expected local adapter manifest '$manifest' was not found."
