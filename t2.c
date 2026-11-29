@@ -5582,7 +5582,7 @@ __attribute__((noreturn)) static void immanentise(const struct msg_ctx *ctx, ...
         va_list args;
         dprintf(2, "%s (%s:%i): Immanentising the eschaton: ", ctx->func, ctx->file, ctx->lineno);
         va_start(args, ctx);
-        dprintf(2, ctx->fmt, args);
+        vdprintf(2, ctx->fmt, args);
         va_end(args);
         dprintf(2, "\n");
         stacktrace();
