@@ -1058,6 +1058,7 @@ static int32_t buf_len(const struct t2_buf *b);
 static int buf_cmp(const struct t2_buf *dst, const struct t2_buf *src);
 static int buf_alloc(struct t2_buf *dst, struct t2_buf *src);
 static void buf_free(struct t2_buf *b);
+static struct t2_storage *file_storage_prep(const char *path, int32_t frag_nr);
 static int scratch_reserve(struct path *p, int idx, int32_t len);
 static struct t2_buf *scratch_copy(struct rung *r, const struct t2_buf *key);
 static void key_save(struct rung *r, const struct t2_buf *key);
@@ -1452,6 +1453,24 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         SET(flags, param, conf.te, te, "p", "wal_prep()");
                 } else {
                         CONFLICT(flags, "only \"wal\" te type is supported.");
+                }
+        }
+        if (param->conf.storage != NULL) {
+                if (param->storage_type != NULL || param->file_storage_path != NULL || param->file_storage_frag_nr != 0) {
+                        CONFLICT(flags, "Both storage and storage parameters are specified.");
+                }
+        } else {
+                SETIF0DEFAULT(flags, param, storage_type, "file", "s");
+                if (!strcmp(param->storage_type, "file")) {
+                        struct t2_storage *storage;
+                        SETIF0DEFAULT(flags, param, file_storage_path, "./pages/p", "s");
+                        storage = file_storage_prep(param->file_storage_path, param->file_storage_frag_nr);
+                        if (storage == NULL) {
+                                CONFLICT(flags, "file_storage_frag_nr is not supported.");
+                        }
+                        SET(flags, param, conf.storage, storage, "p", "file storage");
+                } else {
+                        CONFLICT(flags, "only \"file\" storage type is supported.");
                 }
         }
         if (param->conf.cache_buhund_shift < param->conf.cache_briard_shift) {
@@ -10058,6 +10077,8 @@ static __attribute__((unused)) struct t2_storage mock_storage = {
         .op = &mock_storage_op
 };
 
+#endif /* UT || BN */
+
 /* @file */
 
 enum {
@@ -10476,6 +10497,16 @@ static struct file_storage file_storage = {
         .gen      = { .op = &file_storage_op },
         .filename = "./pages/p"
 };
+
+static struct t2_storage *file_storage_prep(const char *path, int32_t frag_nr) { /* For t2_init_with(). */
+        if (frag_nr != 0 && frag_nr != FRAG_NR) {
+                return NULL;
+        }
+        file_storage.filename = path;
+        return &file_storage.gen;
+}
+
+#if UT || BN
 
 /* @disorder */
 
