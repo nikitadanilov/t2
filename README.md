@@ -39,9 +39,43 @@ To skip dependency installation (fast build):
 
 All these commands produce:
 
-- `t2.o`: an object file that can be linked in your application;
+- `libt2.a`, `libt2.so` (`libt2.dylib` on Darwin): the library;
+- `t2.pc`, `t2Config.cmake`, `t2ConfigVersion.cmake`: pkg-config and CMake
+  package files;
 - `ut`: a unit-test binary;
-- `bn`: a benchmarking executable.
+- `bn`: a benchmarking executable (and `t2.o`, the build of t2 that it uses).
+
+Installation
+------------
+
+To build an optimised library and install it, with `t2.h` and the package files:
+
+    $ ./build -f -i
+
+Files go to `$DESTDIR$PREFIX` (`PREFIX` defaults to `/usr/local`), as root if
+the directory is not writable:
+
+    $DESTDIR$PREFIX/include/t2.h
+    $DESTDIR$PREFIX/lib/libt2.a
+    $DESTDIR$PREFIX/lib/libt2.so.1.0, libt2.so.1, libt2.so
+    $DESTDIR$PREFIX/lib/pkgconfig/t2.pc
+    $DESTDIR$PREFIX/lib/cmake/t2/t2Config.cmake, t2ConfigVersion.cmake
+
+The library is compiled with `-march=native`: it runs only on processors that
+support the instructions of the build machine.
+
+To build an application with pkg-config:
+
+    $ cc app.c $(pkg-config --cflags --libs t2)
+
+With CMake:
+
+    find_package(t2 1.0 REQUIRED)
+    target_link_libraries(app t2::t2)        # Or t2::t2_static.
+
+Unless `t2_conf.storage` is set, `t2_init_with()` keeps trees in files named
+by `t2_param.file_storage_path` (`./pages/p` by default), with suffixes
+`.000`, `.001`, etc.
 
 To enable the experimental `bf-tree` benchmark backend in `bn`, build with:
 

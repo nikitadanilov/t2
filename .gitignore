@@ -18,3 +18,10 @@ ut.dSYM
 .gdb_history
 *gcno
 
+t2-lib.o
+libt2.a
+libt2.so*
+libt2*.dylib
+t2.pc
+t2Config.cmake
+t2ConfigVersion.cmake

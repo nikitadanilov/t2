@@ -314,9 +314,110 @@ function coverage() {
     echo "Annotated sources are in coverage/*.gcov"
 }
 
+function library() {
+    # Static and shared libraries, pkg-config and CMake package files. The library does not link the allocator and the
+    # profiler that ut and bn use.
+    lib_version=$(sed -n 's/^#define VERSION "\(.*\)"$/\1/p' t2.c)
+    lib_major=${lib_version%%.*}
+    local ldflags="" f
+    for f in $LDFLAGS ;do
+        case "$f" in (-rdynamic|-ltcmalloc|-lprofiler) ;; (*) ldflags="$ldflags $f" ;; esac
+    done
+    run $CC $CFLAGS -fPIC -DUT=0 -DBN=0 -c t2.c -o t2-lib.o
+    run rm -f libt2.a
+    run ar rcs libt2.a t2-lib.o
+    case "$platform" in
+        (*Darwin*)
+            lib_file=libt2.$lib_version.dylib
+            lib_soname=libt2.$lib_major.dylib
+            lib_link=libt2.dylib
+            run $CC -dynamiclib -install_name "$PREFIX/lib/$lib_soname" -current_version "$lib_version" \
+                -compatibility_version "$lib_major" t2-lib.o $ldflags -o $lib_file
+            ;;
+        (*)
+            lib_file=libt2.so.$lib_version
+            lib_soname=libt2.so.$lib_major
+            lib_link=libt2.so
+            run $CC -shared -Wl,-soname,$lib_soname t2-lib.o $ldflags -o $lib_file
+            ;;
+    esac
+    run ln -sf $lib_file $lib_soname
+    run ln -sf $lib_soname $lib_link
+    cat > t2.pc <<EOF
+prefix=$PREFIX
+exec_prefix=\${prefix}
+libdir=\${exec_prefix}/lib
+includedir=\${prefix}/include
+
+Name: t2
+Description: Local key-value store library based on B-trees
+URL: https://github.com/nikitadanilov/t2
+Version: $lib_version
+Libs: -L\${libdir} -lt2
+Libs.private:$ldflags
+Cflags: -I\${includedir}
+EOF
+    cat > t2Config.cmake <<EOF
+# t2 CMake package: find_package(t2) defines the imported targets t2::t2 (shared) and t2::t2_static.
+get_filename_component(_t2_prefix "\${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+if(NOT TARGET t2::t2)
+    add_library(t2::t2 SHARED IMPORTED)
+    set_target_properties(t2::t2 PROPERTIES
+        IMPORTED_LOCATION "\${_t2_prefix}/lib/$lib_soname"
+        IMPORTED_SONAME "$lib_soname"
+        INTERFACE_INCLUDE_DIRECTORIES "\${_t2_prefix}/include")
+endif()
+if(NOT TARGET t2::t2_static)
+    add_library(t2::t2_static STATIC IMPORTED)
+    set_target_properties(t2::t2_static PROPERTIES
+        IMPORTED_LOCATION "\${_t2_prefix}/lib/libt2.a"
+        INTERFACE_INCLUDE_DIRECTORIES "\${_t2_prefix}/include"
+        INTERFACE_LINK_LIBRARIES "$(echo $ldflags | tr ' ' ';')")
+endif()
+unset(_t2_prefix)
+EOF
+    cat > t2ConfigVersion.cmake <<EOF
+# Compatible with requests for the same major version, not newer than this one.
+set(PACKAGE_VERSION "$lib_version")
+if(PACKAGE_FIND_VERSION_MAJOR STREQUAL "$lib_major" AND NOT PACKAGE_FIND_VERSION VERSION_GREATER PACKAGE_VERSION)
+    set(PACKAGE_VERSION_COMPATIBLE TRUE)
+    if(PACKAGE_FIND_VERSION VERSION_EQUAL PACKAGE_VERSION)
+        set(PACKAGE_VERSION_EXACT TRUE)
+    endif()
+else()
+    set(PACKAGE_VERSION_COMPATIBLE FALSE)
+endif()
+EOF
+}
+
+function install_library() { # Into $DESTDIR$PREFIX, with root privileges if it is not writable.
+    local dest="$DESTDIR$PREFIX"
+    local as=""
+    if ! { mkdir -p "$dest/lib" 2>/dev/null && [ -w "$dest/lib" ]; } ;then
+        as=as_root
+    fi
+    run $as install -d "$dest/include" "$dest/lib/pkgconfig" "$dest/lib/cmake/t2"
+    run $as install -m 644 t2.h "$dest/include/"
+    run $as install -m 644 libt2.a "$dest/lib/"
+    run $as install -m 755 $lib_file "$dest/lib/"
+    run $as ln -sf $lib_file "$dest/lib/$lib_soname"
+    run $as ln -sf $lib_soname "$dest/lib/$lib_link"
+    run $as install -m 644 t2.pc "$dest/lib/pkgconfig/"
+    run $as install -m 644 t2Config.cmake t2ConfigVersion.cmake "$dest/lib/cmake/t2/"
+    case "$platform" in
+        (*Linux*)
+            case "$DESTDIR$PREFIX" in (/usr|/usr/local) # Directories that the dynamic loader searches.
+                command -v ldconfig >/dev/null 2>/dev/null && as_root ldconfig || echo "ldconfig failed."
+            esac
+            ;;
+    esac
+    echo "Installed t2 $lib_version in $dest."
+}
+
 function usage() {
-    echo "Usage: ./build [-d|-f] [-u] [-b] [-c] [-A] [-g] [-R] [-D SYM] [-o OPTION] [-B BACKEND] [-x]"
+    echo "Usage: ./build [-d|-f] [-u] [-b] [-c] [-A] [-g] [-R] [-i] [-D SYM] [-o OPTION] [-B BACKEND] [-x]"
     echo "  -B BACKEND  Enable backend: bftree|rocksdb|lmdb|map (can be repeated)"
+    echo "  -i          Install the library, t2.h, pkg-config and CMake files in \$DESTDIR\$PREFIX (default /usr/local)"
     echo "  -g          Build with coverage (gcov), run unit tests and report coverage"
     echo "  -R          Report coverage from existing data (e.g., after ./ut c...) and exit"
     echo "  -x          Fast build: skip dependency installation"
@@ -324,6 +425,8 @@ function usage() {
 
 runut=0
 runbn=0
+install=0
+PREFIX=${PREFIX:-/usr/local}
 builddocs=0
 skipdeps=0
 gcov=0
@@ -374,6 +477,8 @@ while [ $# != 0 ] ;do
             exit
     ;;  ('-x')
             skipdeps=1
+    ;;  ('-i')
+            install=1
     ;;  ('-h'|'--help')
             usage
             exit 0
@@ -460,12 +565,16 @@ fi
 BN_CFLAGS="$BN_CFLAGS -DUSE_LMDB=$use_lmdb -DUSE_MAP=$use_map -DUSE_BFTREE=$use_bftree -DUSE_ROCKSDB=$use_rocksdb"
 [ $use_bftree == 1 ] && bft
 run $CC $CFLAGS $BN_CFLAGS bn.c t2.o $BN_LDFLAGS $LDFLAGS -o bn
+library
 if [ "$runut" = 1 ] ; then
     runprep
     run ./ut
     if [ "$gcov" = 1 ] ;then
         coverage
     fi
+fi
+if [ "$install" = 1 ] ; then
+    install_library
 fi
 if [ "$runbn" = 1 ] ; then
     runprep
