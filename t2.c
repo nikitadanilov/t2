@@ -797,6 +797,11 @@ struct rung {
         struct t2_buf  scratch;
 };
 
+struct scratch { /* A per-thread buffer for the keys saved by a rung, see scratch_reserve(). */
+        int32_t cap;
+        uint8_t data[];
+};
+
 struct path {
         int             used;
         taddr_t         next;
@@ -1053,6 +1058,10 @@ static int32_t buf_len(const struct t2_buf *b);
 static int buf_cmp(const struct t2_buf *dst, const struct t2_buf *src);
 static int buf_alloc(struct t2_buf *dst, struct t2_buf *src);
 static void buf_free(struct t2_buf *b);
+static int scratch_reserve(struct path *p, int idx, int32_t len);
+static struct t2_buf *scratch_copy(struct rung *r, const struct t2_buf *key);
+static void key_save(struct rung *r, const struct t2_buf *key);
+static void scratch_fini(void);
 static int32_t rec_len(const struct t2_rec *r);
 static int  ht_init(struct ht *ht, int shift);
 static void ht_fini(struct ht *ht);
@@ -1313,6 +1322,7 @@ static __thread volatile struct {
         volatile jmp_buf *buf;
 } addr_check = {};
 static __thread int shepherd_hand;
+static __thread struct scratch *scratch[MAX_TREE_HEIGHT]; /* Allocated lazily, see scratch_reserve(). */
 
 static struct node_type_ops simple_ops;
 static struct node_type_ops lazy_ops;
@@ -1823,6 +1833,7 @@ void t2_thread_degister() {
         iocache_thread_fini();
         urcu_memb_unregister_thread();
         counters_fold();
+        scratch_fini();
         thread_registered = false;
 }
 
@@ -2561,7 +2572,7 @@ static bool nodes_ordered(struct node *left, struct node *right) {
         return mcmp(l.addr, l.len, r.addr, r.len) < 0;
 }
 
-static void internal_parent_rec(struct path *p, int idx) {
+static int internal_parent_rec(struct path *p, int idx) { /* Plans a split: reserves the buffer for the separator. */
         struct rung  *r = &p->rung[idx];
         SLOT_DEFINE(s, r->page.node);
         int32_t       maxlen;
@@ -2580,6 +2591,7 @@ static void internal_parent_rec(struct path *p, int idx) {
                 }
         }
         ptr_buf(r->allocated.node, &r->valout);
+        return scratch_reserve(p, idx, maxlen);
 }
 
 static int newnode(struct path *p, int idx) {
@@ -2610,7 +2622,7 @@ static int newnode(struct path *p, int idx) {
 static int split_right_plan_insert(struct path *p, int idx) {
         int result = newnode(p, idx);
         if (result >= 0) {
-                internal_parent_rec(p, idx);
+                result = internal_parent_rec(p, idx) ?: result;
         }
         return result;
 }
@@ -2659,8 +2671,7 @@ static int split_right_exec_insert(struct path *p, int idx) {
                                 lkey = *s.rec.key;
                                 prefix_separator(&lkey, &rkey, level(left));
                         }
-                        NOFAIL(buf_alloc(&r->scratch, &rkey));
-                        r->keyout = r->scratch;
+                        key_save(r, &rkey);
                         ptr_buf(right, &r->valout);
                         cap_normalise(&r->allocated.cap, nsize(right));
                         cap_normalise(&r->page.cap, nsize(left));
@@ -2759,9 +2770,48 @@ static void delete_merge(struct page *dst, struct page *src, struct t2_buf *sep)
         EXPENSIVE_ASSERT(is_sorted(dst->node));
 }
 
-static void key_save(struct rung *r, struct t2_buf *key) {
-        NOFAIL(buf_alloc(&r->scratch, key));
-        r->keyout = r->scratch;
+/*
+ * Keys that execution saves (a separator of a split, the first key of a node) are copied to per-rung buffers of the
+ * thread, reserved by planning, so that execution does not allocate memory. The buffers are allocated on the first
+ * reservation and grow as needed. A thread has only one path using them: a path of a cursor call-back is the only
+ * nested one, and next_complete() saves no keys.
+ */
+static int scratch_reserve(struct path *p, int idx, int32_t len) {
+        struct scratch *buf = scratch[idx];
+        ASSERT(IS_IN(idx, scratch));
+        if (UNLIKELY(buf == NULL || buf->cap < len)) {
+                int32_t cap = 64;
+                while (cap < len) {
+                        cap *= 2;
+                }
+                buf = mem_alloc(sizeof *buf + cap);
+                if (UNLIKELY(buf == NULL)) {
+                        return ERROR(-ENOMEM);
+                }
+                buf->cap = cap;
+                mem_free(scratch[idx]);
+                scratch[idx] = buf;
+        }
+        p->rung[idx].scratch = (struct t2_buf) { .addr = buf->data, .len = buf->cap };
+        return 0;
+}
+
+static struct t2_buf *scratch_copy(struct rung *r, const struct t2_buf *key) {
+        ASSERT(r->scratch.addr != NULL && buf_len(key) <= buf_len(&r->scratch));
+        r->scratch.len = buf_len(key);
+        buf_copy(&r->scratch, key);
+        return &r->scratch;
+}
+
+static void key_save(struct rung *r, const struct t2_buf *key) {
+        r->keyout = *scratch_copy(r, key);
+}
+
+static void scratch_fini(void) {
+        for (int i = 0; i < ARRAY_SIZE(scratch); ++i) {
+                mem_free(scratch[i]);
+                scratch[i] = NULL;
+        }
 }
 
 static int split_right_exec_delete(struct path *p, int idx) {
@@ -2789,7 +2839,7 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 struct t2_buf ptr;
                                 taddr_t       addr;
                                 rec_get(&s, 0);
-                                NOFAIL(buf_alloc(&r->scratch, s.rec.key));
+                                scratch_copy(r, s.rec.key);
                                 addr = internal_get(n, 1);
                                 rec_delete(n, 1, &r->page.cap);
                                 rec_delete(n, 0, &r->page.cap);
@@ -3139,7 +3189,6 @@ static void path_fini(struct path *p, bool reset) {
                         page_unlock(&r->allocated);
                         put(r->allocated.node);
                 }
-                buf_free(&r->scratch);
         }
         p->rc   = 0;
         p->used = -1;
@@ -3521,12 +3570,35 @@ static int delete_plan_insert(struct path *p) {
                         page_write(&r->page, p->tx);
                         if (!can_insert(r->page.node, &rec)) {
                                 int result = newnode(p, x);
-                                if (result < 0) {
+                                if (result < 0 || (result = internal_parent_rec(p, x)) != 0) {
                                         return result;
                                 }
-                                internal_parent_rec(p, x);
                         }
                 }
+        }
+        return 0;
+}
+
+static int delete_plan_keys(struct path *p, int top) { /* Reserve the buffers for the keys that execution saves. */
+        for (int i = 0; i < p->used; ++i) {
+                struct node *right = brother(&p->rung[i], RIGHT)->node;
+                if (right != NULL && nr(right) > 1) { /* The new first key of the right brother. */
+                        SLOT_DEFINE(s, right);
+                        int         result;
+                        rec_get(&s, 1);
+                        buf_clip_node(s.rec.key, right);
+                        result = scratch_reserve(p, i, buf_len(s.rec.key));
+                        if (result != 0) {
+                                return result;
+                        }
+                }
+        }
+        if (top <= p->used && p->rung[top - 1].pos == 0) { /* The first child of rung top - 1 is removed. */
+                struct rung *r = &p->rung[top - 1];
+                SLOT_DEFINE(s, r->page.node);
+                rec_get(&s, 0);
+                buf_clip_node(s.rec.key, r->page.node);
+                return scratch_reserve(p, top - 1, buf_len(s.rec.key));
         }
         return 0;
 }
@@ -3563,7 +3635,7 @@ static int delete_prep(struct path *p) {
                 }
         }
         if (LIKELY(result == 0)) {
-                result = delete_plan_insert(p);
+                result = delete_plan_insert(p) ?: delete_plan_keys(p, top);
         }
         return path_lock(p) ?: result;
 }
