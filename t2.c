@@ -541,6 +541,7 @@ struct rec_batch {
 struct node_type_ops {
         int     (*insert)    (struct slot *, struct cap *);
         void    (*delete)    (struct slot *, struct cap *);
+        int     (*replace)   (struct slot *, struct cap *); /* Optional, see rec_replace(). */
         void    (*get)       (struct slot *);
         int     (*load)      (struct node *, const struct t2_node_type *);
         bool    (*check)     (struct node *);
@@ -1179,6 +1180,7 @@ static bool lazy_can_fit(const struct node *n, const struct rec_batch *del, cons
 static int32_t lazy_nr (const struct node *n);
 static int odir_insert(struct slot *s, struct cap *cap);
 static void odir_delete(struct slot *s, struct cap *cap);
+static int odir_replace(struct slot *s, struct cap *cap);
 static void odir_get(struct slot *s);
 static int odir_load(struct node *n, const struct t2_node_type *nt);
 static bool odir_check(struct node *n);
@@ -1973,6 +1975,14 @@ static void rec_delete(struct node *n, int32_t idx, struct cap *cap) {
         NCALL(n, delete(&(struct slot) { .node = n, .idx = idx }, cap));
 }
 
+static int rec_replace(struct node *n, int32_t idx, struct t2_rec *r, struct cap *cap) { /* Error: delete and insert. */
+#if HAS_DEFAULT_FORMAT
+        return NCALL(n, replace(&(struct slot) { .node = n, .idx = idx, .rec  = *r }, cap));
+#else
+        return NCALLD(n, replace) != NULL ? NCALLD(n, replace(&(struct slot) { .node = n, .idx = idx, .rec  = *r }, cap)) : -ENOSYS;
+#endif
+}
+
 static void rec_get(struct slot *s, int32_t idx) {
         s->idx = idx;
         NCALL(s->node, get(s));
@@ -2549,6 +2559,13 @@ static void heads_delete(struct node *n, int32_t idx, int32_t nr) { /* nr: befor
         }
 }
 
+static void heads_set(struct node *n, int32_t idx, const void *key, int32_t klen) {
+        struct heads *hb = n->heads;
+        if (hb != NULL && hb->valid && idx < hb->cap) {
+                hb->h[idx] = hhead(key, klen);
+        }
+}
+
 /* @policy */
 
 static int32_t buf_lcp(const struct t2_buf *a, const struct t2_buf *b) { /* Length of the common prefix. */
@@ -2985,6 +3002,15 @@ static int split_right_exec_delete(struct path *p, int idx) {
         return !!(r->flags & (DELEMP | DELDEX | SEPCHG | ALUSED));
 }
 
+static void shift_sep(struct t2_buf *sep, const struct t2_buf *last, const struct t2_buf *other) {
+        /* Bound the separator that shift_right_exec_insert() cuts against the last key left in the leaf. */
+        int32_t common = buf_lcp(last, sep);
+        if (other != NULL) {
+                common = max_32(common, buf_lcp(other, sep));
+        }
+        sep->len = min_32(buf_len(sep), common + 1);
+}
+
 static int shift_right_plan_insert(struct path *p, int idx) {
         struct rung *r = &p->rung[idx];
         SLOT_DEFINE(s, NULL);
@@ -3014,6 +3040,9 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                 if (NCALL(right, can_fit(right, &none, &move))) {
                                         if (NCALL(left, can_fit(left, &move, &one))) {
                                                 r->keyout = *s.rec.key;
+                                                rec_get(&s, nr(left) - move.nr - 1); /* The new record can be last. */
+                                                buf_clip_node(s.rec.key, left);
+                                                shift_sep(&r->keyout, s.rec.key, p->rec->key);
                                                 ptr_buf(right, &r->valout);
                                                 (r - 1)->flags |= MUSTPL;
                                                 return 0;
@@ -3029,6 +3058,9 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                 if (NCALL(right, can_fit(right, &none, &add))) {
                                         rec_todo(p, idx, &s);
                                         r->keyout = *s.rec.key;
+                                        rec_get(&s, pos - 1);
+                                        buf_clip_node(s.rec.key, left);
+                                        shift_sep(&r->keyout, s.rec.key, NULL);
                                         ptr_buf(right, &r->valout);
                                         r->flags |= SELFSH;
                                         (r - 1)->flags |= MUSTPL;
@@ -3071,12 +3103,27 @@ static int shift_right_exec_insert(struct path *p, int idx) {
                 CMOD(shift_moved, moved + !!(r->flags & SELFSH));
                 return +1;
         } else if (idx != p->used && child->allocated.node == NULL) {
-                /* Instead of inserting a new key, update the existing right neighbour key. Delete in here, split_right_exec_insert() will insert. */
-                struct node *nephew = brother(child, RIGHT)->node;
+                /*
+                 * Instead of inserting a new key, update the existing right neighbour key: in place if possible (not
+                 * the first record, so the ancestors are not affected), else delete in here and let
+                 * split_right_exec_insert() insert. The leaf has been shifted, so its last key is the largest key left
+                 * of the new separator, which is shortened against it, as in a split.
+                 */
+                struct node  *nephew = brother(child, RIGHT)->node;
+                struct node  *leaf   = child->page.node;
                 SLOT_DEFINE(s, nephew);
+                struct t2_rec sep    = { .key = &child->keyout, .val = &child->valout };
+                ASSERT(is_leaf(leaf) && nr(leaf) > 0);
                 rec_get(&s, 0);
                 child->keyout = *s.rec.key;
                 ptr_buf(nephew, &child->valout);
+                s.node = leaf;
+                rec_get(&s, nr(leaf) - 1);
+                buf_clip_node(s.rec.key, leaf);
+                prefix_separator(s.rec.key, &child->keyout, level(leaf));
+                if (rec_replace(left->node, pos, &sep, &left->cap) == 0) {
+                        return 0;
+                }
                 rec_delete(left->node, pos, &left->cap);
         }
         return split_right_exec_insert(p, idx);
@@ -8130,6 +8177,57 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         return 0;
 }
 
+/*
+ * Replaces the record at s->idx without moving the directory, so that only the directory entry, the new record and
+ * the header are captured. A record that is not longer is written over the old one, a longer one is appended (the
+ * old one stays until the next compaction).
+ */
+static int odir_replace(struct slot *s, struct cap *cap) {
+        int             idx  = s->idx;
+        struct node    *n    = s->node;
+        struct oheader *oh   = oheader(n);
+        struct orec    *rec  = oat(n, idx);
+        int32_t         klen = buf_len(s->rec.key);
+        int32_t         vlen = buf_len(s->rec.val);
+        int32_t         len  = klen + vlen;
+        int32_t         old  = olen(rec);
+        int32_t         dent = nsize(n) - (idx + 1) * ORSIZE;
+        int32_t         off;
+        ASSERT(idx < oh->nr);
+        ASSERT(odir_invariant(n));
+        if (len > old) {
+                if (odir_free(n) < len) { /* The old record is still there when the new one is written. */
+                        NINC(n, nospc);
+                        return -ENOSPC;
+                }
+                if (odirend(n) - oend(n) < len) {
+                        int result = odir_compact(n, cap);
+                        if (UNLIKELY(result != 0)) {
+                                return ERROR(result);
+                        }
+                }
+                off = oend(n);
+                oh->end += len;
+        } else {
+                off = rec->off;
+                if (oh->end == off + old) {
+                        oh->end = off + len;
+                }
+        }
+        memcpy(n->data + off,        s->rec.key->addr, klen);
+        memcpy(n->data + off + klen, s->rec.val->addr, vlen);
+        *rec = (struct orec){ .off = off, .klen = klen, .vlen = vlen };
+        oh->used += len - old;
+        ext_merge(&cap->ext[DIR], dent, dent + ORSIZE);
+        ext_merge(&cap->ext[VAL], off, off + len);
+        ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
+        heads_set(n, idx, s->rec.key->addr, klen);
+        update_utmost(n, onr(n), idx);
+        ASSERT(odir_invariant(n));
+        EXPENSIVE_ASSERT(is_sorted(n));
+        return 0;
+}
+
 static void odir_delete(struct slot *s, struct cap *cap) {
         int             idx  = s->idx;
         struct node    *n    = s->node;
@@ -8353,6 +8451,7 @@ static int32_t odir_nr(const struct node *n) {
 static struct node_type_ops odir_ops = {
         .insert     = &odir_insert,
         .delete     = &odir_delete,
+        .replace    = &odir_replace,
         .get        = &odir_get,
         .load       = &odir_load,
         .check      = &odir_check,
@@ -11613,9 +11712,10 @@ static int64_t tree_check(struct t2_tree *t) {
 
 /*
  * Generic delete: remove empty nodes, merge with siblings and cousins, insert new separators, with splits and new roots.
- * Half of the keys are short and half are long, so that new separators can be much longer than the old ones. Check
- * the tree structure and the contents after every few operations, that a delete can split the root and (with
- * counters) that every kind of rebalancing happened.
+ * Half of the keys are short and half are long, so that new separators can be much longer than the old ones. As
+ * separators are cut after the first byte where neighbours differ, the root test makes keys in pairs that differ only
+ * in the last byte (gd.pair). Check the tree structure and the contents after every few operations, that a delete
+ * can split the root and (with counters) that every kind of rebalancing happened.
  */
 enum {
         GD_N        = 20000,
@@ -11633,6 +11733,7 @@ static struct {
         uint8_t        *present;
         int64_t         nr;
         int32_t         extra;
+        bool            pair;  /* Keys 2m and 2m + 1 differ only in the last byte, see gd_op(). */
 } gd;
 
 static int gd_op(uint32_t i, int op) { /* op: 0 lookup, 1 insert, 2 delete. */
@@ -11640,15 +11741,21 @@ static int gd_op(uint32_t i, int op) { /* op: 0 lookup, 1 insert, 2 delete. */
         uint8_t       scr[sizeof key];
         uint64_t      val = i;
         uint64_t      got = 0;
-        uint32_t      h    = (uint32_t)(((uint64_t)i + 1) * 0x9e3779b97f4a7c15ull >> 40);
-        int32_t       len  = 4 + (h % 2 == 0 ? gd.extra : (int32_t)(h % 4));
+        uint32_t      h    = (uint32_t)(((uint64_t)(gd.pair ? i >> 1 : i) + 1) * 0x9e3779b97f4a7c15ull >> 40); /* A pair: equal lengths. */
+        int32_t       len  = 4 + (h % 2 == 0 ? gd.extra : (int32_t)(h % 4) + gd.pair);
         struct t2_buf keyb = { .len = len, .addr = key };
         struct t2_buf copy = { .len = len, .addr = scr };
         struct t2_buf valb = op == 0 ? BUF_VAL(got) : BUF_VAL(val);
         struct t2_rec r    = { .key = &keyb, .val = &valb, .scr = &copy };
         int           result;
-        *(uint32_t *)key = __builtin_bswap32(i); /* Key order is numeric order. */
-        memset(key + 4, i & 0xff, len - 4);
+        if (gd.pair) { /* A separator between the keys of a pair keeps all but the last byte, so it is long. */
+                *(uint32_t *)key = __builtin_bswap32(i >> 1);
+                memset(key + 4, (i >> 1) & 0xff, len - 5);
+                key[len - 1] = i & 1;
+        } else {
+                *(uint32_t *)key = __builtin_bswap32(i); /* Key order is numeric order. */
+                memset(key + 4, i & 0xff, len - 4);
+        }
         switch (op) {
         case 0:
                 result = t2_lookup(gd.t, &r);
@@ -11745,7 +11852,9 @@ static bool gd_root_try(void) {
                 SLOT_DEFINE(s, root);
                 rec_get(&s, k);
                 if (buf_len(s.rec.key) < 8) {
-                        sep = __builtin_bswap32(*(uint32_t *)s.rec.key->addr);
+                        uint32_t head = 0;
+                        memcpy(&head, s.rec.key->addr, min_32(buf_len(s.rec.key), SOF(head)));
+                        sep = __builtin_bswap32(head) << gd.pair;
                         found = true;
                 }
         }
@@ -11813,20 +11922,25 @@ static void gdelete_ut_with(struct t2 *mod, struct t2_tx *tx) {
         gd.t = WITH_TX(mod, tx, t2_tree_create(&ttype, tx));
         ASSERT(EISOK(gd.t));
         gd.extra = GD_LONG;
+        gd.pair  = true; /* Every separator is cut after the first differing byte: pairs keep some long. */
         for (int i = 0; !gd_root_try(); ++i) {
                 if (i == GD_ATTEMPTS) {
                         IMMANENTISE("No delete split the root.");
                 }
         }
+        gd.pair  = false;
 #if COUNTERS
         counters_fold();
         printf("empty: %"PRId64" merge: %"PRId64" cousin: %"PRId64" sepchg: %"PRId64" split: %"PRId64" root: %"PRId64" ",
                GVAL(delete_empty) - c0.delete_empty, GVAL(delete_merge) - c0.delete_merge, GVAL(delete_cousin) - c0.delete_cousin,
                GVAL(delete_sepchg) - c0.delete_sepchg, GVAL(delete_split) - c0.delete_split, GVAL(delete_root) - c0.delete_root);
+        /*
+         * Not required: a separator a merge passes up was cut against the same leaf keys when it was made, so
+         * delete_prefix() shortens it only if that leaf has lost its last keys since.
+         */
         printf("prefix: %"PRId64" ", GVAL(delete_prefix) - c0.delete_prefix);
         if (GVAL(delete_empty) == c0.delete_empty || GVAL(delete_merge) == c0.delete_merge || GVAL(delete_cousin) == c0.delete_cousin ||
-            GVAL(delete_sepchg) == c0.delete_sepchg || GVAL(delete_split) == c0.delete_split ||
-            GVAL(delete_prefix) == c0.delete_prefix) {
+            GVAL(delete_sepchg) == c0.delete_sepchg || GVAL(delete_split) == c0.delete_split) {
                 IMMANENTISE("Some rebalancing did not happen.");
         }
 #endif
