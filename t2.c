@@ -2595,22 +2595,49 @@ static bool nodes_ordered(struct node *left, struct node *right) {
         return mcmp(l.addr, l.len, r.addr, r.len) < 0;
 }
 
-static int internal_parent_rec(struct path *p, int idx) { /* Plans a split: reserves the buffer for the separator. */
-        struct rung  *r = &p->rung[idx];
-        SLOT_DEFINE(s, r->page.node);
+static void sep_bound(int32_t *maxlen, struct t2_buf *out, const struct t2_buf *key, int32_t len) {
+        if (len > *maxlen) {
+                *maxlen = len;
+                *out = *key;
+                out->len = len;
+        }
+}
+
+/*
+ * Plans a split: reserves the buffer for the separator and sets r->keyout to a key as long as the longest separator
+ * the split can produce, for the parent's planning. An internal split uses the first key of the right node. A leaf
+ * split cuts it after the first byte where it differs from the last key of the left node (prefix_separator()), so
+ * the bound is taken over the pairs of keys that can become adjacent: neighbours in the node and the new key with any
+ * key of the node.
+ */
+static int internal_parent_rec(struct path *p, int idx) {
+        struct rung  *r    = &p->rung[idx];
+        struct node  *n    = r->page.node;
+        bool          leaf = is_leaf(n);
+        SLOT_DEFINE(s, n);
+        struct t2_buf nkey;
+        struct t2_buf prev = {};
         int32_t       maxlen;
-        int32_t       keylen;
         ASSERT(r->allocated.node != NULL);
         rec_todo(p, idx, &s);
-        maxlen = buf_len(s.rec.key);
-        r->keyout = *s.rec.key;
-        for (int32_t i = 0; i < nr(r->page.node); ++i) {
+        nkey = *s.rec.key;
+        maxlen = leaf ? 0 : buf_len(&nkey);
+        r->keyout = nkey;
+        for (int32_t i = 0; i < nr(n); ++i) {
+                struct t2_buf key;
                 rec_get(&s, i);
-                buf_clip_node(s.rec.key, r->page.node);
-                keylen = buf_len(s.rec.key);
-                if (keylen > maxlen) {
-                        maxlen = keylen;
-                        r->keyout = *s.rec.key;
+                buf_clip_node(s.rec.key, n);
+                key = *s.rec.key;
+                if (leaf) {
+                        int32_t common = buf_lcp(&key, &nkey);
+                        if (i > 0) {
+                                sep_bound(&maxlen, &r->keyout, &key, min_32(buf_len(&key), buf_lcp(&prev, &key) + 1));
+                        }
+                        sep_bound(&maxlen, &r->keyout, &key, min_32(buf_len(&key), common + 1));
+                        sep_bound(&maxlen, &r->keyout, &nkey, min_32(buf_len(&nkey), common + 1));
+                        prev = key;
+                } else {
+                        sep_bound(&maxlen, &r->keyout, &key, buf_len(&key));
                 }
         }
         ptr_buf(r->allocated.node, &r->valout);
