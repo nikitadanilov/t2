@@ -45,7 +45,6 @@ enum {
         MAX_ERR_CODE      =    1024,
         MAX_ERR_DEPTH     =      16,
         MAX_CACHELINE     =      64,
-        MAX_SEPARATOR_CUT =      10,
         MAX_PREFIX        =       8,
         MAX_ALLOC_BUCKET  =      32,
         MAX_TREE_NR       =    1024
@@ -77,7 +76,7 @@ enum {
 
 #define EXPENSIVE_ASSERTS_ON (0)
 #define SHADOW_CHECK_ON (0)
-#define USE_PREFIX_SEPARATORS (0) /* TODO: Fix deletion with this enabled. */
+#define USE_PREFIX_SEPARATORS (0)
 #define REF_DEBUG (0)
 #define NREC_ENABLED (0)
 enum { NODE_LOGGING = false };
@@ -2557,15 +2556,18 @@ static void heads_delete(struct node *n, int32_t idx, int32_t nr) { /* nr: befor
 static int32_t prefix_separator(const struct t2_buf *l, struct t2_buf *r, int level) {
         ASSERT(buf_cmp(l, r) < 0);
         if (USE_PREFIX_SEPARATORS) {
-                int i;
-                for (i = 0; i < MAX_SEPARATOR_CUT; ++i) {
-                        r->len--;
-                        if (buf_cmp(l, r) >= 0) {
-                                ++r->len;
-                                break;
-                        }
+                /* The shortest prefix of r greater than l ends at the first byte where they differ. */
+                const uint8_t *a   = l->addr;
+                const uint8_t *b   = r->addr;
+                int32_t        m   = min_32(buf_len(l), buf_len(r));
+                int32_t        i   = 0;
+                int32_t        len = buf_len(r);
+                while (i < m && a[i] == b[i]) {
+                        ++i;
                 }
-                CMOD(l[level].sepcut, i);
+                r->len = min_32(i + 1, len);
+                ASSERT(buf_cmp(l, r) < 0);
+                CMOD(l[level].sepcut, len - r->len);
         }
         return r->len;
 }
@@ -3524,11 +3526,6 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
         return down;
 }
 
-static bool should_split(const struct node *n) {
-        /* Keep enough free space in the internal nodes, to be able to update the delimiting key. */
-        return USE_PREFIX_SEPARATORS ? (level(n) >= 2 && NCALL(n, free(n)) < MAX_SEPARATOR_CUT) : false;
-}
-
 static int insert_prep(struct path *p) {
         struct t2_rec  irec = {};
         int            idx = p->used;
@@ -3544,7 +3541,7 @@ static int insert_prep(struct path *p) {
         do {
                 struct rung *r = &p->rung[idx];
                 page_write(&r->page, p->tx);
-                if (can_insert(r->page.node, rec) && !should_split(r->page.node) && !(r->flags & MUSTPL)) {
+                if (can_insert(r->page.node, rec) && !(r->flags & MUSTPL)) {
                         break;
                 } else {
                         r->pd.id = policy_select(p, idx);
