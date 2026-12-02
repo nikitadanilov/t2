@@ -3362,10 +3362,8 @@ static void path_txadd(struct path *p) {
                 for (int i = 0; i <= p->used; ++i) {
                         struct rung *r = &p->rung[i];
                         struct node *a = r->allocated.node;
-                        if (r->flags & ALUSED) {
+                        if (r->flags & ALUSED) { /* An unused allocation is not logged: post() would dirty it. */
                                 pos += txadd_code(a, &txr[pos], T2_TXR_ALLOC);
-                        } else if (UNLIKELY(a != NULL && EISOK(a))) {
-                                pos += txadd_code(a, &txr[pos], T2_TXR_DEALLOC);
                         }
                         if (UNLIKELY(r->flags & DELEMP)) {
                                 pos += txadd_code(r->page.node, &txr[pos], T2_TXR_DEALLOC);
@@ -3380,8 +3378,10 @@ static void path_txadd(struct path *p) {
                                 pos += txadd(&r->allocated, &txr[pos], &nob);
                         }
                 }
-                pos += txadd_code(p->newroot.node, &txr[pos], p->rung[0].flags & UNROOT ? T2_TXR_DEALLOC : T2_TXR_ALLOC);
-                pos += txadd(&p->newroot,          &txr[pos], &nob);
+                if (!(p->rung[0].flags & UNROOT)) {
+                        pos += txadd_code(p->newroot.node, &txr[pos], T2_TXR_ALLOC);
+                        pos += txadd(&p->newroot,          &txr[pos], &nob);
+                }
                 pos += txadd(&p->sb,               &txr[pos], &nob);
                 ASSERT(pos <= path_txr_nr(p));
                 TXCALL(te, post(te, p->tx, nob, pos, txr));
