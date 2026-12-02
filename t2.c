@@ -76,7 +76,6 @@ enum {
 
 #define EXPENSIVE_ASSERTS_ON (0)
 #define SHADOW_CHECK_ON (0)
-#define USE_PREFIX_SEPARATORS (0)
 #define REF_DEBUG (0)
 #define NREC_ENABLED (0)
 enum { NODE_LOGGING = false };
@@ -1499,7 +1498,6 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
         ENABLED(!IOCACHE);
         SWITCH(HAS_DEFAULT_FORMAT);
         SWITCH(DEFAULT_TE);
-        SWITCH(USE_PREFIX_SEPARATORS);
         mod = t2_init(&param->conf);
         if (EISERR(mod) && (flags & T2_INIT_VERBOSE)) {
                 t2_error_print();
@@ -2553,22 +2551,24 @@ static void heads_delete(struct node *n, int32_t idx, int32_t nr) { /* nr: befor
 
 /* @policy */
 
-static int32_t prefix_separator(const struct t2_buf *l, struct t2_buf *r, int level) {
-        ASSERT(buf_cmp(l, r) < 0);
-        if (USE_PREFIX_SEPARATORS) {
-                /* The shortest prefix of r greater than l ends at the first byte where they differ. */
-                const uint8_t *a   = l->addr;
-                const uint8_t *b   = r->addr;
-                int32_t        m   = min_32(buf_len(l), buf_len(r));
-                int32_t        i   = 0;
-                int32_t        len = buf_len(r);
-                while (i < m && a[i] == b[i]) {
-                        ++i;
-                }
-                r->len = min_32(i + 1, len);
-                ASSERT(buf_cmp(l, r) < 0);
-                CMOD(l[level].sepcut, len - r->len);
+static int32_t buf_lcp(const struct t2_buf *a, const struct t2_buf *b) { /* Length of the common prefix. */
+        const uint8_t *x = a->addr;
+        const uint8_t *y = b->addr;
+        int32_t        m = min_32(buf_len(a), buf_len(b));
+        int32_t        i = 0;
+        while (i < m && x[i] == y[i]) {
+                ++i;
         }
+        return i;
+}
+
+static int32_t prefix_separator(const struct t2_buf *l, struct t2_buf *r, int level) {
+        /* The shortest prefix of r greater than l ends at the first byte where they differ. */
+        int32_t len = buf_len(r);
+        ASSERT(buf_cmp(l, r) < 0);
+        r->len = min_32(buf_lcp(l, r) + 1, len);
+        ASSERT(buf_cmp(l, r) < 0);
+        CMOD(l[level].sepcut, len - r->len);
         return r->len;
 }
 
@@ -2687,7 +2687,7 @@ static int split_right_exec_insert(struct path *p, int idx) {
                         s.node = right;
                         rec_get(&s, 0);
                         rkey = *s.rec.key;
-                        if (USE_PREFIX_SEPARATORS && is_leaf(right)) {
+                        if (is_leaf(right)) {
                                 struct t2_buf lkey = {};
                                 s.node = left;
                                 rec_get(&s, nr(left) - 1);
@@ -2739,8 +2739,8 @@ static struct page *brother(struct rung *r, enum dir d) {
  *
  * When internal nodes are merged, the first record of the right node gets the separator as its key.
  *
- * With USE_PREFIX_SEPARATORS, a new separator that follows from a merge of leaves (LEAFSEP) is shortened against the
- * last key of the merged leaf (delete_prefix()), as leaf splits shorten theirs (split_right_exec_insert()).
+ * A new separator that follows from a merge of leaves (LEAFSEP) is shortened against the last key of the merged leaf
+ * (delete_prefix()), as leaf splits shorten theirs (split_right_exec_insert()).
  *
  * delete_prep() locks the nodes and pre-allocates the nodes for the splits (delete_plan_insert()), so that execution
  * cannot fail. A merge happens only if the right brother was locked during planning.
@@ -2899,7 +2899,7 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 rec_delete(n, r->pos + 1, &r->page.cap);
                                 if (c->flags & SEPCHG) { /* Insert the new separator. */
                                         ptr_buf(nephew->node, &c->valout);
-                                        if (USE_PREFIX_SEPARATORS && (c->flags & LEAFSEP)) {
+                                        if (c->flags & LEAFSEP) {
                                                 delete_prefix(p, idx, &c->keyout);
                                         }
                                         insert = true;
@@ -11796,12 +11796,10 @@ static void gdelete_ut_with(struct t2 *mod, struct t2_tx *tx) {
         printf("empty: %"PRId64" merge: %"PRId64" cousin: %"PRId64" sepchg: %"PRId64" split: %"PRId64" root: %"PRId64" ",
                GVAL(delete_empty) - c0.delete_empty, GVAL(delete_merge) - c0.delete_merge, GVAL(delete_cousin) - c0.delete_cousin,
                GVAL(delete_sepchg) - c0.delete_sepchg, GVAL(delete_split) - c0.delete_split, GVAL(delete_root) - c0.delete_root);
-        if (USE_PREFIX_SEPARATORS) {
-                printf("prefix: %"PRId64" ", GVAL(delete_prefix) - c0.delete_prefix);
-        }
+        printf("prefix: %"PRId64" ", GVAL(delete_prefix) - c0.delete_prefix);
         if (GVAL(delete_empty) == c0.delete_empty || GVAL(delete_merge) == c0.delete_merge || GVAL(delete_cousin) == c0.delete_cousin ||
             GVAL(delete_sepchg) == c0.delete_sepchg || GVAL(delete_split) == c0.delete_split ||
-            (USE_PREFIX_SEPARATORS && GVAL(delete_prefix) == c0.delete_prefix)) {
+            GVAL(delete_prefix) == c0.delete_prefix) {
                 IMMANENTISE("Some rebalancing did not happen.");
         }
 #endif
