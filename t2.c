@@ -759,7 +759,8 @@ enum rung_flags {
         SELFSH = 1ull << 4,
         MUSTPL = 1ull << 5,
         UNROOT = 1ull << 6,
-        DELEMP = 1ull << 7
+        DELEMP = 1ull << 7,
+        LEAFSEP = 1ull << 8
 };
 
 enum policy_id {
@@ -878,6 +879,7 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t delete_sepchg;
         int64_t delete_split;
         int64_t delete_root;
+        int64_t delete_prefix;
         int64_t hint_hit;
         int64_t hint_miss;
         int64_t heads_hit;
@@ -2718,7 +2720,9 @@ static struct page *brother(struct rung *r, enum dir d) {
  *     DELEMP: the rung's node is empty: remove it from its parent;
  *     DELDEX: the rung's right brother is empty: remove it from its parent;
  *     SEPCHG: the separator of the rung's right brother changed to r->keyout;
- *     ALUSED: the rung's node was split: insert r->keyout and r->valout in the parent.
+ *     ALUSED: the rung's node was split: insert r->keyout and r->valout in the parent;
+ *     LEAFSEP: with DELDEX or SEPCHG: the change started with a merge of leaves and no internal nodes were merged, so
+ *              the last key of the path's leaf is the largest key left of the new separator.
  *
  * An empty node is removed from its parent, which can become empty in turn. The removal does not change the
  * separators, because the key of the first record of an internal node is not used for routing (see internal_search()).
@@ -2732,6 +2736,9 @@ static struct page *brother(struct rung *r, enum dir d) {
  * so it is inserted, which can split the ancestor, its ancestors and the root.
  *
  * When internal nodes are merged, the first record of the right node gets the separator as its key.
+ *
+ * With USE_PREFIX_SEPARATORS, a new separator that follows from a merge of leaves (LEAFSEP) is shortened against the
+ * last key of the merged leaf (delete_prefix()), as leaf splits shorten theirs (split_right_exec_insert()).
  *
  * delete_prep() locks the nodes and pre-allocates the nodes for the splits (delete_plan_insert()), so that execution
  * cannot fail. A merge happens only if the right brother was locked during planning.
@@ -2822,6 +2829,18 @@ static struct t2_buf *scratch_copy(struct rung *r, const struct t2_buf *key) {
         return &r->scratch;
 }
 
+static void delete_prefix(struct path *p, int idx, struct t2_buf *sep) { /* See LEAFSEP. */
+        struct node *leaf = p->rung[p->used].page.node;
+        int32_t      len  = buf_len(sep);
+        SLOT_DEFINE(s, leaf);
+        ASSERT(is_leaf(leaf) && nr(leaf) > 0);
+        rec_get(&s, nr(leaf) - 1);
+        buf_clip_node(s.rec.key, leaf);
+        if (prefix_separator(s.rec.key, sep, level(p->rung[idx].page.node)) < len) {
+                CINC(delete_prefix);
+        }
+}
+
 static void key_save(struct rung *r, const struct t2_buf *key) {
         r->keyout = *scratch_copy(r, key);
 }
@@ -2878,6 +2897,9 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 rec_delete(n, r->pos + 1, &r->page.cap);
                                 if (c->flags & SEPCHG) { /* Insert the new separator. */
                                         ptr_buf(nephew->node, &c->valout);
+                                        if (USE_PREFIX_SEPARATORS && (c->flags & LEAFSEP)) {
+                                                delete_prefix(p, idx, &c->keyout);
+                                        }
                                         insert = true;
                                         CINC(delete_sepchg);
                                 }
@@ -2887,16 +2909,16 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 if (c->flags & DELDEX) {
                                         rec_delete(right->node, 0, &right->cap);
                                         if (nr(right->node) == 0) {
-                                                r->flags |= DELDEX;
+                                                r->flags |= DELDEX | (c->flags & LEAFSEP);
                                         } else {
                                                 SLOT_DEFINE(s, right->node);
                                                 rec_get(&s, 0);
                                                 key_save(r, s.rec.key);
-                                                r->flags |= SEPCHG;
+                                                r->flags |= SEPCHG | (c->flags & LEAFSEP);
                                         }
                                 } else {
                                         r->keyout = c->keyout;
-                                        r->flags |= SEPCHG;
+                                        r->flags |= SEPCHG | (c->flags & LEAFSEP);
                                 }
                         }
                 } else if (c->flags & ALUSED) {
@@ -2927,8 +2949,8 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 CINC(delete_cousin);
                         }
                         delete_merge(&r->page, right, sep);
-                        r->flags |= DELDEX;
-                        r->flags &= ~SEPCHG;
+                        r->flags &= ~(SEPCHG | LEAFSEP);
+                        r->flags |= DELDEX | (is_leaf(n) ? LEAFSEP : 0);
                 }
         }
         return !!(r->flags & (DELEMP | DELDEX | SEPCHG | ALUSED));
@@ -5954,6 +5976,7 @@ static void counters_print(uint64_t flags) {
                 printf("delete.sepchg:       %10"PRId64"\n", GVAL(delete_sepchg));
                 printf("delete.split:        %10"PRId64"\n", GVAL(delete_split));
                 printf("delete.root:         %10"PRId64"\n", GVAL(delete_root));
+                printf("delete.prefix:       %10"PRId64"\n", GVAL(delete_prefix));
                 printf("hint.hit:            %10"PRId64"\n", GVAL(hint_hit));
                 printf("hint.miss:           %10"PRId64"\n", GVAL(hint_miss));
                 printf("heads.hit:           %10"PRId64"\n", GVAL(heads_hit));
@@ -11776,8 +11799,12 @@ static void gdelete_ut_with(struct t2 *mod, struct t2_tx *tx) {
         printf("empty: %"PRId64" merge: %"PRId64" cousin: %"PRId64" sepchg: %"PRId64" split: %"PRId64" root: %"PRId64" ",
                GVAL(delete_empty) - c0.delete_empty, GVAL(delete_merge) - c0.delete_merge, GVAL(delete_cousin) - c0.delete_cousin,
                GVAL(delete_sepchg) - c0.delete_sepchg, GVAL(delete_split) - c0.delete_split, GVAL(delete_root) - c0.delete_root);
+        if (USE_PREFIX_SEPARATORS) {
+                printf("prefix: %"PRId64" ", GVAL(delete_prefix) - c0.delete_prefix);
+        }
         if (GVAL(delete_empty) == c0.delete_empty || GVAL(delete_merge) == c0.delete_merge || GVAL(delete_cousin) == c0.delete_cousin ||
-            GVAL(delete_sepchg) == c0.delete_sepchg || GVAL(delete_split) == c0.delete_split) {
+            GVAL(delete_sepchg) == c0.delete_sepchg || GVAL(delete_split) == c0.delete_split ||
+            (USE_PREFIX_SEPARATORS && GVAL(delete_prefix) == c0.delete_prefix)) {
                 IMMANENTISE("Some rebalancing did not happen.");
         }
 #endif
