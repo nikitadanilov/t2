@@ -279,8 +279,10 @@ function bft() {
         echo "$warn_prefix expected local adapter manifest '$manifest' was not found."
         return 0
     fi
-    run cargo build --manifest-path "$manifest" --release
-    if [ $? != 0 ] ;then
+    # Not run(): a failed adapter build (e.g., dependencies that need a newer Rust) must not abort the build: an
+    # existing library is kept.
+    echo cargo build --manifest-path "$manifest" --release
+    if ! cargo build --manifest-path "$manifest" --release ;then
         echo "$warn_prefix cargo build failed."
         return 0
     fi
