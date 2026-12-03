@@ -2568,6 +2568,31 @@ static void heads_set(struct node *n, int32_t idx, const void *key, int32_t klen
 
 /* @policy */
 
+static void key0_fix(struct node *n, struct cap *cap) {
+        /*
+         * The first key of an internal node is not used for routing, but must be less than the second. The keys of the
+         * first child can be less than the first key, so a separator cut against them can be too: then make the first
+         * key empty.
+         */
+        if (!is_leaf(n) && nr(n) > 1) {
+                SLOT_DEFINE(s, n);
+                struct t2_buf k0;
+                rec_get(&s, 0);
+                k0 = *s.rec.key;
+                rec_get(&s, 1);
+                if (buf_cmp(&k0, s.rec.key) >= 0) {
+                        taddr_t       addr  = internal_get(n, 0);
+                        struct t2_buf ptr;
+                        struct t2_buf empty = { .len = 0, .addr = &addr };
+                        struct t2_rec rec   = { .key = &empty, .val = addr_buf(&addr, &ptr) };
+                        if (rec_replace(n, 0, &rec, cap) != 0) {
+                                rec_delete(n, 0, cap);
+                                NOFAIL(rec_insert(n, 0, &rec, cap));
+                        }
+                }
+        }
+}
+
 static int32_t buf_lcp(const struct t2_buf *a, const struct t2_buf *b) { /* Length of the common prefix. */
         const uint8_t *x = a->addr;
         const uint8_t *y = b->addr;
@@ -2726,6 +2751,9 @@ static int split_right_exec_insert(struct path *p, int idx) {
                 s.idx++;
                 ASSERT(s.idx <= nr(s.node));
                 NOFAIL(NCALL(s.node, insert(&s, &g->cap)));
+                if (s.idx == 1) {
+                        key0_fix(s.node, &g->cap);
+                }
                 if (r->flags & ALUSED) {
                         struct t2_buf rkey;
                         s.node = right;
@@ -3122,6 +3150,9 @@ static int shift_right_exec_insert(struct path *p, int idx) {
                 buf_clip_node(s.rec.key, leaf);
                 prefix_separator(s.rec.key, &child->keyout, level(leaf));
                 if (rec_replace(left->node, pos, &sep, &left->cap) == 0) {
+                        if (pos == 1) {
+                                key0_fix(left->node, &left->cap);
+                        }
                         return 0;
                 }
                 rec_delete(left->node, pos, &left->cap);
@@ -11741,8 +11772,8 @@ static int gd_op(uint32_t i, int op) { /* op: 0 lookup, 1 insert, 2 delete. */
         uint8_t       scr[sizeof key];
         uint64_t      val = i;
         uint64_t      got = 0;
-        uint32_t      h    = (uint32_t)(((uint64_t)(gd.pair ? i >> 1 : i) + 1) * 0x9e3779b97f4a7c15ull >> 40); /* A pair: equal lengths. */
-        int32_t       len  = 4 + (h % 2 == 0 ? gd.extra : (int32_t)(h % 4) + gd.pair);
+        uint32_t      h    = (uint32_t)(((uint64_t)i + 1) * 0x9e3779b97f4a7c15ull >> 40);
+        int32_t       len  = 4 + (h % 2 == 0 || gd.pair ? gd.extra : (int32_t)(h % 4)); /* Pairs: all long. */
         struct t2_buf keyb = { .len = len, .addr = key };
         struct t2_buf copy = { .len = len, .addr = scr };
         struct t2_buf valb = op == 0 ? BUF_VAL(got) : BUF_VAL(val);
@@ -11927,6 +11958,9 @@ static void gdelete_ut_with(struct t2 *mod, struct t2_tx *tx) {
                 if (i == GD_ATTEMPTS) {
                         IMMANENTISE("No delete split the root.");
                 }
+                t2_tree_close(gd.t); /* The tree never loses height: start each attempt with a new one. */
+                gd.t = WITH_TX(mod, tx, t2_tree_create(&ttype, tx));
+                ASSERT(EISOK(gd.t));
         }
         gd.pair  = false;
 #if COUNTERS
