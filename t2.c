@@ -2421,7 +2421,7 @@ static void radixmap_update(struct node *n) {
                 if (m->utmost || m->prefix.len == -1) {
                         struct t2_buf l;
                         struct t2_buf r;
-                        rec_get(&s, 0);
+                        rec_get(&s, !is_leaf(n)); /* The first key of an internal node is empty. */
                         l = *s.rec.key;
                         rec_get(&s, nr(n) - 1);
                         r = *s.rec.key;
@@ -2440,10 +2440,10 @@ static void radixmap_update(struct node *n) {
                 rec_get(&s, i);
                 if (LIKELY(s.rec.key->len > plen)) {
                         ch = ((uint8_t *)s.rec.key->addr)[plen];
-                } else {
+                } else { /* The first key, or the second of an internal node, equal to the prefix. */
                         ch = -1;
                         pidx = 0;
-                        ASSERT(i == 0);
+                        ASSERT(i == 0 || (i == 1 && !is_leaf(n)));
                 }
                 if (prev < ch) {
                         for (; prev < ch; ++prev) {
@@ -2568,27 +2568,22 @@ static void heads_set(struct node *n, int32_t idx, const void *key, int32_t klen
 
 /* @policy */
 
-static void key0_fix(struct node *n, struct cap *cap) {
+static void key0_clear(struct node *n, struct cap *cap) {
         /*
-         * The first key of an internal node is not used for routing, but must be less than the second. The keys of the
-         * first child can be less than the first key, so a separator cut against them can be too: then make the first
-         * key empty.
+         * The first record of an internal node has an empty key: the node routes keys less than its second key to the
+         * first child, and the key a split passes up or a delete saves is taken before it is cleared.
          */
-        if (!is_leaf(n) && nr(n) > 1) {
-                SLOT_DEFINE(s, n);
-                struct t2_buf k0;
-                rec_get(&s, 0);
-                k0 = *s.rec.key;
-                rec_get(&s, 1);
-                if (buf_cmp(&k0, s.rec.key) >= 0) {
-                        taddr_t       addr  = internal_get(n, 0);
-                        struct t2_buf ptr;
-                        struct t2_buf empty = { .len = 0, .addr = &addr };
-                        struct t2_rec rec   = { .key = &empty, .val = addr_buf(&addr, &ptr) };
-                        if (rec_replace(n, 0, &rec, cap) != 0) {
-                                rec_delete(n, 0, cap);
-                                NOFAIL(rec_insert(n, 0, &rec, cap));
-                        }
+        SLOT_DEFINE(s, n);
+        ASSERT(!is_leaf(n) && nr(n) > 0);
+        rec_get(&s, 0);
+        if (buf_len(s.rec.key) > 0) {
+                taddr_t       addr  = internal_get(n, 0);
+                struct t2_buf ptr;
+                struct t2_buf empty = { .len = 0, .addr = &addr };
+                struct t2_rec rec   = { .key = &empty, .val = addr_buf(&addr, &ptr) };
+                if (rec_replace(n, 0, &rec, cap) != 0) {
+                        rec_delete(n, 0, cap);
+                        NOFAIL(rec_insert(n, 0, &rec, cap));
                 }
         }
 }
@@ -2632,7 +2627,10 @@ static bool nodes_ordered(struct node *left, struct node *right) {
         rec_get(&s, utmost(left, RIGHT));
         l = *s.rec.key;
         s.node = right;
-        rec_get(&s, utmost(left, LEFT));
+        if (!is_leaf(right) && nr(right) < 2) {
+                return true;
+        }
+        rec_get(&s, is_leaf(right) ? utmost(left, LEFT) : 1); /* The first key of an internal node is empty. */
         r = *s.rec.key;
         return mcmp(l.addr, l.len, r.addr, r.len) < 0;
 }
@@ -2751,9 +2749,6 @@ static int split_right_exec_insert(struct path *p, int idx) {
                 s.idx++;
                 ASSERT(s.idx <= nr(s.node));
                 NOFAIL(NCALL(s.node, insert(&s, &g->cap)));
-                if (s.idx == 1) {
-                        key0_fix(s.node, &g->cap);
-                }
                 if (r->flags & ALUSED) {
                         struct t2_buf rkey;
                         s.node = right;
@@ -2767,6 +2762,9 @@ static int split_right_exec_insert(struct path *p, int idx) {
                                 prefix_separator(&lkey, &rkey, level(left));
                         }
                         key_save(r, &rkey);
+                        if (!is_leaf(right)) {
+                                key0_clear(right, &r->allocated.cap);
+                        }
                         ptr_buf(right, &r->valout);
                         cap_normalise(&r->allocated.cap, nsize(right));
                         cap_normalise(&r->page.cap, nsize(left));
@@ -2942,22 +2940,9 @@ static int split_right_exec_delete(struct path *p, int idx) {
                 struct page *nephew  = brother(c, RIGHT);
                 bool         sibling = r->pos + 1 < nr(n); /* Is the nephew a child of n? */
                 if (c->flags & DELEMP) {
-                        if (r->pos == 0 && nr(n) > 1) {
-                                /*
-                                 * Keep the first key: the second key can be greater than the keys that will be
-                                 * inserted in the second child, which would leave the keys of n unsorted.
-                                 */
-                                SLOT_DEFINE(s, n);
-                                struct t2_buf ptr;
-                                taddr_t       addr;
-                                rec_get(&s, 0);
-                                scratch_copy(r, s.rec.key);
-                                addr = internal_get(n, 1);
-                                rec_delete(n, 1, &r->page.cap);
-                                rec_delete(n, 0, &r->page.cap);
-                                NOFAIL(rec_insert(n, 0, &(struct t2_rec) { .key = &r->scratch, .val = addr_buf(&addr, &ptr) }, &r->page.cap));
-                        } else {
-                                rec_delete(n, r->pos, &r->page.cap);
+                        rec_delete(n, r->pos, &r->page.cap);
+                        if (r->pos == 0 && nr(n) > 0) {
+                                key0_clear(n, &r->page.cap);
                         }
                         if (nr(n) == 0) {
                                 ASSERT(idx > 0);
@@ -2988,6 +2973,7 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                                 SLOT_DEFINE(s, right->node);
                                                 rec_get(&s, 0);
                                                 key_save(r, s.rec.key);
+                                                key0_clear(right->node, &right->cap);
                                                 r->flags |= SEPCHG | (c->flags & LEAFSEP);
                                         }
                                 } else {
@@ -3150,9 +3136,6 @@ static int shift_right_exec_insert(struct path *p, int idx) {
                 buf_clip_node(s.rec.key, leaf);
                 prefix_separator(s.rec.key, &child->keyout, level(leaf));
                 if (rec_replace(left->node, pos, &sep, &left->cap) == 0) {
-                        if (pos == 1) {
-                                key0_fix(left->node, &left->cap);
-                        }
                         return 0;
                 }
                 rec_delete(left->node, pos, &left->cap);
@@ -3736,13 +3719,6 @@ static int delete_plan_keys(struct path *p, int top) { /* Reserve the buffers fo
                         }
                 }
         }
-        if (top <= p->used && p->rung[top - 1].pos == 0) { /* The first child of rung top - 1 is removed. */
-                struct rung *r = &p->rung[top - 1];
-                SLOT_DEFINE(s, r->page.node);
-                rec_get(&s, 0);
-                buf_clip_node(s.rec.key, r->page.node);
-                return scratch_reserve(p, top - 1, buf_len(s.rec.key));
-        }
         return 0;
 }
 
@@ -3837,8 +3813,8 @@ static int root_add(struct path *p) {
                 p->rung[0].flags |= UNROOT;
                 return 0; /* Nothing to do. */
         }
-        rec_get(&s, 0);
         s.node = p->newroot.node;
+        s.rec.key = &(struct t2_buf){ .len = 0, .addr = &ptr };
         s.rec.val = ptr_buf(oldroot, &ptr);
         NOFAIL(NCALL(s.node, insert(&s, &p->newroot.cap)));
         s.idx = 1;
@@ -7188,7 +7164,7 @@ static void simple_fini(struct node *n) {
 
 static void update_utmost(struct node *n, int32_t nr, int32_t idx) {
         if (LIKELY(n->radix != NULL)) {
-                n->radix->utmost |= (idx == 0 || idx >= nr - 1);
+                n->radix->utmost |= (idx <= !is_leaf(n) || idx >= nr - 1); /* See radixmap_update(). */
         }
 }
 
@@ -11714,6 +11690,7 @@ static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const stru
                 rec_get(&s, i);
                 key = *s.rec.key;
                 TREE_CHECK(n, i == 0 || buf_cmp(&prev, &key) < 0);
+                TREE_CHECK(n, i > 0 || is_leaf(n) || buf_len(&key) == 0);
                 TREE_CHECK(n, hb == NULL || (i < hb->cap && hb->h[i] == hhead(key.addr, key.len)));
                 if (i > 0 || is_leaf(n)) {
                         TREE_CHECK(n, lo == NULL || buf_cmp(lo, &key) <= 0);
@@ -12069,6 +12046,8 @@ static void nf_sync(struct nf_node *x) { /* As unlock() does. */
         heads_update(&x->n);
 }
 
+static bool nf_insert(struct nf_node *x, struct nf_rec *r);
+
 static void nf_make(struct nf_node *x) {
         struct header *h;
         SET0(x);
@@ -12091,6 +12070,10 @@ static void nf_make(struct nf_node *x) {
         NF_ASSERT(nf.nt->ops->check(&x->n));
         NF_ASSERT(nf.nt->ops->nr(&x->n) == 0);
         NF_ASSERT(0 < nf.nt->ops->free(&x->n) && nf.nt->ops->free(&x->n) < nsize(&x->n));
+        if (nf.level > 0) { /* As in a tree, the first key of an internal node is empty. */
+                struct nf_rec first = { .klen = 0, .vlen = sizeof(taddr_t) };
+                NF_ASSERT(nf_insert(x, &first));
+        }
 }
 
 static void nf_fini(struct nf_node *x) {
@@ -12144,6 +12127,10 @@ static int32_t nf_position(struct nf_node *x, struct nf_rec *r, bool *found) { /
         return i - 1;
 }
 
+static bool nf_at(int32_t got, int32_t want) { /* Below the radix prefix an internal node returns -1: the first child. */
+        return got == want || (nf.level > 0 && want == 0 && got == -1);
+}
+
 static void nf_verify(struct nf_node *x) {
         struct heads *hb = (void *)((uintptr_t)x->n.heads & ~HEADS_SKIP);
         SLOT_DEFINE(s, &x->n);
@@ -12162,7 +12149,7 @@ static void nf_verify(struct nf_node *x) {
                 NF_ASSERT(buf_cmp(s.rec.key, &key) == 0);
                 NF_ASSERT(buf_cmp(s.rec.val, &val) == 0);
                 NF_ASSERT(hb == NULL || (i < hb->cap && hb->h[i] == hhead(key.addr, key.len)));
-                NF_ASSERT(nf_search(x, &x->rec[i], &found) == i && found);
+                NF_ASSERT(nf_at(nf_search(x, &x->rec[i], &found), i) && (found || (nf.level > 0 && i == 0)));
         }
         for (int i = 0; i < 16; ++i) {
                 struct nf_rec r;
@@ -12172,7 +12159,7 @@ static void nf_verify(struct nf_node *x) {
                 nf_random(&r);
                 pos = nf_position(x, &r, &mfound);
                 if (!mfound) {
-                        NF_ASSERT(nf_search(x, &r, &found) == pos && !found);
+                        NF_ASSERT(nf_at(nf_search(x, &r, &found), pos) && !found);
                 }
         }
 }
@@ -12228,7 +12215,7 @@ static void nf_merge(struct nf_node *x, struct nf_node *y) { /* Move all records
         while (can && y->nr > 0) { /* As merge() does, through the operations of the format. */
                 struct nf_rec r = y->rec[0];
                 nf_delete(y, 0);
-                NF_ASSERT(nf_insert(x, &r));
+                NF_ASSERT(nf_insert(x, &r)); /* The empty first key of an internal y is already in x. */
         }
 }
 
@@ -12237,11 +12224,12 @@ static void nf_format(void) {
         struct nf_node *y = SAFE_ALLOC(mem_alloc(sizeof *y));
         struct nf_rec   r;
         int             full = 0;
+        int32_t         base = nf.level > 0; /* The empty first key of an internal node stays. */
         nf_make(x);
         nf_verify(x);
         for (int i = 0; i < NF_OPS; ++i) { /* Random inserts and deletes, the node mostly full. */
-                if (x->nr > 0 && (rand() % 3 == 0 || full > 0)) {
-                        nf_delete(x, rand() % x->nr);
+                if (x->nr > base && (rand() % 3 == 0 || full > 0)) {
+                        nf_delete(x, base + rand() % (x->nr - base));
                         full = max_32(full - 1, 0);
                 } else {
                         nf_random(&r);
@@ -12253,8 +12241,8 @@ static void nf_format(void) {
                         nf_verify(x);
                 }
         }
-        while (x->nr > 0) { /* Delete from both ends and the middle. */
-                nf_delete(x, (x->nr % 3) * (x->nr - 1) / 2);
+        while (x->nr > base) { /* Delete from both ends and the middle. */
+                nf_delete(x, base + ((x->nr - base) % 3) * (x->nr - base - 1) / 2);
         }
         nf_verify(x);
         for (int i = 0; i < 100; ++i) { /* Merges: the keys of y are greater than the keys of x. */
