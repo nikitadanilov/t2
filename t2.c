@@ -10688,6 +10688,397 @@ static struct t2_storage *file_storage_prep(const char *path, int32_t frag_nr) {
 
 #if UT || BN
 
+/* @cached */
+
+#if UT
+
+/*
+ * Cached storage: a volatile write cache over a substrate, as a device or the page cache has.
+ *
+ * A write is copied into the cache in units of 1 << shift bytes, keeping the latest contents of each unit, and
+ * completes at once: its completion says nothing about durability. A daemon writes random cached units to the
+ * substrate at random times; a sync writes all units cached when it starts, in random order, then syncs the substrate.
+ * Reads see the cache over the substrate. Killing the process loses the cache, leaving in the substrate an arbitrary
+ * subset of the writes since the last sync, torn at unit boundaries: a crash as after a power failure.
+ */
+
+struct cached_unit {
+        struct cached_unit *next;    /* Hash chain. */
+        uint64_t            key;     /* Storage address of the unit, see taddr_saddr(). */
+        int32_t             pos;     /* Index in cached_storage::dirty. */
+        uint64_t            version; /* Bumped by every write of the unit. */
+        char                data[];
+};
+
+struct cached_storage {
+        struct t2_storage    gen;
+        struct t2_storage   *substrate;
+        int                  shift;       /* Unit size: the granularity of torn writes. */
+        int                  hshift;
+        int                  sleep_range; /* Daemon pauses, microseconds. */
+        int                  batch;       /* Units written by the daemon at once, at most. */
+        uint64_t             seed;        /* 0: from the time. */
+        struct cached_unit **hash;
+        struct cached_unit **dirty;       /* All cached units, for random choice. */
+        int32_t              nr;
+        int32_t              cap;
+        uint64_t             version;
+        uint64_t             rnd;
+        pthread_mutex_t      lock;        /* Protects the fields above. */
+        pthread_mutex_t      wlock;       /* Serialises write-outs: an older unit never overwrites a newer one. */
+        pthread_t            daemon;
+        bool                 shutdown;
+};
+
+struct cached_done { /* A completed asynchronous write, returned by ->end(). */
+        struct cds_list_head linkage;
+        void                *arg;
+        int32_t              nob;
+};
+
+struct cached_ctx {
+        pthread_mutex_t      lock;
+        pthread_cond_t       cond; /* Signalled when a completion is added. */
+        struct cds_list_head done;
+};
+
+static uint64_t cached_rand(struct cached_storage *cs) { /* Under cs->lock. */
+        cs->rnd ^= cs->rnd << 13;
+        cs->rnd ^= cs->rnd >> 7;
+        cs->rnd ^= cs->rnd << 17;
+        return cs->rnd;
+}
+
+static struct cached_unit **cached_link(struct cached_storage *cs, uint64_t key) {
+        struct cached_unit **link = &cs->hash[ht_hash64(key >> cs->shift) & MASK(cs->hshift)];
+        while (*link != NULL && (*link)->key != key) {
+                link = &(*link)->next;
+        }
+        return link;
+}
+
+static void cached_remove(struct cached_storage *cs, struct cached_unit *u) {
+        struct cached_unit **link = cached_link(cs, u->key);
+        ASSERT(*link == u);
+        *link = u->next;
+        cs->dirty[u->pos] = cs->dirty[--cs->nr];
+        cs->dirty[u->pos]->pos = u->pos;
+        mem_free(u);
+}
+
+static void iov_copy(const struct iovec *iov, int nr, int64_t off, void *buf, int64_t len, bool out) {
+        /* Copies len bytes between buf and the iov at offset off: out of the iov if out, else into it. */
+        for (int i = 0; i < nr && len > 0; ++i) {
+                if (off >= (int64_t)iov[i].iov_len) {
+                        off -= iov[i].iov_len;
+                } else {
+                        int64_t n = min_64(len, iov[i].iov_len - off);
+                        if (out) {
+                                memcpy(buf, iov[i].iov_base + off, n);
+                        } else {
+                                memcpy(iov[i].iov_base + off, buf, n);
+                        }
+                        buf += n;
+                        len -= n;
+                        off = 0;
+                }
+        }
+        ASSERT(len == 0);
+}
+
+static int cached_writeout(struct cached_storage *cs, uint64_t key) { /* Under cs->wlock, not cs->lock. */
+        int32_t             size = 1 << cs->shift;
+        char                buf[size];
+        struct iovec        vec  = { .iov_base = buf, .iov_len = size };
+        struct cached_unit *u;
+        uint64_t            version;
+        int                 result;
+        mutex_lock(&cs->lock);
+        u = *cached_link(cs, key);
+        if (u == NULL) {
+                mutex_unlock(&cs->lock);
+                return 0;
+        }
+        memcpy(buf, u->data, size);
+        version = u->version;
+        mutex_unlock(&cs->lock);
+        result = cs->substrate->op->write(cs->substrate, taddr_make(key, cs->shift), 1, &vec, NULL, NULL);
+        mutex_lock(&cs->lock);
+        u = *cached_link(cs, key);
+        if (u != NULL && u->version == version) { /* Not written again meanwhile: now in the substrate. */
+                cached_remove(cs, u);
+        }
+        mutex_unlock(&cs->lock);
+        return result < 0 ? result : 0;
+}
+
+static void *cached_daemon(void *arg) {
+        struct cached_storage *cs = arg;
+        thread_set_name("t2.cached");
+        while (!READ_ONCE(cs->shutdown)) {
+                uint64_t r;
+                WITH_LOCK_VOID(r = cached_rand(cs), &cs->lock);
+                usleep(r % cs->sleep_range);
+                mutex_lock(&cs->wlock);
+                for (int i = 1 + (r >> 32) % cs->batch; i > 0; --i) {
+                        uint64_t key  = 0;
+                        bool     some = false;
+                        mutex_lock(&cs->lock);
+                        if (cs->nr > 0) {
+                                key  = cs->dirty[cached_rand(cs) % cs->nr]->key;
+                                some = true;
+                        }
+                        mutex_unlock(&cs->lock);
+                        if (!some) {
+                                break;
+                        }
+                        NOFAIL(cached_writeout(cs, key));
+                }
+                mutex_unlock(&cs->wlock);
+        }
+        return NULL;
+}
+
+static int cached_sync(struct t2_storage *storage, bool barrier) {
+        struct cached_storage *cs   = COF(storage, struct cached_storage, gen);
+        uint64_t              *keys = NULL;
+        int32_t                nr;
+        int                    result = 0;
+        mutex_lock(&cs->wlock);
+        mutex_lock(&cs->lock);
+        nr = cs->nr;
+        if (nr > 0) {
+                keys = mem_alloc(nr * sizeof keys[0]);
+                if (keys == NULL) {
+                        result = ERROR(-ENOMEM);
+                } else {
+                        for (int32_t i = 0; i < nr; ++i) { /* All units cached when the sync starts, in random order. */
+                                int32_t j = cached_rand(cs) % (i + 1);
+                                keys[i] = keys[j];
+                                keys[j] = cs->dirty[i]->key;
+                        }
+                }
+        }
+        mutex_unlock(&cs->lock);
+        for (int32_t i = 0; i < nr && result == 0; ++i) {
+                result = cached_writeout(cs, keys[i]);
+        }
+        mutex_unlock(&cs->wlock);
+        mem_free(keys);
+        return result ?: cs->substrate->op->sync(cs->substrate, barrier);
+}
+
+static int cached_init(struct t2_storage *storage, bool make) {
+        struct cached_storage *cs = COF(storage, struct cached_storage, gen);
+        int                    result;
+        ASSERT((int)TADDR_MIN_SHIFT <= cs->shift && cs->shift <= (int)TADDR_MIN_SHIFT + 3 && cs->sleep_range > 0 && cs->batch > 0 &&
+               cs->hshift > 0 && cs->hshift < 32);
+        cs->hash  = mem_alloc((1ull << cs->hshift) * sizeof cs->hash[0]);
+        cs->cap   = 1024;
+        cs->dirty = mem_alloc(cs->cap * sizeof cs->dirty[0]);
+        if (cs->hash == NULL || cs->dirty == NULL) {
+                mem_free(cs->hash);
+                mem_free(cs->dirty);
+                return ERROR(-ENOMEM);
+        }
+        cs->nr       = 0;
+        cs->version  = 0;
+        cs->rnd      = cs->seed ?: (uint64_t)time(NULL) ^ getpid() ^ 0x5851f42d4c957f2dull;
+        cs->shutdown = false;
+        printf("Cached storage: unit %i, seed %"PRIu64".\n", 1 << cs->shift, cs->rnd);
+        NOFAIL(pthread_mutex_init(&cs->lock, NULL));
+        NOFAIL(pthread_mutex_init(&cs->wlock, NULL));
+        result = cs->substrate->op->init(cs->substrate, make);
+        if (result == 0) {
+                NOFAIL(pthread_create(&cs->daemon, NULL, &cached_daemon, cs));
+        }
+        return result;
+}
+
+static void cached_fini(struct t2_storage *storage) {
+        struct cached_storage *cs = COF(storage, struct cached_storage, gen);
+        WRITE_ONCE(cs->shutdown, true);
+        NOFAIL(pthread_join(cs->daemon, NULL));
+        NOFAIL(cached_sync(storage, false)); /* A clean shutdown writes everything. */
+        ASSERT(cs->nr == 0);
+        mem_free(cs->hash);
+        mem_free(cs->dirty);
+        NOFAIL(pthread_mutex_destroy(&cs->wlock));
+        NOFAIL(pthread_mutex_destroy(&cs->lock));
+        cs->substrate->op->fini(cs->substrate);
+}
+
+static struct t2_io_ctx *cached_create(struct t2_storage *storage, int queue) {
+        struct cached_ctx *ctx = mem_alloc(sizeof *ctx);
+        if (ctx != NULL) {
+                NOFAIL(pthread_mutex_init(&ctx->lock, NULL));
+                NOFAIL(pthread_cond_init(&ctx->cond, NULL));
+                CDS_INIT_LIST_HEAD(&ctx->done);
+                return (void *)ctx;
+        } else {
+                return EPTR(-ENOMEM);
+        }
+}
+
+static void cached_done(struct t2_storage *storage, struct t2_io_ctx *arg) {
+        struct cached_ctx *ctx = (void *)arg;
+        ASSERT(cds_list_empty(&ctx->done));
+        NOFAIL(pthread_cond_destroy(&ctx->cond));
+        NOFAIL(pthread_mutex_destroy(&ctx->lock));
+        mem_free(ctx);
+}
+
+static taddr_t cached_alloc(struct t2_storage *storage, int shift_min, int shift_max) {
+        struct cached_storage *cs = COF(storage, struct cached_storage, gen);
+        return cs->substrate->op->alloc(cs->substrate, shift_min, shift_max);
+}
+
+static void cached_free(struct t2_storage *storage, taddr_t addr) {
+        struct cached_storage *cs = COF(storage, struct cached_storage, gen);
+        cs->substrate->op->free(cs->substrate, addr);
+}
+
+static int cached_read(struct t2_storage *storage, taddr_t addr, int nr, struct iovec *dst) {
+        struct cached_storage *cs     = COF(storage, struct cached_storage, gen);
+        int32_t                size   = taddr_ssize(addr);
+        int32_t                unit   = 1 << cs->shift;
+        int32_t                hit    = 0;
+        int                    result = cs->substrate->op->read(cs->substrate, addr, nr, dst);
+        if (result != 0) { /* Perhaps never written to the substrate: the cache can still cover it. */
+                for (int i = 0; i < nr; ++i) {
+                        memset(dst[i].iov_base, 0, dst[i].iov_len);
+                }
+        }
+        mutex_lock(&cs->lock);
+        for (int32_t off = 0; off < size; off += unit) {
+                struct cached_unit *u = *cached_link(cs, taddr_saddr(addr) + off);
+                if (u != NULL) {
+                        iov_copy(dst, nr, off, u->data, unit, false);
+                        ++hit;
+                }
+        }
+        mutex_unlock(&cs->lock);
+        return result != 0 && hit * unit < size ? result : 0;
+}
+
+static int cached_write(struct t2_storage *storage, taddr_t addr, int nr, struct iovec *src, struct t2_io_ctx *ioctx, void *arg) {
+        struct cached_storage *cs   = COF(storage, struct cached_storage, gen);
+        struct cached_ctx     *ctx  = (void *)ioctx;
+        int32_t                size = taddr_ssize(addr);
+        int32_t                unit = 1 << cs->shift;
+        struct cached_done    *done = NULL;
+        ASSERT(size % unit == 0 && size == REDUCE(i, nr, 0, + src[i].iov_len));
+        if (ctx != NULL && (done = mem_alloc(sizeof *done)) == NULL) {
+                return ERROR(-ENOMEM);
+        }
+        mutex_lock(&cs->lock);
+        for (int32_t off = 0; off < size; off += unit) {
+                uint64_t            key  = taddr_saddr(addr) + off;
+                struct cached_unit **link = cached_link(cs, key);
+                struct cached_unit  *u    = *link;
+                if (u == NULL) {
+                        if (cs->nr == cs->cap) {
+                                struct cached_unit **dirty = mem_alloc(2 * cs->cap * sizeof dirty[0]);
+                                if (dirty == NULL) {
+                                        mutex_unlock(&cs->lock);
+                                        mem_free(done);
+                                        return ERROR(-ENOMEM);
+                                }
+                                memcpy(dirty, cs->dirty, cs->nr * sizeof dirty[0]);
+                                mem_free(cs->dirty);
+                                cs->dirty = dirty;
+                                cs->cap *= 2;
+                        }
+                        u = mem_alloc(sizeof *u + unit);
+                        if (u == NULL) {
+                                mutex_unlock(&cs->lock);
+                                mem_free(done);
+                                return ERROR(-ENOMEM);
+                        }
+                        u->key  = key;
+                        u->next = NULL;
+                        u->pos  = cs->nr;
+                        *link   = u;
+                        cs->dirty[cs->nr++] = u;
+                }
+                iov_copy(src, nr, off, u->data, unit, true);
+                u->version = ++cs->version;
+        }
+        mutex_unlock(&cs->lock);
+        if (ctx == NULL) {
+                return +1; /* Sync IO, see file_write(). */
+        } else {
+                done->arg = arg;
+                done->nob = size;
+                mutex_lock(&ctx->lock);
+                cds_list_add_tail(&done->linkage, &ctx->done);
+                NOFAIL(pthread_cond_signal(&ctx->cond));
+                mutex_unlock(&ctx->lock);
+                return 0;
+        }
+}
+
+static void *cached_end(struct t2_storage *storage, struct t2_io_ctx *ioctx, int32_t *nob, bool wait) {
+        struct cached_ctx  *ctx  = (void *)ioctx;
+        struct cached_done *done = NULL;
+        void               *arg  = NULL;
+        if (ctx == NULL) {
+                return NULL;
+        }
+        mutex_lock(&ctx->lock);
+        while (wait && cds_list_empty(&ctx->done)) { /* As io_uring_wait_cqe(): a write is outstanding. */
+                NOFAIL(pthread_cond_wait(&ctx->cond, &ctx->lock));
+        }
+        if (!cds_list_empty(&ctx->done)) {
+                done = COF(ctx->done.next, struct cached_done, linkage);
+                cds_list_del(&done->linkage);
+        }
+        mutex_unlock(&ctx->lock);
+        if (done != NULL) {
+                arg  = done->arg;
+                *nob = done->nob;
+                mem_free(done);
+        }
+        return arg;
+}
+
+static bool cached_same(struct t2_storage *storage, int fd) {
+        struct cached_storage *cs = COF(storage, struct cached_storage, gen);
+        return cs->substrate->op->same(cs->substrate, fd);
+}
+
+static int cached_replay(struct t2_storage *storage, taddr_t addr, enum t2_txr_op op) {
+        struct cached_storage *cs = COF(storage, struct cached_storage, gen);
+        return cs->substrate->op->replay(cs->substrate, addr, op);
+}
+
+static struct t2_storage_op cached_storage_op = {
+        .name   = "cached-storage-op",
+        .init   = &cached_init,
+        .fini   = &cached_fini,
+        .create = &cached_create,
+        .done   = &cached_done,
+        .alloc  = &cached_alloc,
+        .free   = &cached_free,
+        .read   = &cached_read,
+        .write  = &cached_write,
+        .end    = &cached_end,
+        .sync   = &cached_sync,
+        .same   = &cached_same,
+        .replay = &cached_replay
+};
+
+static struct cached_storage cached_storage = {
+        .gen         = { .op = &cached_storage_op },
+        .substrate   = &file_storage.gen,
+        .shift       = TADDR_MIN_SHIFT,
+        .hshift      = 16,
+        .sleep_range = 2000,
+        .batch       = 16
+};
+
+#endif /* UT */
+
 /* @disorder */
 
 #if UT
@@ -10927,7 +11318,7 @@ static struct t2_storage_op disorder_storage_op = {
 
 static struct disorder_storage disorder_storage = {
         .gen         = { .op = &disorder_storage_op },
-        .substrate   = &file_storage.gen,
+        .substrate   = &file_storage.gen, /* Or the cached storage, see main(). */
         .randomness  = 10,
         .sleep_min   = 0,
         .sleep_range = 100000
@@ -13348,7 +13739,9 @@ static void ct(int argc, char **argv) {
         ASSERT(argc > 5);
         ut_storage = &disorder_storage.gen;
         ASSERT(ut_storage == &file_storage.gen ||
-               (ut_storage == &disorder_storage.gen && disorder_storage.substrate == &file_storage.gen));
+               (ut_storage == &disorder_storage.gen &&
+                (disorder_storage.substrate == &file_storage.gen ||
+                 (disorder_storage.substrate == &cached_storage.gen && cached_storage.substrate == &file_storage.gen))));
         cseg.mode = argv[1][1] == 'f' ? FIXED : GROWING;
         cseg.iter = argv[2][0] == 'c'; /* Skip iteration 0, when 'c'ontinuing. */
         cseg.nr_threads = atoi(argv[3]);
@@ -13844,6 +14237,9 @@ int main(int argc, char **argv) {
         argv0 = argv[0];
         setbuf(stdout, NULL);
         setbuf(stderr, NULL);
+        if (getenv("UT_CACHED") != NULL) { /* The disordered storage on a volatile write cache, see cached_storage. */
+                disorder_storage.substrate = &cached_storage.gen;
+        }
         if (argc > 1 && tolower(argv[1][0]) == 'c') {
                 ct(argc, argv);
         } else {
