@@ -10845,6 +10845,11 @@ static bool disorder_same(struct t2_storage *storage, int fd) {
         return dis->substrate->op->same(dis->substrate, fd);
 }
 
+static int disorder_replay(struct t2_storage *storage, taddr_t addr, enum t2_txr_op op) {
+        struct disorder_storage *dis = COF(storage, struct disorder_storage, gen);
+        return dis->substrate->op->replay(dis->substrate, addr, op);
+}
+
 static void disorder_process(struct disorder_storage *dis, struct disorder_req *req) {
         ASSERT(!req->inflight);
         req->inflight = true;
@@ -10897,7 +10902,8 @@ static struct t2_storage_op disorder_storage_op = {
         .write  = &disorder_write,
         .end    = &disorder_end,
         .sync   = &disorder_sync,
-        .same   = &disorder_same
+        .same   = &disorder_same,
+        .replay = &disorder_replay
 };
 
 static struct disorder_storage disorder_storage = {
@@ -13354,7 +13360,7 @@ static void ct(int argc, char **argv) {
                                 flags |= MAKE;
                         }
                         cseg.shutdown = false;
-                        mod = T2_INIT_MAKE(&file_storage.gen, wprep(flags), CT_SHIFT, CT_SHIFT, ttypes, ntypes, cseg.iter == 0);
+                        mod = T2_INIT_MAKE(ut_storage, wprep(flags), CT_SHIFT, CT_SHIFT, ttypes, ntypes, cseg.iter == 0);
                         if (cseg.iter == 0) {
                                 struct t2_tx *tx = t2_tx_make(mod);
                                 ASSERT(EISOK(tx));
