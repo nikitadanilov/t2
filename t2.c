@@ -1278,6 +1278,8 @@ static void *maxwelld(void *data);
 static void *shepherd(void *data);
 static void *briard(void *data);
 static void *buhund(void *arg);
+static void buhund_page(struct shepherd *self, struct node *n);
+static void pageout_drain(struct pageout_ctx *ctx);
 static int pageout_ctx_init(struct pageout_ctx *ctx, struct t2 *mod, int queue, int idx, int cow_shift);
 static void pageout_ctx_fini(struct pageout_ctx *ctx);
 static int sh_init(struct shepherd *sh, struct t2 *mod, int idx, int cow_shift, int queue);
@@ -4640,29 +4642,49 @@ static int cache_init(struct t2 *mod, const struct t2_conf *conf) {
 
 static void cache_fini(struct t2 *mod) {
         struct cache *c = &mod->cache;
-        for (int i = 0; i < c->sh_nr; ++i) {
-                if (!IS0(&c->sh[i].thread)) {
-                        c->sh[i].shutdown = true;
-                        sh_signal(&c->sh[i]);
-                        NOFAIL(pthread_join(c->sh[i].thread, NULL));
+        struct {
+                struct shepherd *sh;
+                int              nr;
+        } group[] = { { c->sh, c->sh_nr }, { c->briard, c->briard_nr }, { c->buhund, c->buhund_nr } };
+        bool more = true;
+        /*
+         * Stop all threads before finalising any: completing a write in flight can put a node, copied on write and
+         * dirtied again, into the queue of any buhund (pageout_done()). Then drain the writes and write out queued nodes
+         * until nothing is left.
+         */
+        for (int g = 0; g < ARRAY_SIZE(group); ++g) {
+                for (int i = 0; i < group[g].nr; ++i) {
+                        struct shepherd *sh = &group[g].sh[i];
+                        if (!IS0(&sh->thread)) {
+                                sh->shutdown = true;
+                                sh_signal(sh);
+                                NOFAIL(pthread_join(sh->thread, NULL));
+                        }
                 }
-                sh_fini(&c->sh[i]);
         }
-        for (int i = 0; i < c->briard_nr; ++i) {
-                if (!IS0(&c->briard[i].thread)) {
-                        c->briard[i].shutdown = true;
-                        sh_signal(&c->briard[i]);
-                        NOFAIL(pthread_join(c->briard[i].thread, NULL));
+        while (more) {
+                more = false;
+                for (int g = 0; g < ARRAY_SIZE(group); ++g) {
+                        for (int i = 0; i < group[g].nr; ++i) {
+                                if (group[g].sh[i].ctx.used > 0) {
+                                        pageout_drain(&group[g].sh[i].ctx);
+                                        more = true;
+                                }
+                        }
                 }
-                sh_fini(&c->briard[i]);
+                for (int i = 0; i < c->buhund_nr; ++i) {
+                        struct shepherd *sh = &c->buhund[i];
+                        WITH_LOCK_VOID(queue_steal(&sh->queue), &sh->queue.lock);
+                        while (!cds_list_empty(&sh->queue.tail)) {
+                                buhund_page(sh, COF(sh->queue.tail.prev, struct node, free));
+                                more = true;
+                        }
+                }
         }
-        for (int i = 0; i < c->buhund_nr; ++i) {
-                if (!IS0(&c->buhund[i].thread)) {
-                        c->buhund[i].shutdown = true;
-                        sh_signal(&c->buhund[i]);
-                        NOFAIL(pthread_join(c->buhund[i].thread, NULL));
+        for (int g = 0; g < ARRAY_SIZE(group); ++g) {
+                for (int i = 0; i < group[g].nr; ++i) {
+                        sh_fini(&group[g].sh[i]);
                 }
-                sh_fini(&c->buhund[i]);
         }
         mem_free(c->buhund);
         mem_free(c->briard);
@@ -5278,6 +5300,31 @@ static void *briard(void *arg) {
         return NULL;
 }
 
+static void buhund_page(struct shepherd *self, struct node *n) { /* Write out n, at the tail of the buhund's queue. */
+        struct t2_te *te = self->ctx.mod->te;
+        struct cache *c  = &self->ctx.mod->cache;
+        int           result;
+        NINC(n, buhund_dequeued);
+        cds_list_del_init(&n->free);
+        --self->queue.tail_nr;
+        EXPENSIVE_ASSERT(sh_invariant(self));
+        for (int i = 0; !canpage(n, te) && i < MAX_WAIT; ++i) {
+                NINC(n, buhund_wait);
+                TXCALL(te, wait_for(te, n->lsn_hi, false));
+        }
+        pageout_prep(&self->ctx);
+        node_lock(n);
+        if (!canpage(n, te)) {
+                NINC(n, buhund_wait_locked);
+                TXCALL(te, wait_for(te, n->lsn_hi, false));
+        }
+        result = pageout_locked(n, te, &self->ctx);
+        ASSERT(result <= 0);
+        if (UNLIKELY(result < 0)) {
+                WITH_LOCK_VOID(cds_list_move(&n->free, &c->eio), &self->queue.lock);
+        }
+}
+
 static void *buhund(void *arg) { /* For cows and eio. */
         struct shepherd *self = arg;
         struct t2       *mod  = self->ctx.mod;
@@ -5289,31 +5336,11 @@ static void *buhund(void *arg) { /* For cows and eio. */
         self->par[1] = &c->briard[self->ctx.idx >> (c->buhund_shift - c->briard_shift)].min;
         q->unordered = true;
         while (true) {
-                struct t2_te *te = mod->te;
-                struct node  *n  = sh_next(self);
-                int           result;
+                struct node *n = sh_next(self);
                 if (UNLIKELY(n == NULL)) {
                         break; /* Exit only after all shepherds and briards did. */
                 }
-                NINC(n, buhund_dequeued);
-                cds_list_del_init(&n->free);
-                --self->queue.tail_nr;
-                EXPENSIVE_ASSERT(sh_invariant(self));
-                for (int i = 0; !canpage(n, te) && i < MAX_WAIT; ++i) {
-                        NINC(n, buhund_wait);
-                        TXCALL(te, wait_for(te, n->lsn_hi, false));
-                }
-                pageout_prep(&self->ctx);
-                node_lock(n);
-                if (!canpage(n, te)) {
-                        NINC(n, buhund_wait_locked);
-                        TXCALL(te, wait_for(te, n->lsn_hi, false));
-                }
-                result = pageout_locked(n, te, &self->ctx);
-                ASSERT(result <= 0);
-                if (UNLIKELY(result < 0)) {
-                        WITH_LOCK_VOID(cds_list_move(&n->free, &c->eio), &q->lock);
-                }
+                buhund_page(self, n);
                 cache_sync(mod);
                 counters_fold();
         }
