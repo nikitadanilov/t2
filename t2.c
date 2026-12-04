@@ -10816,6 +10816,7 @@ static struct disorder_req *disorder_scan(struct disorder_storage *dis, uint64_t
                 *max = max_64(*max, scan->seq);
                 if (!scan->inflight && rorder < order) {
                         select = scan;
+                        order = rorder;
                 }
         }
         return select;
