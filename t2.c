@@ -10850,20 +10850,12 @@ static struct disorder_req *disorder_scan(struct disorder_storage *dis, uint64_t
 }
 
 static int disorder_sync(struct t2_storage *storage, bool barrier) {
+        /*
+         * A sync covers the writes whose completions were returned (disorder_end()), as fsync(2) covers completed
+         * writes: those are no longer queued here. Waiting for queued writes would also wait for their submitters to
+         * collect completions, which can wait for this sync (a buhund in wal_wait_for() during wal_page_sync()).
+         */
         struct disorder_storage *dis = COF(storage, struct disorder_storage, gen);
-        uint64_t max;
-        uint64_t min;
-        uint64_t dummy;
-        disorder_scan(dis, &dummy, &max);
-        mutex_lock(&dis->lock);
-        while (true) {
-                disorder_scan(dis, &min, &dummy);
-                if (min > max) {
-                        break;
-                }
-                NOFAIL(pthread_cond_wait(&dis->cond, &dis->lock));
-        }
-        mutex_unlock(&dis->lock);
         return dis->substrate->op->sync(dis->substrate, barrier);
 }
 
