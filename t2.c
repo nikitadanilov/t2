@@ -11007,7 +11007,7 @@ static bool ut_mem_alloc_fail() {
 
 #define EOOM(result) ((result) == -ENOMEM && ut_mem_alloc_fail_N != 0)
 
-static struct t2_storage *ut_storage = &file_storage.gen;
+static struct t2_storage *ut_storage = &disorder_storage.gen;
 
 static void usuite(const char *suite) {
         printf("        %s\n", suite);
