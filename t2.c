@@ -13155,7 +13155,7 @@ static void *ct_scan(void *arg) {
         struct t2_tree   *t   = cseg.tree;
         bool              got = false;
         bool              ok;
-        uint64_t          idx = 0;
+        uint64_t          idx = cseg.lo[tno]; /* Records below the last check's lower bound are gone for good. */
         uint64_t          lo = cseg.lo[tno];
         uint64_t          half;
         int               result;
@@ -13414,6 +13414,18 @@ static void ct(int argc, char **argv) {
                                         debugger_attach();
                                         exit(1);
                                 }
+                                if (DEBUG) {
+                                        int64_t found = 1; /* The empty record that t2_tree_create() inserts. */
+                                        int64_t nr    = tree_check(t);
+                                        for (int i = 0; i < cseg.nr_threads; ++i) {
+                                                found += cseg.idx[i] - cseg.lo[i];
+                                        }
+                                        printf("    .... Tree check: %10"PRId64" records, scans: %10"PRId64": %s\n", nr, found, nr == found ? "correct" : "wrong");
+                                        if (nr != found) {
+                                                debugger_attach();
+                                                exit(1);
+                                        }
+                                }
                                 seg_save();
                         }
                         puts("    .... Inserting.");
@@ -13424,7 +13436,7 @@ static void ct(int argc, char **argv) {
                                 sec = cseg.sleep_min + rand() % (cseg.sleep_max - cseg.sleep_min);
                                 printf("    .... Sleeping for %2i.\n", sec);
                                 sleep(sec);
-                        } while (cseg.iter == 0 && cseg.initialised < cseg.nr_threads);
+                        } while (cseg.iter == 0 && cseg.mode == FIXED && cseg.initialised < cseg.nr_threads);
                         if (debugger_attached > 0) {
                                 wait_forever();
                         } else if (crash) {
