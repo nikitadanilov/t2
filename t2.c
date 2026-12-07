@@ -11111,7 +11111,7 @@ struct disorder_storage {
 };
 
 struct disorder_ctx {
-        struct t2_io_ctx *subring;
+        struct cds_list_head done; /* Completed requests, under disorder_storage::lock, see disorder_end(). */
 };
 
 struct disorder_req {
@@ -11122,6 +11122,7 @@ struct disorder_req {
         struct iovec        *src;
         struct disorder_ctx *ctx;
         void                *arg;
+        int32_t              nob;
         bool                 inflight;
 };
 
@@ -11165,26 +11166,23 @@ static int disorder_read(struct t2_storage *storage, taddr_t addr, int nr, struc
 }
 
 static struct t2_io_ctx *disorder_create(struct t2_storage *storage, int queue) {
-        struct disorder_storage *dis     = COF(storage, struct disorder_storage, gen);
-        struct t2_io_ctx        *subring = dis->substrate->op->create(dis->substrate, queue);
-        if (EISOK(subring)) {
-                struct disorder_ctx *ctx = mem_alloc(sizeof *ctx);
-                if (ctx != NULL) {
-                        ctx->subring = subring;
-                        return (void *)ctx;
-                } else {
-                        dis->substrate->op->done(dis->substrate, subring);
-                        return EPTR(-ENOMEM);
-                }
+        /*
+         * The daemon writes to the substrate synchronously and queues the completions here: the contexts of the
+         * substrate belong to one thread each (e.g., POSIX aio in file_end()), and its asynchronous writes can complete
+         * synchronously (file_write() when the queue is full).
+         */
+        struct disorder_ctx *ctx = mem_alloc(sizeof *ctx);
+        if (ctx != NULL) {
+                CDS_INIT_LIST_HEAD(&ctx->done);
+                return (void *)ctx;
         } else {
-                return subring;
+                return EPTR(-ENOMEM);
         }
 }
 
 static void disorder_done(struct t2_storage *storage, struct t2_io_ctx *arg) {
-        struct disorder_storage *dis = COF(storage, struct disorder_storage, gen);
-        struct disorder_ctx     *ctx = (void *)arg;
-        dis->substrate->op->done(dis->substrate, ctx->subring);
+        struct disorder_ctx *ctx = (void *)arg;
+        ASSERT(cds_list_empty(&ctx->done));
         mem_free(ctx);
 }
 
@@ -11218,20 +11216,27 @@ static int disorder_write(struct t2_storage *storage, taddr_t addr, int nr, stru
 static void *disorder_end(struct t2_storage *storage, struct t2_io_ctx *ioctx, int32_t *nob, bool wait) {
         struct disorder_storage *dis = COF(storage, struct disorder_storage, gen);
         struct disorder_ctx     *ctx = (void *)ioctx;
-        struct disorder_req     *req;
-        req = dis->substrate->op->end(dis->substrate, ctx->subring, nob, wait);
+        struct disorder_req     *req = NULL;
+        void                    *arg = NULL;
+        if (ctx == NULL) {
+                return NULL;
+        }
         mutex_lock(&dis->lock);
-        if (req != NULL && EISOK(req)) {
-                void *arg = req->arg;
-                ASSERT(req->inflight);
+        while (wait && cds_list_empty(&ctx->done)) { /* As io_uring_wait_cqe(): a write is outstanding. */
+                NOFAIL(pthread_cond_wait(&dis->cond, &dis->lock));
+        }
+        if (!cds_list_empty(&ctx->done)) {
+                req = COF(ctx->done.next, struct disorder_req, linkage);
                 cds_list_del(&req->linkage);
-                NOFAIL(pthread_cond_broadcast(&dis->cond));
-                mem_free(req->src);
-                mem_free(req);
-                req = (void *)arg;
         }
         mutex_unlock(&dis->lock);
-        return req;
+        if (req != NULL) {
+                arg  = req->arg;
+                *nob = req->nob;
+                mem_free(req->src);
+                mem_free(req);
+        }
+        return arg;
 }
 
 static struct disorder_req *disorder_scan(struct disorder_storage *dis, uint64_t *min, uint64_t *max) {
@@ -11273,11 +11278,17 @@ static int disorder_replay(struct t2_storage *storage, taddr_t addr, enum t2_txr
         return dis->substrate->op->replay(dis->substrate, addr, op);
 }
 
-static void disorder_process(struct disorder_storage *dis, struct disorder_req *req) {
+static void disorder_process(struct disorder_storage *dis, struct disorder_req *req) { /* Under dis->lock. */
+        int result;
         ASSERT(!req->inflight);
         req->inflight = true;
-        int result = dis->substrate->op->write(dis->substrate, req->addr, req->nr, req->src, req->ctx->subring, req);
-        ASSERT(result == 0);
+        mutex_unlock(&dis->lock);
+        result = dis->substrate->op->write(dis->substrate, req->addr, req->nr, req->src, NULL, NULL);
+        mutex_lock(&dis->lock);
+        req->nob = result < 0 ? result : taddr_ssize(req->addr);
+        cds_list_del(&req->linkage);
+        cds_list_add_tail(&req->linkage, &req->ctx->done);
+        NOFAIL(pthread_cond_broadcast(&dis->cond));
 }
 
 static void disorder_post(struct disorder_storage *dis, struct disorder_req *req) {
