@@ -13427,8 +13427,10 @@ enum {
 
 const double WAL_LOG_SLEEP = 1.0;
 
+static uint64_t ut_wal_log_size = WAL_LOG_SIZE; /* Groups in the log, see ct(). */
+
 static struct t2_te *wprep(int32_t flags) {
-        struct t2_te *engine = wal_prep(logname, NR_BUFS, BUF_SIZE, flags, WAL_WORKERS, WAL_LOG_SHIFT, WAL_LOG_SLEEP, WAL_AGE_LIMIT, WAL_SYNC_AGE, WAL_SYNC_NOB, WAL_LOG_SIZE, WAL_RESERVE_QUANTUM,
+        struct t2_te *engine = wal_prep(logname, NR_BUFS, BUF_SIZE, flags, WAL_WORKERS, WAL_LOG_SHIFT, WAL_LOG_SLEEP, WAL_AGE_LIMIT, WAL_SYNC_AGE, WAL_SYNC_NOB, ut_wal_log_size, WAL_RESERVE_QUANTUM,
                                         WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD, WAL_THRESHOLD_LOG_SYNC, WAL_READY_LO, WAL_DIRECTIO, WAL_CRC);
         ASSERT(EISOK(engine));
         return engine;
@@ -13734,8 +13736,16 @@ static void ct(int argc, char **argv) {
          * ui cf$NR i $NR_THREADS $SLEEP_MIN $SLEEP_MAX
          * ui cg    c $NR_THREADS $SLEEP_MIN $SLEEP_MAX
          * ui cg    i $NR_THREADS $SLEEP_MIN $SLEEP_MAX
+         *
+         * The cache (CT_CACHE_SHIFT, in nodes) and the log (CT_LOG_SHIFT, in groups) are small, so that write-back
+         * advances the start of the log and recovery depends on the pages written before it, not only on the log;
+         * the environment variables of the same names override them. A recovery dirties every node it replays, so
+         * an iteration must be long enough for write-back to catch up, or the start of the log barely moves: with
+         * UT_CACHED, for example, "ui cf20000 i 8 10 30".
          */
-        enum { CT_SHIFT = 24 };
+        enum { CT_SHIFT = 24, CT_CACHE_SHIFT = 16, CT_LOG_SHIFT = 10 };
+        int cshift = getenv("CT_CACHE_SHIFT") != NULL ? atoi(getenv("CT_CACHE_SHIFT")) : CT_CACHE_SHIFT;
+        ut_wal_log_size = 1ull << (getenv("CT_LOG_SHIFT") != NULL ? atoi(getenv("CT_LOG_SHIFT")) : CT_LOG_SHIFT);
         ASSERT(argc > 5);
         ut_storage = &disorder_storage.gen;
         ASSERT(ut_storage == &file_storage.gen ||
@@ -13772,7 +13782,7 @@ static void ct(int argc, char **argv) {
                                 flags |= MAKE;
                         }
                         cseg.shutdown = false;
-                        mod = T2_INIT_MAKE(ut_storage, wprep(flags), CT_SHIFT, CT_SHIFT, ttypes, ntypes, cseg.iter == 0);
+                        mod = T2_INIT_MAKE(ut_storage, wprep(flags), CT_SHIFT, cshift, ttypes, ntypes, cseg.iter == 0);
                         if (cseg.iter == 0) {
                                 struct t2_tx *tx = t2_tx_make(mod);
                                 ASSERT(EISOK(tx));
