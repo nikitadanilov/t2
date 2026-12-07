@@ -8697,6 +8697,7 @@ struct wal_te {
         pthread_t                             *worker;
         const char                            *logname;
         bool                                   recovered;
+        bool                                   replaying; /* Recovery replays the log: write-back may write any node. */
         int                                    nr_bufs;
         bool                                   shutdown;
         bool                                   quiesce;
@@ -9680,6 +9681,8 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                         result = ERROR(-EIO);
                 } else if (wal_is_header(rec)) {
                         lsn = rec->u.header.lsn;
+                        /* For pageout(): a node replayed again while written must have lsn_hi >= req->lsn. */
+                        WITH_LOCK_VOID(en->lsn = max_64(en->lsn, lsn), &en->curlock);
                 } else if (rec->rtype == FOOTER) {
                         if (lsn == -1) {
                                 LOG("Footer without header: %"PRIx64, lsn);
@@ -9735,6 +9738,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
 
 static void wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end) {
         wal_lock(en);
+        en->replaying = false;
         en->lsn = en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
         en->start_persistent = en->start = en->start_synced = en->start_written = en->max_paged = start;
         wal_snapshot(en);
@@ -9925,6 +9929,15 @@ static int wal_recover(struct wal_te *en) {
                         void *buf0 = mem_alloc(en->buf_size);
                         void *buf1 = mem_alloc(en->buf_size);
                         if (buf0 != NULL && buf1 != NULL) {
+                                /*
+                                 * Let write-back write replayed nodes, so that a replay that dirties more nodes than the
+                                 * cache holds can evict them. Everything replayed is in the durable log, and the start
+                                 * of the log does not move before wal_recovery_done() (the WAL threads wait for
+                                 * en->recovered), so an interrupted recovery replays the same records again.
+                                 */
+                                wal_lock(en);
+                                en->replaying = true;
+                                wal_unlock(en);
                                 result = wal_index_replay(en, buf_nr, index, last.start, last.end, buf0, buf1) ?:
                                          cache_load(en->mod) ?:
                                          wal_recovery_clean(en, index, buf_nr, last.end);
@@ -10006,7 +10019,7 @@ static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
 
 static bool wal_pinned(const struct t2_te *engine, struct t2_node *n) {
         const struct wal_te *en = COF(engine, struct wal_te, base);
-        return t2_lsnget(n) >= en->max_persistent;
+        return !READ_ONCE(en->replaying) && t2_lsnget(n) >= en->max_persistent;
 }
 
 static bool wal_throttle(const struct t2_te *engine, struct t2_node *nn) {
@@ -10029,7 +10042,7 @@ static lsn_t wal_limit(const struct wal_te *en) {
 static bool wal_stop(struct t2_te *engine, struct t2_node *nn) {
         struct wal_te *en  = COF(engine, struct wal_te, base);
         struct node   *n   = (void *)nn;
-        return n->lsn_lo >= wal_limit(en) && LIKELY(!en->quiesce);
+        return n->lsn_lo >= wal_limit(en) && LIKELY(!en->quiesce) && !READ_ONCE(en->replaying);
 }
 
 static void wal_clean(struct t2_te *engine, struct t2_node **nodes, int nr) {
