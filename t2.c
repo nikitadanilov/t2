@@ -3,7 +3,8 @@
 /* Copyright 2023--2026 Nikita Danilov <danilov@gmail.com> */
 /* See https://github.com/nikitadanilov/t2/blob/master/LICENCE for the licencing information. */
 
-#define _GNU_SOURCE
+#define _GNU_SOURCE /* Before any system header: <features.h> reads it once. */
+#include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <stdarg.h>
@@ -40,8 +41,9 @@
 
 enum {
         MAX_TREE_HEIGHT   =      10,
-        MAX_TREE_TYPE     =    1024,
-        MAX_NODE_TYPE     =    1024,
+        MAX_TREE_TYPE     =      64,
+        MAX_NODE_TYPE     =      64,
+        MAX_TYPE_NAME     =      32,
         MAX_ERR_CODE      =    1024,
         MAX_ERR_DEPTH     =      16,
         MAX_CACHELINE     =      64,
@@ -1758,6 +1760,7 @@ static void tree_type_register(struct t2 *mod, struct t2_tree_type *ttype) {
         ASSERT(IS_IN(ttype->id, mod->ttypes));
         ASSERT(mod->ttypes[ttype->id] == NULL);
         ASSERT(ttype->mod == NULL);
+        ASSERT(strlen(ttype->name) < MAX_TYPE_NAME);
         mod->ttypes[ttype->id] = ttype;
         ttype->mod = mod;
         eclear();
@@ -1778,6 +1781,7 @@ static void node_type_register(struct t2 *mod, struct t2_node_type *ntype) {
         ASSERT(mod->ntypes[ntype->id] == NULL);
         ASSERT(ntype->mod == NULL);
         ASSERT(ntype->shift <= 32);
+        ASSERT(strlen(ntype->name) < MAX_TYPE_NAME);
         mod->ntypes[ntype->id] = ntype;
         ntype->mod = mod;
         eclear();
@@ -2242,10 +2246,12 @@ static struct node *get(struct t2 *mod, taddr_t addr) {
                                         if (LIKELY(ncheck(n) && addr != 0)) {
                                                 struct header *h = nheader(n);
                                                 if (mod->ntypes[h->ntype]->ops->load != NULL) {
-                                                        mod->ntypes[h->ntype]->ops->load(n, mod->ntypes[h->ntype]); /* TODO: Handle errors. */
+                                                        result = mod->ntypes[h->ntype]->ops->load(n, mod->ntypes[h->ntype]);
                                                 }
-                                                rcu_assign_pointer(n->ntype, mod->ntypes[h->ntype]);
-                                                EXPENSIVE_ASSERT(is_sorted(n));
+                                                if (LIKELY(result == 0)) {
+                                                        rcu_assign_pointer(n->ntype, mod->ntypes[h->ntype]);
+                                                        EXPENSIVE_ASSERT(is_sorted(n));
+                                                }
                                         } else {
                                                 result = ERROR(-ESTALE);
                                         }
@@ -5650,12 +5656,30 @@ enum {
         SB_SIZE     = 1 << SB_SHIFT,
         SB_ADDR     = 0ull | (SB_SHIFT - TADDR_MIN_SHIFT),
         SB_TREE_ID  = 0,
-        SB_NTYPE_ID = MAX_NODE_TYPE - 3
+        SB_NTYPE_ID = MAX_NODE_TYPE - 3,
+        SB_VER      = 1
+};
+
+#define SB_MAGIC "t2 super-block"
+
+struct node_type_descr {
+        char name[MAX_TYPE_NAME];
+};
+
+struct tree_type_descr {
+        char name[MAX_TYPE_NAME];
 };
 
 struct sb {
-        struct header head;
-        taddr_t       root[MAX_TREE_NR];
+        struct header          head;
+        char                   magic[16];
+        uint8_t                version;
+        uint8_t                pad[3];
+        uint64_t               ctime;
+        uint64_t               flags;
+        taddr_t                root[MAX_TREE_NR];
+        struct node_type_descr nt[MAX_NODE_TYPE];
+        struct tree_type_descr tt[MAX_TREE_TYPE];
 };
 
 static struct sb *seg_sb(struct node *n) {
@@ -5666,16 +5690,52 @@ static void seg_unreachable() {
         IMMANENTISE("Superblock node method called.");
 }
 
+static bool sb_name_match(const char *name, const char *registered) { /* name: from storage, not 0-terminated. */
+        return name[0] == 0 || (registered != NULL && strncmp(name, registered, MAX_TYPE_NAME) == 0);
+}
+
+static int sb_check(struct node *n) {
+        /* Every type recorded in the super-block must be registered under the same name; new types are fine. */
+        struct sb *sb = seg_sb(n);
+        bool       ok = memcmp(sb->magic, SB_MAGIC, sizeof SB_MAGIC) == 0 &&
+                        sb->version == SB_VER &&
+                        FORALL(i, ARRAY_SIZE(n->mod->ttypes),
+                               sb_name_match(sb->tt[i].name, n->mod->ttypes[i] != NULL ? n->mod->ttypes[i]->name : NULL)) &&
+                        FORALL(i, ARRAY_SIZE(n->mod->ntypes),
+                               sb_name_match(sb->nt[i].name, n->mod->ntypes[i] != NULL ? n->mod->ntypes[i]->name : NULL));
+        return ok ? 0 : ERROR_INFO(-EINVAL, "Super-block does not match the registered types or version: %i.", sb->version, 0);
+}
+
 static int sb_load(struct node *n, const struct t2_node_type *nt) {
-        return 0;
+        return sb_check(n);
 }
 
 static void sb_make(struct node *n, struct cap *cap) {
-        struct sb *sb = seg_sb(n);
-        memset(sb->root, 0, sizeof sb->root);
+        struct sb    *sb = seg_sb(n);
+        struct header h  = sb->head;
+        *sb = (struct sb) {
+                .magic   = SB_MAGIC,
+                .version = SB_VER,
+                .ctime   = time(NULL),
+                .flags   = 0,
+                .root    = {},
+                .nt      = {},
+                .tt      = {}
+        };
+        for (int32_t i = 0; i < ARRAY_SIZE(n->mod->ttypes); i++) {
+                if (n->mod->ttypes[i] != NULL) {
+                        strcpy(sb->tt[i].name, n->mod->ttypes[i]->name);
+                }
+        }
+        for (int32_t i = 0; i < ARRAY_SIZE(n->mod->ntypes); i++) {
+                if (n->mod->ntypes[i] != NULL) {
+                        strcpy(sb->nt[i].name, n->mod->ntypes[i]->name);
+                }
+        }
+        sb->head = h;
         sb->root[SB_TREE_ID] = SB_ADDR;
-        cap->ext[HDR].start = 0;
-        cap->ext[HDR].end   = sizeof *sb;
+        cap->ext[HDR].start  = 0;
+        cap->ext[HDR].end    = sizeof *sb;
 }
 
 static void sb_print(struct node *n) {
@@ -5738,7 +5798,7 @@ static int seg_init(struct seg *s, struct t2 *mod, bool make) {
                                                 TXCALL(mod->te, post(mod->te, tx, nob, nr, &txr));
                                                 t2_tx_close(mod, tx);
                                         }
-                                        dirty(&g, true);
+                                        dirty(&g, mod->te != NULL); /* Without an engine, ->post() does not dirty it. */
                                         unlock(sb, WRITE);
                                 } else {
                                         dirty(&g, true);
@@ -5754,6 +5814,9 @@ static int seg_init(struct seg *s, struct t2 *mod, bool make) {
                 s->sb = get(mod, SB_ADDR);
                 if (EISERR(s->sb)) {
                         result = ERRCODE(s->sb);
+                        s->sb = NULL;
+                } else if ((result = sb_check(s->sb)) != 0) { /* A super-block loaded by replay skipped ->load(). */
+                        put(s->sb);
                         s->sb = NULL;
                 }
         }
@@ -14238,6 +14301,101 @@ static void mt_ut_tx() {
         ut_with_tx(&mt_ut_with, "mt-tx");
 }
 
+/*
+ * Super-block: a new store records the magic, the version and the names of the registered types; it opens with the same
+ * types and with additional ones, but not if a recorded type is missing or registered under another name, or if the
+ * version or the magic is wrong.
+ */
+static struct t2_node_type sb_ut_renamed = {
+        .id    = 8, /* As ntype. */
+        .name  = "ut-ntype-renamed",
+        .shift = 9,
+        .ops   = &CONCAT(DEFAULT_FORMAT, _ops)
+};
+
+static struct t2_node_type sb_ut_extra = {
+        .id    = 12,
+        .name  = "ut-ntype-extra",
+        .shift = 9,
+        .ops   = &CONCAT(DEFAULT_FORMAT, _ops)
+};
+
+static struct t2_node_type *sb_ut_with_extra[] = { &ntype, &sb_ut_extra, NULL };
+static struct t2_node_type *sb_ut_with_renamed[] = { &sb_ut_renamed, NULL };
+
+static struct t2 *sb_ut_init(struct t2_node_type **nt, bool make) {
+        return t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .te = NULL, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
+                                                               .ttypes = ttypes, .ntypes = nt, .make = make }, .no_te = true });
+}
+
+static void sb_ut_corrupt(struct t2 *mod, void (*corrupt)(struct sb *)) { /* Written at t2_fini(), with a valid checksum. */
+        struct node *n = mod->seg.sb;
+        struct page  g = { .node = n, .lm = WRITE };
+        lock(n, WRITE);
+        corrupt(seg_sb(n));
+        dirty(&g, false);
+        unlock(n, WRITE);
+}
+
+static void sb_ut_version(struct sb *sb) {
+        sb->version = SB_VER + 1;
+}
+
+static void sb_ut_magic(struct sb *sb) {
+        sb->magic[0] = 'T';
+}
+
+static void sb_ut_refused(struct t2_node_type **nt) {
+        struct t2 *mod = sb_ut_init(nt, false);
+        ASSERT(EISERR(mod) && ERRCODE(mod) == -EINVAL);
+        eclear();
+}
+
+static void sb_ut() {
+        struct t2 *mod;
+        struct sb *sb;
+        usuite("super-block");
+        utest("make");
+        mod = sb_ut_init(ntypes, true);
+        ASSERT(EISOK(mod));
+        sb = seg_sb(mod->seg.sb);
+        ASSERT(memcmp(sb->magic, SB_MAGIC, sizeof SB_MAGIC) == 0 && sb->version == SB_VER);
+        ASSERT(strcmp(sb->nt[ntype.id].name, ntype.name) == 0);
+        ASSERT(strcmp(sb->tt[ttype.id].name, ttype.name) == 0);
+        ASSERT(strcmp(sb->nt[SB_NTYPE_ID].name, "sb") == 0);
+        ASSERT(sb->nt[sb_ut_extra.id].name[0] == 0);
+        t2_fini(mod);
+        utest("open");
+        mod = sb_ut_init(ntypes, false);
+        ASSERT(EISOK(mod));
+        t2_fini(mod);
+        utest("new-type");
+        mod = sb_ut_init(sb_ut_with_extra, false);
+        ASSERT(EISOK(mod));
+        t2_fini(mod);
+        utest("renamed");
+        sb_ut_refused(sb_ut_with_renamed);
+        utest("missing");
+        mod = sb_ut_init(sb_ut_with_extra, true);
+        ASSERT(EISOK(mod));
+        ASSERT(strcmp(seg_sb(mod->seg.sb)->nt[sb_ut_extra.id].name, sb_ut_extra.name) == 0);
+        t2_fini(mod);
+        sb_ut_refused(ntypes);
+        utest("version");
+        mod = sb_ut_init(ntypes, true);
+        ASSERT(EISOK(mod));
+        sb_ut_corrupt(mod, &sb_ut_version);
+        t2_fini(mod);
+        sb_ut_refused(ntypes);
+        utest("magic");
+        mod = sb_ut_init(ntypes, true);
+        ASSERT(EISOK(mod));
+        sb_ut_corrupt(mod, &sb_ut_magic);
+        t2_fini(mod);
+        sb_ut_refused(ntypes);
+        utestdone();
+}
+
 static void ut() {
         lib_ut();
         simple_ut();
@@ -14256,6 +14414,7 @@ static void ut() {
         seq_ut();
         mt_ut();
         open_ut();
+        sb_ut();
         wal_ut();
         stress_ut_tx();
         delete_ut_tx();
