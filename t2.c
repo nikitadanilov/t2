@@ -1229,6 +1229,7 @@ static void wal_clean   (struct t2_te *engine, struct t2_node **nodes, int nr);
 static void wal_maxpaged(struct t2_te *engine, lsn_t min);
 static void wal_print   (struct t2_te *engine);
 static void wal_pulse   (struct t2 *mod);
+static void wal_compression_set(struct t2_te *engine, int level);
 static lsn_t wal_lsn(struct t2_te *engine);
 static struct t2_te *wal_prep  (const char *logname, int nr_bufs, int buf_size, int32_t flags, int workers, int log_shift, double log_sleep,
                                 uint64_t age_limit, uint64_t sync_age, uint64_t sync_nob, lsn_t max_log, int reserve_quantum,
@@ -1456,6 +1457,7 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         if (EISERR(te)) {
                                 return EPTR(te);
                         }
+                        wal_compression_set(te, param->wal_compression);
                         SET(flags, param, conf.te, te, "p", "wal_prep()");
                 } else {
                         CONFLICT(flags, "only \"wal\" te type is supported.");
@@ -8751,6 +8753,7 @@ struct wal_te {
         bool                                   use_barrier;
         bool                                   directio;
         bool                                   crc;
+        int                                    compression; /* zstd level of log buffers, 0: none. */
         struct t2                             *mod;
         int                                    snapshot_hand;
         struct wal_header                     *snapbuf;
@@ -9648,6 +9651,7 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         en->threshold_log_sync  = threshold_log_sync;
         en->directio            = directio;
         en->crc                 = crc;
+        en->compression         = ZSTD_CLEVEL_DEFAULT - 1; /* See wal_compression_set(). */
         en->persisted_shift     = pshift;
         en->persisted           = pers;
         en->snapbuf             = snap;
@@ -10169,9 +10173,14 @@ static void wal_work(struct wal_te *en, uint32_t mask, int ops, pthread_cond_t *
         t2_thread_degister();
 }
 
+static void wal_compression_set(struct t2_te *engine, int level) { /* t2_param::wal_compression: 0 default, < 0 none. */
+        struct wal_te *en = COF(engine, struct wal_te, base);
+        en->compression = level < 0 ? 0 : level ?: ZSTD_CLEVEL_DEFAULT - 1; /* TODO: ZSTD_defaultCLevel() in zstd v1.5.0. */
+}
+
 static void wal_writer_ctx_init(struct wal_te *en) {
-        wal_writer_ctx.cctx    = ZSTD_createCCtx();
-        wal_writer_ctx.level   = ZSTD_CLEVEL_DEFAULT - 1; /* TODO: ZSTD_defaultCLevel() in zstd v1.5.0. */
+        wal_writer_ctx.cctx    = en->compression > 0 ? ZSTD_createCCtx() : NULL;
+        wal_writer_ctx.level   = en->compression;
         wal_writer_ctx.buf_len = ZSTD_compressBound(en->buf_size - sizeof (struct wal_header)) + sizeof (struct wal_header);
         wal_writer_ctx.buf     = en->directio ? mem_alloc_align(wal_writer_ctx.buf_len, DIRECTIO_ALIGNMENT) : mem_alloc(wal_writer_ctx.buf_len);
         ASSERT(en->directio ? (en->buf_size & (DIRECTIO_ALIGNMENT - 1)) == 0 : true);
@@ -10228,6 +10237,9 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
 }
 
 static void wal_pulse(struct t2 *mod) {
+}
+
+static void wal_compression_set(struct t2_te *engine, int level) {
 }
 
 
