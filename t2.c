@@ -9372,7 +9372,7 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
                 t2_lsnset(txr[i].node, tx->id);
         }
         sh_add(en->mod, add, added);
-        wal_space_put(buf);
+        wal_space_put(buf); /* Release the buf. This must be last. */
         ASSERT(tx->reserved > 0);
         tx->reserved--;
         return 0;
