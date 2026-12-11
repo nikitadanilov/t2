@@ -76,6 +76,10 @@ enum {
 #define COVERAGE (0)
 #endif
 
+#if !defined(THREAD_STACK)
+#define THREAD_STACK (64 * 1024) /* Stack size of t2 threads, see thread_start(). */
+#endif
+
 #define EXPENSIVE_ASSERTS_ON (0)
 #define SHADOW_CHECK_ON (0)
 #define REF_DEBUG (0)
@@ -1274,6 +1278,7 @@ static void cookie_complete(struct path *p, struct node *n);
 static void cookie_load(uint64_t *addr, struct t2_cookie *k);
 static void mutex_lock(pthread_mutex_t *lock);
 static void mutex_unlock(pthread_mutex_t *lock);
+static int thread_start(pthread_t *thread, void *(*func)(void *), void *arg);
 static void cache_clean(struct t2 *mod);
 static int64_t cache_used_at(struct cache *c, int i);
 static int64_t cache_used(struct cache *c);
@@ -1553,7 +1558,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         p = &c->pool;
         c->shift = conf->cshift;
         NEXT_STAGE(mod, -pthread_mutex_init(&c->lock, NULL), 0);
-        NEXT_STAGE(mod, -pthread_create(&mod->pulse, NULL, &pulse, mod), 0);
+        NEXT_STAGE(mod, -thread_start(&mod->pulse, &pulse, mod), 0);
         NEXT_STAGE(mod, -pthread_cond_init(&c->want, NULL), 0);
         mod->stor            = conf->storage;
         mod->te              = conf->te;
@@ -4575,7 +4580,7 @@ static int cache_init0(struct t2 *mod, const struct t2_conf *conf) {
         int           sh_nr;
         int           briard_nr;
         int           buhund_nr;
-        if ((result = -pthread_create(&c->md.thread, NULL, &maxwelld, mod)) != 0) {
+        if ((result = -thread_start(&c->md.thread, &maxwelld, mod)) != 0) {
                 return ERROR(result);
         }
         if ((result = -pthread_mutex_init(&c->cleanlock, NULL)) != 0) {
@@ -4621,19 +4626,19 @@ static int cache_init0(struct t2 *mod, const struct t2_conf *conf) {
         }
         for (int i = 0; i < buhund_nr; ++i) {
                 struct shepherd *sh = &c->buhund[i];
-                if ((result = -pthread_create(&sh->thread, NULL, &buhund, sh)) != 0) {
+                if ((result = -thread_start(&sh->thread, &buhund, sh)) != 0) {
                         return ERROR(result);
                 }
         }
         for (int i = 0; i < briard_nr; ++i) {
                 struct shepherd *sh = &c->briard[i];
-                if ((result = -pthread_create(&sh->thread, NULL, &briard, sh)) != 0) {
+                if ((result = -thread_start(&sh->thread, &briard, sh)) != 0) {
                         return ERROR(result);
                 }
         }
         for (int i = 0; i < sh_nr; ++i) {
                 struct shepherd *sh = &c->sh[i];
-                if ((result = -pthread_create(&sh->thread, NULL, &shepherd, sh)) != 0) {
+                if ((result = -thread_start(&sh->thread, &shepherd, sh)) != 0) {
                         return ERROR(result);
                 }
         }
@@ -6509,6 +6514,20 @@ static void mutex_lock(pthread_mutex_t *lock) {
 
 static void mutex_unlock(pthread_mutex_t *lock) {
         NOFAIL(pthread_mutex_unlock(lock));
+}
+
+/* Starts a t2 thread with a small stack: t2 threads neither recurse nor keep large buffers on the stack. */
+static int thread_start(pthread_t *thread, void *(*func)(void *), void *arg) {
+        pthread_attr_t attr;
+        int            result = pthread_attr_init(&attr);
+        if (result == 0) {
+                result = pthread_attr_setstacksize(&attr, max_64(THREAD_STACK, PTHREAD_STACK_MIN));
+                if (result == 0) {
+                        result = pthread_create(thread, &attr, func, arg);
+                }
+                NOFAIL(pthread_attr_destroy(&attr));
+        }
+        return result;
 }
 
 #if REF_DEBUG
@@ -10244,10 +10263,10 @@ static int wal_init(struct t2_te *engine, struct t2 *mod) {
         int            result;
         en->mod = mod;
         en->use_barrier = FORALL(i, 1 << en->log_shift, SCALL(mod, same, en->fd[i]));
-        result = pthread_create(&en->aux_worker, NULL, &wal_aux_worker, en);
+        result = thread_start(&en->aux_worker, &wal_aux_worker, en);
         if (result == 0) { /* TODO: Fix error cleanup. */
                 for (int i = 0; result == 0 && i < en->nr_workers; ++i) {
-                        NOFAIL(pthread_create(&en->worker[i], NULL, &wal_worker, en));
+                        NOFAIL(thread_start(&en->worker[i], &wal_worker, en));
                 }
                 if (result == 0) {
                         result = wal_recover(en);
@@ -11006,7 +11025,7 @@ static int cached_init(struct t2_storage *storage, bool make) {
         NOFAIL(pthread_mutex_init(&cs->wlock, NULL));
         result = cs->substrate->op->init(cs->substrate, make);
         if (result == 0) {
-                NOFAIL(pthread_create(&cs->daemon, NULL, &cached_daemon, cs));
+                NOFAIL(thread_start(&cs->daemon, &cached_daemon, cs));
         }
         return result;
 }
@@ -11238,7 +11257,7 @@ static int disorder_init(struct t2_storage *storage, bool make) {
         CDS_INIT_LIST_HEAD(&dis->reqs);
         dis->shutdown = false;
         dis->seq = 0;
-        NOFAIL(pthread_create(&dis->daemon, NULL, &disorder_daemon, dis));
+        NOFAIL(thread_start(&dis->daemon, &disorder_daemon, dis));
         return dis->substrate->op->init(dis->substrate, make);
 }
 
