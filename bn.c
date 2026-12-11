@@ -445,6 +445,7 @@ static int ht_shift = 20;
 static int cache_shift = 22;
 static int ioc_shift = 22;
 static int wal_compression = 0; /* -z: 0 default level, < 0 none, > 0 zstd level. */
+static int wal_log_nr = 0;      /* -L: number of log files, a power of 2; 0: default. */
 static int min_radix_level = 0; /* 0: t2 default. */
 static int counters_level = 0;
 static int shift_internal = 9;
@@ -759,7 +760,8 @@ static void t_mount(struct benchmark *b) {
                         .te_type     = transactions ? "wal" : NULL,
                         .wal_logname = transactions ? logname : 0,
                         .wal_flags   = transactions ? wal_flags : 0,
-                        .wal_compression = wal_compression
+                        .wal_compression = wal_compression,
+                        .wal_log_nr      = transactions ? wal_log_nr : 0
                 });
         assert(!t2_is_err(mod));
         if (tree_id != 0) {
@@ -1220,7 +1222,7 @@ int main(int argc, char **argv) {
 #if USE_MAP
         kv[MAP] = mapkv;
 #endif
-        while ((ch = getopt(argc, argv, "vr:f:t:Tn:N:h:i:ck:I:C:KMF:pR:z:")) != -1) {
+        while ((ch = getopt(argc, argv, "vr:f:t:Tn:N:h:i:ck:I:C:KMF:pR:z:L:")) != -1) {
                 switch (ch) {
                 case 'v':
                         blog_level++;
@@ -1257,6 +1259,9 @@ int main(int argc, char **argv) {
                         break;
                 case 'z':
                         wal_compression = atoi(optarg);
+                        break;
+                case 'L':
+                        wal_log_nr = atoi(optarg);
                         break;
                 case 'c':
                         counters_level++;

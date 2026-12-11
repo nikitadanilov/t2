@@ -10396,8 +10396,12 @@ static __attribute__((unused)) struct t2_storage mock_storage = {
 
 /* @file */
 
+#if !defined(T2_FRAG_SHIFT)
+#define T2_FRAG_SHIFT (0) /* Files of the storage, see frag_select(): more of them contend less for the inode lock. */
+#endif
+
 enum {
-        FRAG_SHIFT  = 0,
+        FRAG_SHIFT  = T2_FRAG_SHIFT,
         FRAG_NR     = 1 << FRAG_SHIFT,
         FRAG_MASK   = FRAG_NR - 1,
         BASE_SHIFT  = 64 - 8 - 16
