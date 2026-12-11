@@ -5547,6 +5547,8 @@ static void *maxwelld(void *arg) {
 static __thread struct iocache_ctx {
         ZSTD_CCtx *comp;
         ZSTD_DCtx *decomp;
+        void      *area; /* Compression output, see iocache_area(). */
+        size_t     size;
 } iocache_ctx;
 
 static int iocache_init(struct iocache *ioc, int32_t shift) {
@@ -5584,6 +5586,25 @@ static void iocache_thread_init(void) {
 static void iocache_thread_fini(void) {
         ZSTD_freeCCtx(iocache_ctx.comp);
         ZSTD_freeDCtx(iocache_ctx.decomp);
+        mem_free(iocache_ctx.area);
+        iocache_ctx = (struct iocache_ctx){};
+}
+
+static void *iocache_area(size_t size) { /* Compressed node images are too large for the stack. */
+        if (UNLIKELY(iocache_ctx.comp == NULL)) { /* Not a registered thread: nothing frees the per-thread buffer. */
+                return mem_alloc(size);
+        } else if (UNLIKELY(iocache_ctx.size < size)) {
+                mem_free(iocache_ctx.area);
+                iocache_ctx.area = mem_alloc(size);
+                iocache_ctx.size = iocache_ctx.area != NULL ? size : 0;
+        }
+        return iocache_ctx.area;
+}
+
+static void iocache_area_put(void *area) {
+        if (UNLIKELY(area != iocache_ctx.area)) {
+                mem_free(area);
+        }
 }
 
 static int iocache_put(struct iocache *ioc, struct node *n) {
@@ -5591,8 +5612,12 @@ static int iocache_put(struct iocache *ioc, struct node *n) {
                 int    shift   = taddr_sshift(n->addr);
                 int    nsize   = taddr_ssize(n->addr);
                 size_t maxsize = ioc->bound[shift];
-                void  *area    = alloca(maxsize);
-                size_t size    = LIKELY(iocache_ctx.comp != NULL) ?
+                void  *area    = iocache_area(maxsize);
+                size_t size;
+                if (UNLIKELY(area == NULL)) {
+                        return ERROR(-ENOMEM);
+                }
+                size = LIKELY(iocache_ctx.comp != NULL) ?
                         ZSTD_compressCCtx(iocache_ctx.comp, area, maxsize, n->data, nsize, ioc->level) :
                         ZSTD_compress(area, maxsize, n->data, nsize, ioc->level);
                 CINC(ioc_put);
@@ -5603,6 +5628,7 @@ static int iocache_put(struct iocache *ioc, struct node *n) {
                                 _Atomic(struct ioc) *slot = &ioc->entry[ht_hash(n->addr) & MASK(ioc->shift)].ioc;
                                 struct ioc           have;
                                 memcpy(data + 4, area, size);
+                                iocache_area_put(area);
                                 *(int32_t *)data = (int32_t)size;
                                 have = atomic_load(slot);
                                 while (UNLIKELY(!atomic_compare_exchange_weak(slot, &have, want))) {
@@ -5617,9 +5643,11 @@ static int iocache_put(struct iocache *ioc, struct node *n) {
                                 CMOD(ioc_ratio, (size << 10) >> shift);
                                 return 0;
                         } else {
+                                iocache_area_put(area);
                                 return ERROR(-ENOMEM);
                         }
                 } else {
+                        iocache_area_put(area);
                         return ERROR_INFO(-EINVAL, "ZSTD_compress() fails with %s (%lu)", ZSTD_getErrorName(size), (long unsigned)size);
                 }
         } else {
