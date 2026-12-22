@@ -25,6 +25,8 @@ struct t2_tree_type;
 struct t2_cursor;
 struct t2_cursor_op;
 struct t2_node;
+struct t2_ll_user;
+struct t2_ll_buf;
 
 struct t2_conf {
         struct t2_storage    *storage;
@@ -44,6 +46,7 @@ struct t2_conf {
         bool                  make;
         struct t2_tree_type **ttypes;
         struct t2_node_type **ntypes;
+        struct t2_ll_user   **llusers;
 };
 
 struct t2_param {
@@ -89,7 +92,36 @@ struct t2_storage {
         const struct t2_storage_op *op;
 };
 
+struct t2_buf {
+        int32_t  len;
+        void    *addr;
+};
+
+enum {
+        T2_LL_USER_NR = 8
+};
+
+struct t2_ll_tx {
+        struct t2_buf user[T2_LL_USER_NR];
+        int32_t       reserved;
+};
+
+struct t2_ll_accum {
+        int32_t nr;
+        void   *data;
+};
+
+struct t2_ll_user {
+        int16_t     id;
+        const char *name;
+        int32_t   (*merge)(struct t2_ll_accum *src, const struct t2_buf *payload);
+        void      (*prep )(struct t2_ll_accum *src,       struct t2_buf *payload);
+        void      (*clean)(struct t2_ll_accum *dst);
+        void      (*fini) (struct t2_ll_accum *dst);
+};
+
 struct t2_tx { /* Transaction. */
+        struct t2_ll_tx ll;
 };
 
 typedef int64_t lsn_t;
@@ -97,6 +129,7 @@ struct t2_te { /* Transaction engine. */
         int           (*post)    (struct t2_te *te, struct t2_tx *tx, int32_t nob, int nr, struct t2_txrec *txr);
         int           (*ante)    (struct t2_te *te, struct t2_tx *tx, int32_t nob, int nr, struct t2_txrec *txr);
         int           (*init)    (struct t2_te *te, struct t2 *mod);
+        int           (*recover) (struct t2_te *te);
         void          (*fini)    (struct t2_te *te);
         void          (*destroy) (struct t2_te *te);
         void          (*quiesce) (struct t2_te *te);
@@ -148,13 +181,9 @@ struct t2_te { /* Transaction engine. */
  */
 typedef uint64_t taddr_t;
 
-struct t2_buf {
-        int32_t  len;
-        void    *addr;
-};
-
 enum t2_txr_op {
-        T2_TXR_ALLOC = INT32_MAX - 2,
+        T2_TXR_LL = INT32_MAX - 3,
+        T2_TXR_ALLOC,
         T2_TXR_DEALLOC
 };
 
