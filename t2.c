@@ -11028,7 +11028,7 @@ static __attribute__((unused)) struct t2_storage mock_storage = {
 /* @file */
 
 #if !defined(T2_FRAG_SHIFT)
-#define T2_FRAG_SHIFT (0) /* Files of the storage, see frag_select(): more of them contend less for the inode lock. */
+#define T2_FRAG_SHIFT (8) /* Files of the storage, see frag_select(): more of them contend less for the inode lock. */
 #endif
 
 enum {
@@ -11051,6 +11051,8 @@ struct file_storage {
         bool              allsame;
         dev_t             device;
         bool              kill_switch;
+        pthread_mutex_t   sync_lock; /* Serialises the users of sync_ring. */
+        struct io_uring  *sync_ring; /* For file_sync_async(), NULL if not available. */
 };
 
 enum { FREE0 = 2 * 1024 * 1024 };
@@ -11071,12 +11073,17 @@ static void file_kill(struct file_storage *fs) {
         /* Leave with the mutex held. */
 }
 
+static void file_sync_init(struct file_storage *fs);
+static void file_sync_fini(struct file_storage *fs);
+
 static int file_init(struct t2_storage *storage, bool make) {
         struct file_storage *fs = COF(storage, struct file_storage, gen);
         struct stat st;
         int namesize = strlen(fs->filename) + 10;
         char name[namesize]; /* VLA */
         NOFAIL(pthread_mutex_init(&fs->lock, NULL));
+        NOFAIL(pthread_mutex_init(&fs->sync_lock, NULL));
+        fs->sync_ring = NULL;
         fs->allsame = true;
         for (int i = 0; i < ARRAY_SIZE(fs->frag_free); ++i) {
                 snprintf(name, namesize, file_fmt, fs->filename, i);
@@ -11102,12 +11109,15 @@ static int file_init(struct t2_storage *storage, bool make) {
                 }
                 fs->allsame &= (st.st_dev == fs->device);
         }
+        file_sync_init(fs);
         return 0;
 }
 
 static void file_fini(struct t2_storage *storage) {
         struct file_storage *fs = COF(storage, struct file_storage, gen);
         NOFAIL(pthread_mutex_destroy(&fs->lock));
+        file_sync_fini(fs);
+        NOFAIL(pthread_mutex_destroy(&fs->sync_lock));
         for (int i = 0; i < FRAG_NR; ++i) {
                 if (fs->fd[i] > 0) {
                         fsync(fs->fd[i]);
@@ -11256,6 +11266,77 @@ static void *file_end(struct t2_storage *storage, struct t2_io_ctx *ioctx, int32
         }
 }
 
+enum {
+        SYNC_QUEUE = 256
+};
+
+static void file_sync_init(struct file_storage *fs) {
+        if (FRAG_NR > 1) {
+                struct io_uring *ring = mem_alloc(sizeof *ring);
+                if (ring != NULL && io_uring_queue_init(min_32(FRAG_NR, SYNC_QUEUE), ring, URING_FLAGS) == 0) {
+                        fs->sync_ring = ring;
+                } else {
+                        mem_free(ring);
+                }
+        }
+}
+
+static void file_sync_fini(struct file_storage *fs) {
+        if (fs->sync_ring != NULL) {
+                io_uring_queue_exit(fs->sync_ring);
+                mem_free(fs->sync_ring);
+                fs->sync_ring = NULL;
+        }
+}
+
+static bool file_sync_async(struct file_storage *fs, int *result) {
+        struct io_uring *ring;
+        int              queue = min_32(FRAG_NR, SYNC_QUEUE);
+        bool             broken = false;
+        mutex_lock(&fs->sync_lock);
+        ring = fs->sync_ring;
+        if (ring == NULL) {
+                mutex_unlock(&fs->sync_lock);
+                return false;
+        }
+        *result = 0;
+        for (int i = 0; i < FRAG_NR && *result == 0; i += queue) {
+                int nr = min_32(FRAG_NR - i, queue);
+                int submitted;
+                for (int j = 0; j < nr; ++j) {
+                        struct io_uring_sqe *sqe = io_uring_get_sqe(ring);
+                        ASSERT(sqe != NULL);
+                        io_uring_prep_fsync(sqe, fs->fd[i + j], IORING_FSYNC_DATASYNC);
+                }
+                submitted = io_uring_submit(ring);
+                if (UNLIKELY(submitted != nr)) {
+                        *result = ERROR(submitted < 0 ? submitted : -EIO);
+                        broken = true;
+                }
+                for (int j = 0; j < submitted; ++j) {
+                        struct io_uring_cqe *cqe;
+                        int                  rc;
+                        do { /* A signal (e.g., from a profiler) interrupts the wait, but not the io. */
+                                rc = io_uring_wait_cqe(ring, &cqe);
+                        } while (UNLIKELY(rc == -EINTR));
+                        if (UNLIKELY(rc < 0)) {
+                                *result = *result ?: ERROR(rc);
+                                broken = true;
+                                break;
+                        }
+                        if (UNLIKELY(cqe->res < 0)) {
+                                *result = *result ?: ERROR(cqe->res);
+                        }
+                        io_uring_cqe_seen(ring, cqe);
+                }
+        }
+        if (UNLIKELY(broken)) { /* Unsubmitted or uncollected requests would confuse the next sync: fall back to fdatasync(). */
+                file_sync_fini(fs);
+        }
+        mutex_unlock(&fs->sync_lock);
+        return true;
+}
+
 #elif USE_AIO
 
 /* @aio */
@@ -11356,6 +11437,15 @@ static void *file_end(struct t2_storage *storage, struct t2_io_ctx *ioctx, int32
 
 #endif
 
+#if !USE_URING
+static void file_sync_init(struct file_storage *fs) {
+}
+
+static void file_sync_fini(struct file_storage *fs) {
+}
+#endif
+
+
 static int file_write(struct t2_storage *storage, taddr_t addr, int nr, struct iovec *src, struct t2_io_ctx *ioctx, void *arg) {
         struct file_storage *fs  = COF(storage, struct file_storage, gen);
         uint64_t             off = frag_off(taddr_saddr(addr));
@@ -11393,6 +11483,11 @@ static int file_sync(struct t2_storage *storage, bool barrier) {
         struct file_storage *fs = COF(storage, struct file_storage, gen);
         int result = 0;
         file_kill_check(fs);
+#if USE_URING /* On Linux, a barrier is a full sync, see fd_barrier(). */
+        if (file_sync_async(fs, &result)) {
+                return result;
+        }
+#endif
         for (int i = 0; i < FRAG_NR; ++i) {
                 int rc = (barrier ? fd_barrier : fd_sync)(fs->fd[i]);
                 result = result ?: rc;
