@@ -413,6 +413,7 @@ struct freelist {
         int64_t                                avail;
         pthread_cond_t                         got;
         int64_t                                total;
+        _Atomic(int64_t)                       want;  /* Waits for a free node not yet met by a forced drop, see node_clean(). */
 };
 
 struct pool {
@@ -1316,7 +1317,7 @@ static void sh_add(struct t2 *mod, struct node **n, int nr);
 static void sh_broadcast(struct t2 *mod);
 static void sh_signal(struct shepherd *sh);
 static void sh_print(const struct shepherd *sh);
-static void scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac);
+static int32_t scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac, int sbits);
 static bool is_hotter(int32_t t, int32_t crit, int32_t frac, int32_t pos);
 static int cache_init(struct t2 *mod, const struct t2_conf *conf);
 static void cache_fini(struct t2 *mod);
@@ -2089,6 +2090,7 @@ static int lock(struct node *n, enum lock_mode mode) {
                                 n->data = area;
                                 n->flags &= ~PAGING;
                                 NINC(n, page_cow);
+                                node_state_print(n, 'K');
                         } else {
                                 NOFAIL(pthread_rwlock_unlock(&n->lock));
                                 CDEC(wlock);
@@ -4821,6 +4823,16 @@ static void req_callback(struct rcu_head *head) {
 
 enum { PRESSURE_DROP_ALL = 8 };
 
+static bool want_take(struct freelist *free) { /* Claims one unit of unmet demand, see pool_get(). */
+        int64_t want = atomic_load(&free->want);
+        while (want > 0) {
+                if (atomic_compare_exchange_weak(&free->want, &want, want - 1)) {
+                        return true;
+                }
+        }
+        return false;
+}
+
 static int node_clean(struct node *n) {
         struct cache *c    = &n->mod->cache;
         int           bits = taddr_sbits(n->addr);
@@ -4831,11 +4843,17 @@ static int node_clean(struct node *n) {
         NMOD(n, page_lsn_diff, n->lsn_hi - n->lsn_lo);
         n->flags &= ~(DIRTY|PAGING); /* The only place where DIRTY is cleared. */
         n->dirty_nr = 0;
-        if (stress(&c->pool.free[bits], &kpa) &&
-            (kpa >= PRESSURE_DROP_ALL ||
-             !is_hotter(krate(&nheader(n)->kelvin, bolt(n)), c->md.crittemp, c->md.critfrac, ++shepherd_hand))) {
-                NINC(n, direct_put);
-                n->flags |= NOCACHE;
+        /*
+         * Under stress, a cold node is dropped. A hot one is dropped only to meet a thread waiting for a free node, one
+         * node per wait: write-back may run far ahead of demand, and dropping every node written empties the cache.
+         */
+        if (stress(&c->pool.free[bits], &kpa)) {
+                bool cold = !is_hotter(krate(&nheader(n)->kelvin, bolt(n)), c->md.crittemp, c->md.critfrac, ++shepherd_hand);
+                if (cold || (kpa >= PRESSURE_DROP_ALL && want_take(&c->pool.free[bits]))) {
+                        node_state_print(n, cold ? 'N' : 'M');
+                        NINC(n, direct_put);
+                        n->flags |= NOCACHE;
+                }
         }
         n->lsn_lo = n->lsn_hi = 0;
         return 1 << bits;
@@ -4866,6 +4884,7 @@ static void pageout_done(struct pageout_ctx *ctx, struct pageout_req *req, int32
                                 n->lsn_lo = req->lsn;
                                 ref(n);
                                 NINC(n, buhund_queued);
+                                node_state_print(n, 'H');
                                 queue_put(&buhund->queue, &n->free);
                                 sh_signal(buhund);
                         } else { /* COWed, but not re-dirtied. */
@@ -4942,6 +4961,7 @@ static int pageout(struct node *n, struct pageout_ctx *ctx) {
                 req->lsn = TXCALL(mod->te, lsn(mod->te));
         }
         n->flags |= PAGING;
+        node_state_print(n, 'W');
         cds_list_add(&n->free, &ctx->inflight);
         EXPENSIVE_ASSERT(is_sorted(n));
         node_unlock(n);
@@ -5130,6 +5150,7 @@ static void sh_add(struct t2 *mod, struct node **ns, int nr) {
                         ASSERT(n->flags & DIRTY);
                         ASSERT(!(n->flags & (PAGING|HEARD_BANSHEE))); /* NOCACHE is only a hint, see node_clean(). */
                         ref(n);
+                        node_state_print(n, 'Q');
                         NINC(n, shepherd_queued);
                         n->shidx = idx;
                         queue_put_locked(&sh->queue, &n->free);
@@ -5261,6 +5282,7 @@ static void *shepherd(void *arg) { /* Matthew 25:32, but a dog. */
                         break;
                 }
                 if (TXCALL(te, stop(te, (void *)n))) {
+                        node_state_print(n, 'T');
                         NINC(n, shepherd_stopped);
                         sh_wait_next(self, false);
                         continue;
@@ -5283,6 +5305,7 @@ static void *shepherd(void *arg) { /* Matthew 25:32, but a dog. */
                         queue_put_locked(&br->queue, &n->free);
                         NOFAIL(pthread_cond_signal(&br->wantclean));
                         mutex_unlock(&br->queue.lock);
+                        node_state_print(n, 'B');
                         NINC(n, briard_queued);
                 } else {
                         WITH_LOCK_VOID(cds_list_move(&n->free, &c->eio), &c->buhund[0].queue.lock);
@@ -5451,23 +5474,33 @@ static bool is_hotter(int32_t t, int32_t crit, int32_t frac, int32_t pos) {
         return t > crit || (t == crit && (pos & MASK(CRIT_FRAC_SHIFT)) > frac);
 }
 
-static void scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_mutex_t *lock, int32_t t, int32_t crit, int32_t frac) {
+static int32_t scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_mutex_t *lock, int32_t t, int32_t crit, int32_t frac, int sbits) {
         struct cds_hlist_node *link;
+        int32_t                freed = 0;
         CINC(scan_locked);
         mutex_lock(lock);
         cds_hlist_for_each(link, head) {
                 struct node *n = COF(link, struct node, hash);
                 if (UNLIKELY((n->flags & HEARD_BANSHEE) || n->ref != 0)) {
                         NINC(n, scan_busy);
+                } else if (sbits >= 0 && taddr_sbits(n->addr) != sbits) {
+                        ; /* It would not refill the free list that is short. */
                 } else {
                         NINC(n, scan_put);
                         put_final(n);
+                        ++freed;
                 }
         }
         mutex_unlock(lock);
+        return freed;
 }
 
-static void scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, int32_t crit, int32_t frac) {
+/*
+ * Returns the number of nodes freed. With md == NULL (throttling scans, see pool_throttle()), no temperatures are
+ * recorded, and a node's temperature is computed only if the node can be evicted at all. With sbits >= 0, only nodes
+ * of that size class are considered: a node of another size cannot refill the free list that is short.
+ */
+static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, int32_t crit, int32_t frac, int sbits) {
         struct ht             *ht   = &mod->ht;
         struct cds_hlist_head *head = ht_head(ht, pos);
         struct cds_hlist_node *link = rcu_dereference(head->next);
@@ -5478,21 +5511,31 @@ static void scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, in
         __builtin_prefetch((head + 1)->next); /* Prefetch the next chain. */
 #define CHAINLINK do {                                                  \
         if (LIKELY(link == NULL)) {                                     \
-                return;                                                 \
+                return 0;                                               \
         }                                                               \
         n = COF(link, struct node, hash);                               \
         node_state_print(n, 's');                                       \
-        t = krate(&nheader(n)->kelvin, bolt(n));                        \
-        md->window[md->pos++ & MASK(WINDOW_SHIFT)] = t;                 \
+        if (md != NULL) { /* Record every node, busy or not, see crit_temp(). */ \
+                t = krate(&nheader(n)->kelvin, bolt(n));                \
+                md->window[md->pos++ & MASK(WINDOW_SHIFT)] = t;         \
+        }                                                               \
         if (UNLIKELY((n->flags & HEARD_BANSHEE) || n->ref != 0)) {      \
                 NINC(n, scan_skip_busy);                                \
-        } else if (is_hotter(t, crit, frac, ++fracpos)) {               \
-                NINC(n, scan_skip_hot);                                 \
+        } else if (sbits >= 0 && taddr_sbits(n->addr) != sbits) {       \
+                ;                                                       \
         } else {                                                        \
-                rcu_unlock();                                           \
-                scan_locked(mod, head, ht_lock(ht, pos), t, crit, frac); \
-                rcu_lock();                                             \
-                return;                                                 \
+                if (md == NULL) {                                       \
+                        t = krate(&nheader(n)->kelvin, bolt(n));        \
+                }                                                       \
+                if (is_hotter(t, crit, frac, ++fracpos)) {              \
+                        NINC(n, scan_skip_hot);                         \
+                } else {                                                \
+                        int32_t freed;                                  \
+                        rcu_unlock();                                   \
+                        freed = scan_locked(mod, head, ht_lock(ht, pos), t, crit, frac, sbits); \
+                        rcu_lock();                                     \
+                        return freed;                                   \
+                }                                                       \
         }                                                               \
         link = rcu_dereference(link->next);                             \
 } while (0)
@@ -5506,15 +5549,17 @@ static void scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, in
 #undef CHAINLINK
 }
 
-static void scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac) {
-        uint32_t pos = atomic_fetch_add(&mod->cache.md.cursor, nr) & MASK(mod->ht.shift);
+static int32_t scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac, int sbits) { /* sbits < 0: any size. */
+        uint32_t pos   = atomic_fetch_add(&mod->cache.md.cursor, nr) & MASK(mod->ht.shift);
+        int32_t  freed = 0;
         CINC(scan);
         rcu_lock();
         while (nr-- > 0) {
-                scan_bucket(mod, pos, md, crit, frac);
+                freed += scan_bucket(mod, pos, md, crit, frac, sbits);
                 pos = (pos + 1) & MASK(mod->ht.shift);
         }
         rcu_unlock();
+        return freed;
 }
 
 static void crit_temp(struct maxwell_data *md) {
@@ -5552,7 +5597,7 @@ static void *maxwelld(void *arg) {
                 while (true) {
                         if (EXISTS(i, ARRAY_SIZE(c->pool.free), !enough(c, i)) && LIKELY(!c->md_shutdown)) {
                                 crit_temp(md);
-                                scan(mod, SCAN_RUN, md, md->crittemp, md->critfrac);
+                                scan(mod, SCAN_RUN, md, md->crittemp, md->critfrac, -1);
                                 cache_sync(mod);
                                 counters_fold();
                         } else {
@@ -7268,7 +7313,19 @@ static bool stress(struct freelist *free, int *pressure) {
         }
 }
 
-static struct maxwell_data throttlemd; /* Dummy window for pool_throttle(). */
+enum {
+        THROTTLE_FAILS_MAX = 10
+};
+
+/*
+ * Per-thread back-off of throttling scans. When the cache is mostly dirty, its nodes are referenced by the write-back
+ * queues (see sh_add()) and scans cannot free anything: each fruitless scan doubles the number of throttling scans
+ * skipped, a successful one resets it.
+ */
+static __thread struct throttle {
+        uint32_t skip;  /* Throttling scans to skip before the next one. */
+        uint32_t fails; /* Consecutive throttling scans that freed nothing. */
+} throttle;
 
 static void pool_throttle(struct t2 *mod, struct freelist *free, taddr_t addr, uint32_t hash) {
         int pressure;
@@ -7277,7 +7334,14 @@ static void pool_throttle(struct t2 *mod, struct freelist *free, taddr_t addr, u
                 int32_t run  = 1 << ((pressure / 4) + 3);
                 if (UNLIKELY((hash & MASK(rate)) == 0)) {
                         struct maxwell_data *md = &mod->cache.md;
-                        scan(mod, run, &throttlemd, md->crittemp, md->critfrac);
+                        if (throttle.skip > 0) {
+                                --throttle.skip;
+                        } else if (scan(mod, run, NULL, md->crittemp, md->critfrac, taddr_sbits(addr)) > 0) {
+                                throttle.fails = 0;
+                        } else {
+                                throttle.fails = min_32(throttle.fails + 1, THROTTLE_FAILS_MAX);
+                                throttle.skip  = 1u << throttle.fails;
+                        }
                 }
         }
 }
@@ -7318,11 +7382,14 @@ static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash) {
                 NOFAIL(pthread_cond_signal(&c->want));
                 while (UNLIKELY(free->nr == 0)) {
                         if (c->direct) {
+                                struct maxwell_data *md = &c->md; /* Hot nodes stay: see crit_temp(). */
                                 mutex_unlock(&free->lock);
-                                scan(mod, SCAN_RUN, &throttlemd, 1 << BOLT_EPOCH_SHIFT, 0);
+                                scan(mod, SCAN_RUN, NULL, md->crittemp, md->critfrac, idx);
                                 mutex_lock(&free->lock);
                                 CINC(scan_direct);
-                        } else {
+                        }
+                        if (free->nr == 0) { /* Nothing to evict: wait for write-back to free a node, see nfini(). */
+                                atomic_fetch_add(&free->want, 1);
                                 NOFAIL(pthread_cond_wait(&free->got, &free->lock));
                                 CINC(alloc_wait);
                         }
