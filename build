@@ -39,6 +39,9 @@ case "$platform" in ####################### Linux #############################
         LMDB_LDFLAGS="-L/usr/local/lib -llmdb"
         MAP_LDFLAGS="-lstdc++"
         LDFLAGS="$LDFLAGS -lm -latomic -lunwind -luring"
+        # dlopen() looks a bare name up in the program's run path, not in the current directory: let bn find the
+        # bf-tree adapter next to itself.
+        BN_RPATH='-Wl,-rpath,$ORIGIN'
         cadd '#define ON_LINUX  (1)'
         cadd '#define ON_DARWIN (0)'
         cadd '#include "os-linux.h"'
@@ -566,7 +569,7 @@ if [ "$use_map" = 1 ] ;then
 fi
 BN_CFLAGS="$BN_CFLAGS -DUSE_LMDB=$use_lmdb -DUSE_MAP=$use_map -DUSE_BFTREE=$use_bftree -DUSE_ROCKSDB=$use_rocksdb"
 [ $use_bftree == 1 ] && bft
-run $CC $CFLAGS $BN_CFLAGS bn.c t2.o $BN_LDFLAGS $LDFLAGS -o bn
+run $CC $CFLAGS $BN_CFLAGS bn.c t2.o $BN_LDFLAGS $LDFLAGS $BN_RPATH -o bn
 library
 if [ "$runut" = 1 ] ; then
     runprep
