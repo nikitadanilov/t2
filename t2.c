@@ -8713,15 +8713,20 @@ struct oheader {
         int32_t       used;
 };
 
-struct orec {
+struct orec { /* A directory entry. */
         int16_t off;
+};
+
+struct oitem { /* At orec::off: the lengths, followed by the key and the value. */
         int16_t klen;
         int16_t vlen;
-};
+        uint8_t data[0];
+} __attribute__((packed));
 
 enum {
         OHSIZE = SOF(struct oheader),
-        ORSIZE = SOF(struct orec)
+        ORSIZE = SOF(struct orec),
+        OISIZE = SOF(struct oitem)
 };
 
 static struct oheader *oheader(struct node *n) {
@@ -8732,8 +8737,8 @@ static int32_t onr(const struct node *n) {
         return oheader((void *)n)->nr;
 }
 
-static int32_t olen(const struct orec *rec) {
-        return rec->klen + rec->vlen;
+static int32_t olen(const struct oitem *it) { /* The size of the item, including the lengths. */
+        return OISIZE + it->klen + it->vlen;
 }
 
 static struct orec *oat_with(void *terminus, int32_t idx) {
@@ -8742,6 +8747,14 @@ static struct orec *oat_with(void *terminus, int32_t idx) {
 
 static struct orec *oat(const struct node *n, int32_t idx) {
         return oat_with(n->data + nsize(n), idx);
+}
+
+static struct oitem *oitem(const struct node *n, int32_t idx) {
+        return n->data + oat(n, idx)->off;
+}
+
+static struct oitem *oitem_clip(const struct node *n, int32_t idx, uint32_t mask) { /* For racing readers, see odir_search(). */
+        return n->data + min_32(oat(n, idx)->off & mask, mask + 1 - OISIZE);
 }
 
 static int32_t oend(const struct node *n) {
@@ -8764,15 +8777,21 @@ static bool odir_invariant(const struct node *n) {
         struct oheader *oh = n->data;
         int32_t max  = OHSIZE;
         int32_t used = OHSIZE;
-        bool    hasempty = false;
         for (int32_t i = 0; i < oh->nr; ++i) {
-                struct orec *rec = oat(n, i);
-                int32_t len = olen(rec);
-                if (rec->klen < 0 || rec->vlen < 0) {
+                struct orec  *rec = oat(n, i);
+                struct oitem *it;
+                int32_t       len;
+                if (rec->off < OHSIZE || rec->off + OISIZE > odirend(n)) {
+                        printf("Wrong rec at %d.\n", i);
+                        return false;
+                }
+                it = oitem(n, i);
+                if (it->klen < 0 || it->vlen < 0) {
                         printf("Negative len at %d.\n", i);
                         return false;
                 }
-                if (rec->off < OHSIZE || rec->off + len > odirend(n)) {
+                len = olen(it);
+                if (rec->off + len > odirend(n)) {
                         printf("Wrong rec at %d.\n", i);
                         return false;
                 }
@@ -8780,14 +8799,13 @@ static bool odir_invariant(const struct node *n) {
                 used += len + ORSIZE;
                 for (int32_t j = 0; j < i; ++j) {
                         struct orec *other = oat(n, j);
-                        if (max_32(rec->off, other->off) < min_32(rec->off + olen(rec), other->off + olen(other))) {
+                        if (max_32(rec->off, other->off) < min_32(rec->off + len, other->off + olen(oitem(n, j)))) {
                                 printf("Overlap at %d %d.\n", j, i);
                                 return false;
                         }
                 }
-                hasempty |= len == 0;
         }
-        if (max > oh->end && !hasempty) { /* An empty record can be past oh->end due to reclaim in odir_delete(). */
+        if (max > oh->end) {
                 printf("Wrong end: %d > %d.\n", max, oh->end);
                 return false;
         }
@@ -8797,8 +8815,8 @@ static bool odir_invariant(const struct node *n) {
         }
         if (n->heads != NULL && n->heads->valid) {
                 for (int32_t i = 0; i < oh->nr; ++i) {
-                        struct orec *rec = oat(n, i);
-                        if (i >= n->heads->cap || n->heads->h[i] != hhead(n->data + rec->off, rec->klen)) {
+                        struct oitem *it = oitem(n, i);
+                        if (i >= n->heads->cap || n->heads->h[i] != hhead(it->data, it->klen)) {
                                 printf("Wrong head at %d.\n", i);
                                 return false;
                         }
@@ -8836,15 +8854,16 @@ static int odir_compact(struct node *n, struct cap *cap) {
         for (int32_t k = 0; k < nr; ++k) {
                 int32_t      i   = (int32_t)(order[k] & 0xffffffff);
                 struct orec *rec = oat(n, i);
-                ASSERT(rec->off >= off || olen(rec) == 0);
+                int32_t      len = olen(oitem(n, i));
+                ASSERT(rec->off >= off);
                 if (rec->off != off) {
-                        memmove(n->data + off, n->data + rec->off, olen(rec)); /* Down: the records still to move are above. */
+                        memmove(n->data + off, n->data + rec->off, len); /* Down: the items still to move are above. */
                         rec->off = off;
                         moved    = moved < 0 ? off : moved;
                         lo       = min_32(lo, i);
                         hi       = max_32(hi, i);
                 }
-                off += olen(rec);
+                off += len;
         }
         mem_free(order);
         oheader(n)->end = off;
@@ -8865,8 +8884,10 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         int32_t         dend = odirend(n);
         int32_t         klen = buf_len(s->rec.key);
         int32_t         vlen = buf_len(s->rec.val);
-        int16_t         incr = klen + vlen + ORSIZE;
+        int32_t         ilen = OISIZE + klen + vlen;
+        int16_t         incr = ilen + ORSIZE;
         struct orec    *rec  = oat(n, idx);
+        struct oitem   *it;
         int             result;
         ASSERT(idx <= oh->nr);
         ASSERT(odir_invariant(n));
@@ -8885,18 +8906,21 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         }
         ASSERT(dend - end >= incr);
         lmove(n->data + dend, rec + 1, -ORSIZE);
-        *rec = (struct orec){ .off = end, .klen = klen, .vlen = vlen };
-        memcpy(n->data + end,        s->rec.key->addr, klen);
-        memcpy(n->data + end + klen, s->rec.val->addr, vlen);
+        *rec = (struct orec){ .off = end };
+        it = n->data + end;
+        it->klen = klen;
+        it->vlen = vlen;
+        memcpy(it->data,        s->rec.key->addr, klen);
+        memcpy(it->data + klen, s->rec.val->addr, vlen);
         ext_merge(&cap->ext[DIR], dend - ORSIZE, nsize(n) - idx * ORSIZE);
-        ext_merge(&cap->ext[VAL], end, end + klen + vlen);
+        ext_merge(&cap->ext[VAL], end, end + ilen);
         heads_insert(n, idx, oh->nr, s->rec.key->addr, klen);
         ++oh->nr;
         oh->used += incr;
-        oh->end += klen + vlen;
+        oh->end += ilen;
         ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
         update_utmost(n, onr(n), idx);
-        ASSERT(oend(n) == end + klen + vlen);
+        ASSERT(oend(n) == end + ilen);
         ASSERT(odirend(n) == dend - ORSIZE);
         ASSERT(odir_invariant(n));
         EXPENSIVE_ASSERT(is_sorted(n));
@@ -8915,9 +8939,10 @@ static int odir_replace(struct slot *s, struct cap *cap) {
         struct orec    *rec  = oat(n, idx);
         int32_t         klen = buf_len(s->rec.key);
         int32_t         vlen = buf_len(s->rec.val);
-        int32_t         len  = klen + vlen;
-        int32_t         old  = olen(rec);
+        int32_t         len  = OISIZE + klen + vlen;
+        int32_t         old  = olen(oitem(n, idx));
         int32_t         dent = nsize(n) - (idx + 1) * ORSIZE;
+        struct oitem   *it;
         int32_t         off;
         ASSERT(idx < oh->nr);
         ASSERT(odir_invariant(n));
@@ -8940,9 +8965,12 @@ static int odir_replace(struct slot *s, struct cap *cap) {
                         oh->end = off + len;
                 }
         }
-        memcpy(n->data + off,        s->rec.key->addr, klen);
-        memcpy(n->data + off + klen, s->rec.val->addr, vlen);
-        *rec = (struct orec){ .off = off, .klen = klen, .vlen = vlen };
+        it = n->data + off;
+        it->klen = klen;
+        it->vlen = vlen;
+        memcpy(it->data,        s->rec.key->addr, klen);
+        memcpy(it->data + klen, s->rec.val->addr, vlen);
+        *rec = (struct orec){ .off = off };
         oh->used += len - old;
         ext_merge(&cap->ext[DIR], dent, dent + ORSIZE);
         ext_merge(&cap->ext[VAL], off, off + len);
@@ -8961,7 +8989,7 @@ static void odir_delete(struct slot *s, struct cap *cap) {
         int32_t         off  = nsize(n) - idx * ORSIZE;
         int32_t         dend = odirend(n);
         struct orec    *rec  = oat(n, idx);
-        int32_t         len  = olen(rec);
+        int32_t         len  = olen(oitem(n, idx));
         ASSERT(s->idx < oh->nr);
         ASSERT(odir_invariant(n));
         NINC(n, delete);
@@ -8982,12 +9010,12 @@ static void odir_delete(struct slot *s, struct cap *cap) {
 }
 
 static void odir_get(struct slot *s) {
-        struct node *n   = s->node;
-        struct orec *rec = oat(n, s->idx);
-        s->rec.key->addr = n->data + rec->off;
-        s->rec.key->len  = rec->klen;
-        s->rec.val->addr = n->data + rec->off + rec->klen;
-        s->rec.val->len  = rec->vlen;
+        struct node  *n  = s->node;
+        struct oitem *it = oitem(n, s->idx);
+        s->rec.key->addr = it->data;
+        s->rec.key->len  = it->klen;
+        s->rec.val->addr = it->data + it->klen;
+        s->rec.val->len  = it->vlen;
         NINC(n, recget);
 }
 
@@ -9017,11 +9045,11 @@ static void odir_print(struct node *n) {
         int32_t         i;
         header_print(n);
         for (i = 0; i < onr(n); ++i) {
-                struct orec *rec = oat(n, i);
-                printf("        %4d %4d %4d %4d: ", i, rec->off, rec->klen, rec->vlen);
-                        range_print(n->data, size, n->data + rec->off, rec->klen);
+                struct oitem *it = oitem(n, i);
+                printf("        %4d %4d %4d %4d: ", i, oat(n, i)->off, it->klen, it->vlen);
+                        range_print(n->data, size, it->data, it->klen);
                         printf(" ");
-                        range_print(n->data, size, n->data + rec->off + rec->klen, rec->vlen);
+                        range_print(n->data, size, it->data + it->klen, it->vlen);
                 printf("\n");
         }
 }
@@ -9031,9 +9059,9 @@ static void odir_fini(struct node *n) {
 }
 
 static int okeycmp(struct node *n, int32_t idx, int32_t prefix, void *key, int32_t klen, uint32_t mask) {
-        struct orec *rec = oat(n, idx);
-        int32_t koff  = (rec->off + prefix) & mask;
-        int16_t ksize = min_32((rec->klen - prefix) & mask, mask + 1 - koff);
+        struct oitem *it    = oitem_clip(n, idx, mask);
+        int32_t       koff  = ((void *)it->data - n->data + prefix) & mask;
+        int16_t       ksize = min_32((it->klen - prefix) & mask, mask + 1 - koff);
         return mcmp(n->data + koff, ksize, key + prefix, klen - prefix);
 }
 
@@ -9146,12 +9174,12 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                 struct t2_buf *key  = out->rec.key;
                 struct t2_buf *val  = out->rec.val;
                 void          *orig = n->data;
-                struct orec   *rec  = oat(n, l);
-                key->addr = orig + rec->off;
-                key->len  = rec->klen;
+                struct oitem  *it   = oitem_clip(n, l, mask);
+                key->addr = it->data;
+                key->len  = it->klen;
                 buf_clip(key, mask, orig);
-                val->addr = orig + rec->off + rec->klen;
-                val->len  = rec->vlen;
+                val->addr = it->data + it->klen;
+                val->len  = it->vlen;
                 buf_clip(val, mask, orig);
                 nrec(n, found ? '!' : '/');
         }
@@ -9163,11 +9191,11 @@ static bool odir_can_merge(const struct node *n0, const struct node *n1) {
 }
 
 static int odir_can_insert(const struct slot *s) {
-        return odir_free(s->node) >= rec_len(&s->rec) + ORSIZE;
+        return odir_free(s->node) >= rec_len(&s->rec) + OISIZE + ORSIZE;
 }
 
 static bool odir_can_fit(const struct node *n, const struct rec_batch *del, const struct rec_batch *add) {
-        return odir_free(n) >= add->klen + add->vlen - del->klen - del->vlen + (add->nr - del->nr) * ORSIZE;
+        return odir_free(n) >= add->klen + add->vlen - del->klen - del->vlen + (add->nr - del->nr) * (OISIZE + ORSIZE);
 }
 
 static int32_t odir_nr(const struct node *n) {
