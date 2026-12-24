@@ -8807,32 +8807,54 @@ static bool odir_invariant(const struct node *n) {
         return true;
 }
 
+static int ocmp(const void *a0, const void *a1) {
+        uint64_t o0 = *(const uint64_t *)a0;
+        uint64_t o1 = *(const uint64_t *)a1;
+        return (o0 > o1) - (o0 < o1);
+}
+
+/*
+ * Compacts in place: records are slid down in the order of their offsets, closing the holes. Records below the first
+ * hole do not move, so only the records from the first hole on, the directory entries of the moved records and the
+ * header are logged.
+ */
 static int odir_compact(struct node *n, struct cap *cap) {
-        int32_t      size    = nsize(n);
-        void        *scratch = mem_alloc(size);
-        int32_t      nr      = onr(n);
+        int32_t   nr    = onr(n);
+        uint64_t *order = mem_alloc(max_32(nr, 1) * sizeof order[0]); /* Offset in the upper half, index in the lower. */
+        int32_t   off   = OHSIZE;
+        int32_t   moved = -1;  /* The first rewritten byte. */
+        int32_t   lo    = nr;  /* The range of rewritten directory entries. */
+        int32_t   hi    = -1;
         NINC(n, compact);
-        if (scratch != NULL) {
-                int32_t off = OHSIZE;
-                if (SHADOW_CHECK_ON) {
-                        memcpy(scratch, n->data, size);
-                }
-                for (int32_t i = 0; i < nr; ++i) {
-                        struct orec *old = oat(n, i);
-                        *oat_with(scratch + size, i) = (struct orec){ .off = off, .klen = old->klen, .vlen = old->vlen };
-                        memcpy(scratch + off, n->data + old->off, olen(old));
-                        off += olen(old);
-                }
-                memcpy(n->data + OHSIZE, scratch + OHSIZE, size - OHSIZE);
-                mem_free(scratch);
-                oheader(n)->end = off;
-                ext_merge(&cap->ext[VAL], offsetof(struct oheader, end), off);
-                ext_merge(&cap->ext[KEY], odirend(n), size);
-                ASSERT(odir_invariant(n));
-                return 0;
-        } else {
+        if (order == NULL) {
                 return ERROR(-ENOMEM);
         }
+        for (int32_t i = 0; i < nr; ++i) {
+                order[i] = (uint64_t)(uint32_t)oat(n, i)->off << 32 | (uint32_t)i;
+        }
+        qsort(order, nr, sizeof order[0], &ocmp);
+        for (int32_t k = 0; k < nr; ++k) {
+                int32_t      i   = (int32_t)(order[k] & 0xffffffff);
+                struct orec *rec = oat(n, i);
+                ASSERT(rec->off >= off || olen(rec) == 0);
+                if (rec->off != off) {
+                        memmove(n->data + off, n->data + rec->off, olen(rec)); /* Down: the records still to move are above. */
+                        rec->off = off;
+                        moved    = moved < 0 ? off : moved;
+                        lo       = min_32(lo, i);
+                        hi       = max_32(hi, i);
+                }
+                off += olen(rec);
+        }
+        mem_free(order);
+        oheader(n)->end = off;
+        ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
+        if (moved >= 0) {
+                ext_merge(&cap->ext[VAL], moved, off);
+                ext_merge(&cap->ext[DIR], (void *)oat(n, hi) - n->data, (void *)oat(n, lo) + ORSIZE - n->data);
+        }
+        ASSERT(odir_invariant(n));
+        return 0;
 }
 
 static int odir_insert(struct slot *s, struct cap *cap) {
