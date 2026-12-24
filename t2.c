@@ -15185,8 +15185,56 @@ static void sb_ut() {
         utestdone();
 }
 
+struct utll_op {
+        int64_t delta;
+};
+
+static struct utll_op *utll_op(struct t2_ll_accum *src) {
+        return src->data;
+}
+
+static int32_t utll_merge(struct t2_ll_accum *src, const struct t2_buf *payload) {
+        int32_t delta = 0;
+        struct utll_op *op = payload->addr;
+        ASSERT(payload->len == SOF(*op));
+        if (UNLIKELY(src->data == NULL)) {
+                delta     = 1;
+                src->nr   = 1;
+                src->data = mem_alloc(SOF(*op));
+                ASSERT(src->data != NULL); /* TODO: Handle allocation failure. */
+        }
+        return delta;
+}
+
+static void utll_prep(struct t2_ll_accum *src, struct t2_buf *payload) {
+        ASSERT(src->nr == 1);
+        payload->addr = src->data;
+        payload->len  = SOF(struct utll_op);
+}
+
+static void utll_clean(struct t2_ll_accum *dst) {
+        utll_op(dst)->delta = 0;
+}
+
+static void utll_fini(struct t2_ll_accum *dst) {
+        mem_free(dst->data);
+}
+
+static struct t2_ll_user utll = {
+        .id    = 1,
+        .name  = "utll",
+        .merge = &utll_merge,
+        .prep  = &utll_prep,
+        .clean = &utll_clean,
+        .fini  = &utll_clean
+};
+
 static void ll_ut() {
         usuite("ll");
+        struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        ll_user_register(mod, &utll);
+        utest("fini");
+        t2_fini(mod);
         utestdone();
 }
 
@@ -15218,6 +15266,7 @@ static void ut() {
         mt_ut_tx();
         mt_check_ut();
         delete_pattern_ut();
+        ll_ut();
 }
 
 int main(int argc, char **argv) {
