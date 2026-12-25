@@ -1000,6 +1000,13 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
                 int64_t recget;
                 int64_t moves;
                 int64_t compact;
+                int64_t compact_nodir;
+                int64_t compact_nohole;
+                int64_t compact_nofit;
+                int64_t compact_replace;
+                int64_t hole_reuse;
+                int64_t hole_push;
+                int64_t hole_lost;
                 int64_t reclaim;
                 int64_t make;
                 int64_t shift;
@@ -1042,6 +1049,12 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
                 struct counter_var page_lsn_diff;
                 struct counter_var page_queue;
                 struct counter_var tx_add[M_NR];
+                struct counter_var hole_depth;
+                struct counter_var hole_len;
+                struct counter_var hole_listed;   /* At a compaction by odir_insert(): free bytes in listed holes, ... */
+                struct counter_var hole_unlisted; /* ... in other holes, ... */
+                struct counter_var hole_gap;      /* ... and between the items and the directory. */
+                struct counter_var hole_short;    /* ilen - the longest listed hole, if any. */
         } l[MAX_TREE_HEIGHT];
 };
 
@@ -6836,6 +6849,13 @@ static void counters_print(uint64_t flags) {
                 COUNTER_PRINT(shift);
                 COUNTER_PRINT(shift_one);
                 COUNTER_PRINT(compact);
+                COUNTER_PRINT(compact_nodir);
+                COUNTER_PRINT(compact_nohole);
+                COUNTER_PRINT(compact_nofit);
+                COUNTER_PRINT(compact_replace);
+                COUNTER_PRINT(hole_reuse);
+                COUNTER_PRINT(hole_push);
+                COUNTER_PRINT(hole_lost);
                 COUNTER_PRINT(reclaim);
                 COUNTER_PRINT(merge);
                 COUNTER_PRINT(radixmap_updated);
@@ -6891,6 +6911,12 @@ static void counters_print(uint64_t flags) {
                 COUNTER_VAR_PRINT(tx_add[KEY]);
                 COUNTER_VAR_PRINT(tx_add[DIR]);
                 COUNTER_VAR_PRINT(tx_add[VAL]);
+                COUNTER_VAR_PRINT(hole_depth);
+                COUNTER_VAR_PRINT(hole_len);
+                COUNTER_VAR_PRINT(hole_listed);
+                COUNTER_VAR_PRINT(hole_unlisted);
+                COUNTER_VAR_PRINT(hole_gap);
+                COUNTER_VAR_PRINT(hole_short);
         }
 }
 
@@ -8723,11 +8749,19 @@ struct oitem { /* At orec::off: the lengths, followed by the key and the value. 
         uint8_t data[0];
 } __attribute__((packed));
 
+struct ohole {
+        int16_t next;
+        int16_t len;
+} __attribute__((packed));
+
 enum {
         OHSIZE = SOF(struct oheader),
         ORSIZE = SOF(struct orec),
-        OISIZE = SOF(struct oitem)
+        OISIZE = SOF(struct oitem),
+        OSSIZE = SOF(struct ohole)
 };
+
+SASSERT(OSSIZE <= OISIZE); /* Every item, once freed, can hold a hole. */
 
 static struct oheader *oheader(struct node *n) {
         return n->data;
@@ -8773,6 +8807,60 @@ static int32_t odir_free(const struct node *n) {
         return nsize(n) - odir_used(n);
 }
 
+static int32_t ohole_top(const struct node *n) {
+        return (int32_t)(uintptr_t)n->typedata;
+}
+
+static void ohole_top_set(struct node *n, int32_t off) {
+        n->typedata = (void *)(uintptr_t)off;
+}
+
+static struct ohole *ohole(const struct node *n, int32_t off) {
+        return n->data + off;
+}
+
+static void oholes_drop(struct node *n) {
+        ohole_top_set(n, 0);
+}
+
+static void ohole_push(struct node *n, int32_t off, int32_t len) {
+        if (len < OSSIZE) {
+                NINC(n, hole_lost);
+        } else {
+                NINC(n, hole_push);
+                NMOD(n, hole_len, len); /* A smaller hole is left to the next compaction. */
+                *ohole(n, off) = (struct ohole){ .next = ohole_top(n), .len = len };
+                ohole_top_set(n, off);
+        }
+}
+
+static int32_t ohole_take(struct node *n, int32_t len) { /* First fit. */
+        int32_t prev  = 0;
+        int32_t depth = 0;
+        for (int32_t off = ohole_top(n); off != 0; prev = off, off = ohole(n, off)->next) {
+                struct ohole h = *ohole(n, off);
+                ++depth;
+                if (h.len >= len) {
+                        int32_t next = h.next;
+                        if (h.len - len >= OSSIZE) {
+                                *ohole(n, off + len) = (struct ohole){ .next = h.next, .len = h.len - len };
+                                next = off + len;
+                        } else if (h.len > len) {
+                                NINC(n, hole_lost);
+                        }
+                        if (prev == 0) {
+                                ohole_top_set(n, next);
+                        } else {
+                                ohole(n, prev)->next = next;
+                        }
+                        NMOD(n, hole_depth, depth);
+                        return off;
+                }
+        }
+        NMOD(n, hole_depth, depth);
+        return 0;
+}
+
 static bool odir_invariant(const struct node *n) {
         struct oheader *oh = n->data;
         int32_t max  = OHSIZE;
@@ -8801,6 +8889,26 @@ static bool odir_invariant(const struct node *n) {
                         struct orec *other = oat(n, j);
                         if (max_32(rec->off, other->off) < min_32(rec->off + len, other->off + olen(oitem(n, j)))) {
                                 printf("Overlap at %d %d.\n", j, i);
+                                return false;
+                        }
+                }
+        }
+        for (int32_t hoff = ohole_top(n), k = 0; hoff != 0; hoff = ohole(n, hoff)->next, ++k) {
+                struct ohole *h = ohole(n, hoff);
+                if (k > nsize(n) / OSSIZE || hoff < OHSIZE || h->len < OSSIZE || hoff + h->len > oh->end) {
+                        printf("Wrong hole %d at %d+%d.\n", k, hoff, h->len);
+                        return false;
+                }
+                for (int32_t i = 0; i < oh->nr; ++i) {
+                        int32_t off = oat(n, i)->off;
+                        if (max_32(hoff, off) < min_32(hoff + h->len, off + olen(oitem(n, i)))) {
+                                printf("Hole %d overlaps %d.\n", k, i);
+                                return false;
+                        }
+                }
+                for (int32_t other = h->next; other != 0; other = ohole(n, other)->next) {
+                        if (max_32(hoff, other) < min_32(hoff + h->len, other + ohole(n, other)->len)) {
+                                printf("Hole %d overlaps the one at %d.\n", k, other);
                                 return false;
                         }
                 }
@@ -8866,6 +8974,7 @@ static int odir_compact(struct node *n, struct cap *cap) {
                 off += len;
         }
         mem_free(order);
+        oholes_drop(n);
         oheader(n)->end = off;
         ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
         if (moved >= 0) {
@@ -8888,6 +8997,7 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         int16_t         incr = ilen + ORSIZE;
         struct orec    *rec  = oat(n, idx);
         struct oitem   *it;
+        int32_t         at;
         int             result;
         ASSERT(idx <= oh->nr);
         ASSERT(odir_invariant(n));
@@ -8897,30 +9007,55 @@ static int odir_insert(struct slot *s, struct cap *cap) {
                 NINC(n, nospc);
                 return -ENOSPC;
         }
-        if (dend - end < incr) {
+        if (dend - end >= incr) {
+                at = end;
+        } else if (dend - end >= ORSIZE && (at = ohole_take(n, ilen)) != 0) {
+                NINC(n, hole_reuse);
+        } else {
+                if (COUNTERS) {
+                        int32_t listed  = 0;
+                        int32_t longest = 0;
+                        for (int32_t off = ohole_top(n); off != 0; off = ohole(n, off)->next) {
+                                listed += ohole(n, off)->len;
+                                longest = max_32(longest, ohole(n, off)->len);
+                        }
+                        if (dend - end < ORSIZE) {
+                                NINC(n, compact_nodir);
+                        } else if (longest == 0) {
+                                NINC(n, compact_nohole);
+                        } else {
+                                NINC(n, compact_nofit);
+                                NMOD(n, hole_short, ilen - longest);
+                        }
+                        NMOD(n, hole_listed, listed);
+                        NMOD(n, hole_unlisted, odir_free(n) - (dend - end) - listed);
+                        NMOD(n, hole_gap, dend - end);
+                }
                 result = odir_compact(n, cap);
                 if (UNLIKELY(result != 0)) {
                         return ERROR(result);
                 }
-                end  = oend(n);
+                end = at = oend(n);
+                ASSERT(dend - end >= incr);
         }
-        ASSERT(dend - end >= incr);
         lmove(n->data + dend, rec + 1, -ORSIZE);
-        *rec = (struct orec){ .off = end };
-        it = n->data + end;
+        *rec = (struct orec){ .off = at };
+        it = n->data + at;
         it->klen = klen;
         it->vlen = vlen;
         memcpy(it->data,        s->rec.key->addr, klen);
         memcpy(it->data + klen, s->rec.val->addr, vlen);
         ext_merge(&cap->ext[DIR], dend - ORSIZE, nsize(n) - idx * ORSIZE);
-        ext_merge(&cap->ext[VAL], end, end + ilen);
+        ext_merge(&cap->ext[VAL], at, at + ilen);
         heads_insert(n, idx, oh->nr, s->rec.key->addr, klen);
         ++oh->nr;
         oh->used += incr;
-        oh->end += ilen;
+        if (at == end) {
+                oh->end += ilen;
+        }
         ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
         update_utmost(n, onr(n), idx);
-        ASSERT(oend(n) == end + ilen);
+        ASSERT(oend(n) == (at == end ? end + ilen : end));
         ASSERT(odirend(n) == dend - ORSIZE);
         ASSERT(odir_invariant(n));
         EXPENSIVE_ASSERT(is_sorted(n));
@@ -8952,17 +9087,22 @@ static int odir_replace(struct slot *s, struct cap *cap) {
                         return -ENOSPC;
                 }
                 if (odirend(n) - oend(n) < len) {
-                        int result = odir_compact(n, cap);
+                        int result;
+                        NINC(n, compact_replace);
+                        result = odir_compact(n, cap);
                         if (UNLIKELY(result != 0)) {
                                 return ERROR(result);
                         }
                 }
                 off = oend(n);
                 oh->end += len;
+                ohole_push(n, rec->off, old);
         } else {
                 off = rec->off;
                 if (oh->end == off + old) {
                         oh->end = off + len;
+                } else {
+                        ohole_push(n, off + len, old - len);
                 }
         }
         it = n->data + off;
@@ -8998,6 +9138,8 @@ static void odir_delete(struct slot *s, struct cap *cap) {
         if (oh->end == rec->off + len) {
                 oh->end -= len;
                 NINC(n, reclaim);
+        } else {
+                ohole_push(n, rec->off, len);
         }
         move(n->data, dend, off - ORSIZE, ORSIZE);
         ext_merge(&cap->ext[DIR], dend + ORSIZE, off);
@@ -9020,6 +9162,7 @@ static void odir_get(struct slot *s) {
 }
 
 static int odir_load(struct node *n, const struct t2_node_type *nt) {
+        oholes_drop(n);
         return 0;
 }
 
@@ -9032,6 +9175,7 @@ static void odir_make(struct node *n, struct cap *cap) {
         oheader(n)->nr   = 0;
         oheader(n)->used = OHSIZE;
         oheader(n)->end  = OHSIZE;
+        oholes_drop(n);
         if (TRANSACTIONS) {
                 cap->ext[HDR].start = 0;
                 cap->ext[HDR].end = OHSIZE;
@@ -9056,6 +9200,7 @@ static void odir_print(struct node *n) {
 
 static void odir_fini(struct node *n) {
         SET0(oheader(n));
+        oholes_drop(n);
 }
 
 static int okeycmp(struct node *n, int32_t idx, int32_t prefix, void *key, int32_t klen, uint32_t mask) {
