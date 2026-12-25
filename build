@@ -42,6 +42,13 @@ case "$platform" in ####################### Linux #############################
         # dlopen() looks a bare name up in the program's run path, not in the current directory: let bn find the
         # bf-tree adapter next to itself.
         BN_RPATH='-Wl,-rpath,$ORIGIN'
+        # Not the global-dynamic default, which calls __tls_get_addr() on every access. The price: dlopen() of libt2.so
+        # fails ("cannot allocate memory in static TLS block") once other libraries have used glibc's static surplus.
+        # libt2-dl.so is for dlopen(): TLS descriptors, if the compiler has them, are cheaper than __tls_get_addr().
+        LIB_CFLAGS='-ftls-model=initial-exec'
+        if echo 'int x;' | $CC -mtls-dialect=gnu2 -x c -c - -o /dev/null 2>/dev/null ;then
+            LIB_DL_CFLAGS='-mtls-dialect=gnu2'
+        fi
         cadd '#define ON_LINUX  (1)'
         cadd '#define ON_DARWIN (0)'
         cadd '#include "os-linux.h"'
@@ -328,7 +335,7 @@ function library() {
     for f in $LDFLAGS ;do
         case "$f" in (-rdynamic|-ltcmalloc|-lprofiler) ;; (*) ldflags="$ldflags $f" ;; esac
     done
-    run $CC $CFLAGS -fPIC -DUT=0 -DBN=0 -c t2.c -o t2-lib.o
+    run $CC $CFLAGS $LIB_CFLAGS -fPIC -DUT=0 -DBN=0 -c t2.c -o t2-lib.o
     run rm -f libt2.a
     run ar rcs libt2.a t2-lib.o
     case "$platform" in
@@ -344,6 +351,13 @@ function library() {
             lib_soname=libt2.so.$lib_major
             lib_link=libt2.so
             run $CC -shared -Wl,-soname,$lib_soname t2-lib.o $ldflags -o $lib_file
+            run $CC $CFLAGS $LIB_DL_CFLAGS -fPIC -DUT=0 -DBN=0 -c t2.c -o t2-dl.o
+            dl_file=libt2-dl.so.$lib_version
+            dl_soname=libt2-dl.so.$lib_major
+            dl_link=libt2-dl.so
+            run $CC -shared -Wl,-soname,$dl_soname t2-dl.o $ldflags -o $dl_file
+            run ln -sf $dl_file $dl_soname
+            run ln -sf $dl_soname $dl_link
             ;;
     esac
     run ln -sf $lib_file $lib_soname
@@ -407,6 +421,11 @@ function install_library() { # Into $DESTDIR$PREFIX, with root privileges if it 
     run $as install -m 755 $lib_file "$dest/lib/"
     run $as ln -sf $lib_file "$dest/lib/$lib_soname"
     run $as ln -sf $lib_soname "$dest/lib/$lib_link"
+    if [ -n "$dl_file" ] ;then
+        run $as install -m 755 $dl_file "$dest/lib/"
+        run $as ln -sf $dl_file "$dest/lib/$dl_soname"
+        run $as ln -sf $dl_soname "$dest/lib/$dl_link"
+    fi
     run $as install -m 644 t2.pc "$dest/lib/pkgconfig/"
     run $as install -m 644 t2Config.cmake t2ConfigVersion.cmake "$dest/lib/cmake/t2/"
     case "$platform" in
