@@ -700,10 +700,8 @@ struct node {
         struct cds_hlist_node      hash;
         taddr_t                    addr;
         uint32_t                   flags;
-        uint16_t                   shidx;
-        uint16_t                   dirty_nr;
-        uint64_t                   seq;
         atomic_int                 ref;
+        uint64_t                   seq;
         const struct t2_node_type *ntype;
         void                      *data;
         struct t2                 *mod;
@@ -717,6 +715,9 @@ struct node {
         uint64_t                   cookie;
         pthread_rwlock_t           lock;
         struct rcu_head            rcu;
+#if COUNTERS
+        uint16_t                   dirty_nr;
+#endif
 #if NREC_ENABLED
         _Atomic(uint32_t)          hand;
         struct nrec {
@@ -4907,7 +4908,9 @@ static int node_clean(struct node *n) {
         NMOD(n, page_dirty_nr, n->dirty_nr);
         NMOD(n, page_lsn_diff, n->lsn_hi - n->lsn_lo);
         n->flags &= ~(DIRTY|PAGING); /* The only place where DIRTY is cleared. */
+#if COUNTERS
         n->dirty_nr = 0;
+#endif
         /*
          * Under stress, a cold node is dropped. A hot one is dropped only to meet a thread waiting for a free node, one
          * node per wait: write-back may run far ahead of demand, and dropping every node written empties the cache.
@@ -5204,25 +5207,34 @@ static void sh_print(const struct shepherd *sh) {
         printf("[%8"PRId64" : %8d + %8d : %5d] ", sh->min, sh->queue.head_nr, sh->queue.tail_nr, sh->ctx.used);
 }
 
-static void sh_add(struct t2 *mod, struct node **ns, int nr) {
-        struct cache    *c   = &mod->cache;
-        int              idx = shepherd_hand++ & MASK(c->sh_shift);
-        struct shepherd *sh  = &c->sh[idx];
-        if (nr > 0) {
-                mutex_lock(&sh->queue.lock);
-                for (int i = 0; i < nr; ++i) {
-                        struct node *n = ns[i];
-                        ASSERT(n->flags & DIRTY);
-                        ASSERT(!(n->flags & (PAGING|HEARD_BANSHEE))); /* NOCACHE is only a hint, see node_clean(). */
-                        ref(n);
-                        node_state_print(n, 'Q');
-                        NINC(n, shepherd_queued);
-                        n->shidx = idx;
-                        queue_put_locked(&sh->queue, &n->free);
-                }
+static void sh_unlock(struct shepherd *sh) {
+        if (sh != NULL) {
                 NOFAIL(pthread_cond_signal(&sh->wantclean));
                 mutex_unlock(&sh->queue.lock);
         }
+}
+
+enum { CLUSTERING_SHIFT = 4 };
+
+static void sh_add(struct t2 *mod, struct node **ns, int nr) {
+        struct cache    *c  = &mod->cache;
+        struct shepherd *sh = NULL;
+        for (int i = 0; i < nr; ++i) {
+                struct node *n = ns[i];
+                int idx = ht_hash(n->addr >> CLUSTERING_SHIFT) & MASK(c->sh_shift);
+                ASSERT(n->flags & DIRTY);
+                ASSERT(!(n->flags & (PAGING|HEARD_BANSHEE))); /* NOCACHE is only a hint, see node_clean(). */
+                ref(n);
+                node_state_print(n, 'Q');
+                NINC(n, shepherd_queued);
+                if (sh != &c->sh[idx]) {
+                        sh_unlock(sh);
+                        sh = &c->sh[idx];
+                        mutex_lock(&sh->queue.lock);
+                }
+                queue_put_locked(&sh->queue, &n->free);
+        }
+        sh_unlock(sh);
 }
 
 static lsn_t sh_total_min(struct cache *c) { /* TODO: sh_list_min(&c->eio). */
@@ -8079,9 +8091,9 @@ static void range_print(void *orig, int32_t nsize, void *start, int32_t nob) {
 static void header_print(struct node *n) {
         struct header *h = nheader(n);
         printf("addr: %"PRIx64" tree: %"PRIx32" level: %u ntype: %u nr: %u size: %u (%p) ref: %i flags: %"PRIx16
-               " dirty_nr: %"PRId16" shidx: %"PRId16" lsn: %"PRId64" ... %"PRId64" seq: %"PRId64"\n",
+               " lsn: %"PRId64" ... %"PRId64" seq: %"PRId64"\n",
                n->addr, h->treeid, h->level, h->ntype, nr(n), nsize(n), n, n->ref, n->flags,
-               n->dirty_nr, n->shidx, n->lsn_lo, n->lsn_hi, n->seq);
+               n->lsn_lo, n->lsn_hi, n->seq);
 }
 
 static void simple_print(struct node *n) {
@@ -10210,7 +10222,9 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
                         if (COUNTERS && prev != n) {
                                 CINC(wal_redirty);
                                 CMOD(wal_redirty_lsn, en->lsn - n->lsn_hi);
+#if COUNTERS
                                 ++n->dirty_nr;
+#endif
                         }
                 }
         }
