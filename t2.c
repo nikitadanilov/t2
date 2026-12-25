@@ -582,7 +582,8 @@ enum t2_initialisation_stage {
         TX_INIT,
         SEG_INIT,
         LL_INIT,
-        TX_RECOVER
+        TX_RECOVER,
+        LL_START
 };
 
 struct t2_node_type {
@@ -1354,6 +1355,8 @@ static void seg_root_mod(struct seg *s, uint32_t id, taddr_t root, struct cap *c
 static uint32_t seg_root_add(struct seg *s, taddr_t root, struct cap *cap);
 static taddr_t seg_root_get(struct seg *s, uint32_t id);
 static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool mkfs);
+static int ll_start(struct t2 *mod, bool mkfs);
+static void ll_stop(struct t2 *mod);
 static int mkfs_sync(struct t2 *mod);
 static void ll_fini(struct t2 *mod);
 static bool cookie_is_valid(const struct t2_cookie *k);
@@ -1675,6 +1678,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         NEXT_STAGE(mod, ll_init(mod, conf, conf->make), LL_INIT);
         NEXT_STAGE(mod, conf->make ? mkfs_sync(mod) : 0, 0);
         NEXT_STAGE(mod, TXCALL(conf->te, recover(conf->te)), TX_RECOVER);
+        NEXT_STAGE(mod, ll_start(mod, conf->make), LL_START);
         return mod;
 }
 
@@ -1688,6 +1692,9 @@ void t2_fini(struct t2 *mod) {
         counters_fold();
         mod->shutdown = true;
         switch (mod->stage) {
+        case LL_START:
+                ll_stop(mod);
+                __attribute__((fallthrough));
         case TX_RECOVER: /* Quiesce first: closing the last groups writes their logical log summaries. */
                 TXCALL(mod->te, quiesce(mod->te));
                 __attribute__((fallthrough));
@@ -6199,6 +6206,13 @@ static int ll_scan(struct t2 *mod) {
                 put(n);
         }
         return 0;
+}
+
+static int ll_start(struct t2 *mod, bool make) {
+        return make ? 0 : ll_scan(mod);
+}
+
+static void ll_stop(struct t2 *mod) {
 }
 
 static void ll_user_register(struct t2 *mod, struct t2_ll_user *user) {
@@ -10760,22 +10774,16 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
 }
 
 static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end) {
-        int result = 0;
-        if (!(en->flags & MAKE)) { /* Do not do this right after mkfs. */
-                result = ll_scan(en->mod);
-        }
-        if (result == 0) {
-                wal_lock(en);
-                en->replaying = false;
-                en->lsn = en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
-                en->start_persistent = en->start = en->start_synced = en->start_written = en->max_paged = start;
-                wal_snapshot(en);
-                wal_snapshot(en);
-                en->recovered = true;
-                wal_broadcast(en);
-                wal_unlock(en);
-        }
-        return result;
+        wal_lock(en);
+        en->replaying = false;
+        en->lsn = en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
+        en->start_persistent = en->start = en->start_synced = en->start_written = en->max_paged = start;
+        wal_snapshot(en);
+        wal_snapshot(en);
+        en->recovered = true;
+        wal_broadcast(en);
+        wal_unlock(en);
+        return 0;
 }
 
 struct rbuf {
