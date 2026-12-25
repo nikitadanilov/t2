@@ -44,6 +44,8 @@ struct t2_conf {
         int                   free_lo;
         int                   scan_rate_shift;
         bool                  make;
+        void                (*thread_init)(struct t2 *mod, const char *name);
+        void                (*thread_fini)(struct t2 *mod);
         struct t2_tree_type **ttypes;
         struct t2_node_type **ntypes;
         struct t2_ll_user   **llusers;
@@ -268,7 +270,7 @@ struct t2 *t2_init(const struct t2_conf *conf);
 void       t2_fini(struct t2 *mod);
 
 void t2_thread_register(struct t2 *mod, const char *fmt, ...) __attribute__ ((format(printf, 2, 3)));
-void t2_thread_degister(void);
+void t2_thread_degister(struct t2 *mod);
 
 struct t2_node_type *t2_node_type_init(int16_t id, const char *name, int shift, uint64_t flags);
 void                 t2_node_type_fini(struct t2_node_type *nt);

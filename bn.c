@@ -813,7 +813,7 @@ static void t_worker_fini(struct rthread *rt, struct kvdata *d) {
         t2_tx_done(d->b->u.t2.mod, d->u.t2.tx);
         mem_free(d->u.t2.cpy);
         mem_free(d->u.t2.cur);
-        t2_thread_degister();
+        t2_thread_degister(d->b->u.t2.mod);
 }
 
 static int t_lookup(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize, void *val, int vsize) {

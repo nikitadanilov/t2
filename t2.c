@@ -628,6 +628,8 @@ struct t2 {
         enum t2_initialisation_stage         stage;
         struct seg                           seg;
         struct ll                            ll;
+        void                               (*thread_init)(struct t2 *mod, const char *name);
+        void                               (*thread_fini)(struct t2 *mod);
 };
 
 SASSERT(MAX_TREE_HEIGHT <= 255); /* Level is 8 bit. */
@@ -1638,7 +1640,9 @@ struct t2 *t2_init(const struct t2_conf *conf) {
                 return EPTR(-ENOMEM);
         }
         mod->stage = ALLOCATED;
-        t2_thread_register(mod, "t2.init@%p", mod);
+        mod->thread_init = conf->thread_init;
+        mod->thread_fini = conf->thread_fini;
+        t2_thread_register(mod, NULL);
         eclear();
         next_stage(mod, true, THREAD_REGISTER);
         NEXT_STAGE(mod, signal_init(), SIGNAL_INIT);
@@ -1755,7 +1759,7 @@ void t2_fini(struct t2 *mod) {
                 signal_fini();
                 __attribute__((fallthrough));
         case THREAD_REGISTER:
-                t2_thread_degister();
+                t2_thread_degister(mod);
                 __attribute__((fallthrough));
         case ALLOCATED:
                 mem_free(mod);
@@ -1957,26 +1961,34 @@ void t2_conf_print(int fd) {
 
 void __attribute__ ((format(printf, 2, 3))) t2_thread_register(struct t2 *mod, const char *fmt, ...) {
         ASSERT(!thread_registered);
+        char buf[16] = {};
+        if (fmt != NULL) {
+                va_list args;
+                va_start(args, fmt);
+                vsnprintf(buf, ARRAY_SIZE(buf), fmt, args);
+                va_end(args);
 #if ON_LINUX
-        char buf[16];
-        va_list args;
-        va_start(args, fmt);
-        vsnprintf(buf, ARRAY_SIZE(buf), fmt, args);
-        va_end(args);
-        pthread_setname_np(pthread_self(), buf);
+                pthread_setname_np(pthread_self(), buf);
 #endif
+        }
+        if (mod->thread_init != NULL) {
+                mod->thread_init(mod, buf);
+        }
         urcu_memb_register_thread();
         thread_registered = true;
         iocache_thread_init();
 }
 
-void t2_thread_degister() {
+void t2_thread_degister(struct t2 *mod) {
         ASSERT(thread_registered);
         iocache_thread_fini();
         urcu_memb_unregister_thread();
         counters_fold();
         scratch_fini();
         thread_registered = false;
+        if (mod->thread_fini != NULL) {
+                mod->thread_fini(mod);
+        }
 }
 
 static bool taddr_is_valid(taddr_t addr) {
@@ -5392,7 +5404,7 @@ static void *shepherd(void *arg) { /* Matthew 25:32, but a dog. */
                 cache_sync(mod);
                 counters_fold();
         }
-        t2_thread_degister();
+        t2_thread_degister(mod);
         return NULL;
 }
 
@@ -5439,7 +5451,7 @@ static void *briard(void *arg) {
                 cache_sync(mod);
                 counters_fold();
         }
-        t2_thread_degister();
+        t2_thread_degister(mod);
         return NULL;
 }
 
@@ -5486,7 +5498,7 @@ static void *buhund(void *arg) { /* For cows and eio. */
                 cache_sync(mod);
                 counters_fold();
         }
-        t2_thread_degister();
+        t2_thread_degister(mod);
         return NULL;
 }
 
@@ -5525,7 +5537,7 @@ static void *pulse(void *arg) {
                 cache_pulse(mod);
                 wal_pulse(mod);
         }
-        t2_thread_degister();
+        t2_thread_degister(mod);
         return NULL;
 }
 
@@ -5694,7 +5706,7 @@ static void *maxwelld(void *arg) {
                 cache_sync(mod);
                 counters_fold();
         }
-        t2_thread_degister();
+        t2_thread_degister(mod);
         return NULL;
 }
 
@@ -11164,7 +11176,7 @@ static void *wal_aux_worker(void *arg) {
         wal_writer_ctx_init(en);
         wal_work(en, LOG_SYNC|PAGE_WRITE|PAGE_SYNC|BUF_CLOSE, INT_MAX, &en->logwait);
         wal_writer_ctx_fini();
-        t2_thread_degister();
+        t2_thread_degister(en->mod);
         return NULL;
 }
 
@@ -11174,7 +11186,7 @@ static void *wal_worker(void *arg) {
         wal_writer_ctx_init(en);
         wal_work(en, LOG_WRITE, INT_MAX, &en->bufwrite);
         wal_writer_ctx_fini();
-        t2_thread_degister();
+        t2_thread_degister(en->mod);
         return NULL;
 }
 
@@ -12584,7 +12596,7 @@ static void ut_vec_add(struct ut_vec *v, const char *suite) {
 }
 
 static bool ut_vec_find(struct ut_vec *v, const char *suite) {
-        return EXISTS(i, ARRAY_SIZE(v->suite), v->suite[i] != NULL && strcmp(v->suite[i], suite) == 0);
+        return EXISTS(i, v->nr, strcmp(v->suite[i], suite) == 0);
 }
 
 static bool usuite(const char *suite) {
@@ -14362,7 +14374,7 @@ static void *lookup_worker(void *arg) {
                 int result = t2_lookup_ptr(t, kbuf, copy, ksize, vbuf, sizeof vbuf);
                 ASSERT(result == 0 || result == -ENOENT || EOOM(result));
         }
-        t2_thread_degister();
+        t2_thread_degister(t->ttype->mod);
         return NULL;
 }
 
@@ -14384,7 +14396,7 @@ static void *insert_worker(void *arg) {
         if (tx != NULL) {
                 t2_tx_done(t->ttype->mod, tx);
         }
-        t2_thread_degister();
+        t2_thread_degister(t->ttype->mod);
         return NULL;
 }
 
@@ -14403,7 +14415,7 @@ static void *delete_worker(void *arg) {
         if (tx != NULL) {
                 t2_tx_done(t->ttype->mod, tx);
         }
-        t2_thread_degister();
+        t2_thread_degister(t->ttype->mod);
         return NULL;
 }
 
@@ -14432,7 +14444,7 @@ static void *next_worker(void *arg) {
                 }
                 t2_cursor_fini(&c);
         }
-        t2_thread_degister();
+        t2_thread_degister(t->ttype->mod);
         return NULL;
 }
 
@@ -14799,7 +14811,7 @@ static void *ct_scan(void *arg) {
         if (!ok) {
                 ++failed;
         }
-        t2_thread_degister();
+        t2_thread_degister(t->ttype->mod);
         return NULL;
 }
 
@@ -14856,7 +14868,7 @@ static void *busy(void *arg) {
                 ++idx;
         }
         t2_tx_done(t->ttype->mod, tx);
-        t2_thread_degister();
+        t2_thread_degister(t->ttype->mod);
         return NULL;
 }
 
@@ -15317,7 +15329,7 @@ static void *dp_mt_worker(void *arg) {
                 }
         }
         t2_tx_done(dp.mod, tx);
-        t2_thread_degister();
+        t2_thread_degister(dp.mod);
         return NULL;
 }
 
