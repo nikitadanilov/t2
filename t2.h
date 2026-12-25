@@ -267,7 +267,7 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param);
 struct t2 *t2_init(const struct t2_conf *conf);
 void       t2_fini(struct t2 *mod);
 
-void t2_thread_register(const char *fmt, ...) __attribute__ ((format(printf, 1, 2)));
+void t2_thread_register(struct t2 *mod, const char *fmt, ...) __attribute__ ((format(printf, 2, 3)));
 void t2_thread_degister(void);
 
 struct t2_node_type *t2_node_type_init(int16_t id, const char *name, int shift, uint64_t flags);

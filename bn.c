@@ -802,7 +802,7 @@ static void t_worker_init(struct rthread *rt, struct kvdata *d, int maxkey, int 
         d->u.t2.cpy = mem_alloc(maxkey);
         d->u.t2.c.curkey = (struct t2_buf){ .addr = d->u.t2.cur, .len = maxkey };
         d->u.t2.c.scr    = (struct t2_buf){ .addr = d->u.t2.cpy, .len = maxkey };
-        t2_thread_register("worker");
+        t2_thread_register(d->b->u.t2.mod, "worker");
         if (transactions) {
                 d->u.t2.tx = t2_tx_make(d->b->u.t2.mod);
                 assert(d->u.t2.tx != NULL);

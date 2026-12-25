@@ -1638,7 +1638,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
                 return EPTR(-ENOMEM);
         }
         mod->stage = ALLOCATED;
-        t2_thread_register("t2.init@%p", mod);
+        t2_thread_register(mod, "t2.init@%p", mod);
         eclear();
         next_stage(mod, true, THREAD_REGISTER);
         NEXT_STAGE(mod, signal_init(), SIGNAL_INIT);
@@ -1955,7 +1955,7 @@ void t2_conf_print(int fd) {
                 version, git_head, md5_sum, cc_ver, uname, cflags, ldflags);
 }
 
-void __attribute__ ((format(printf, 1, 2))) t2_thread_register(const char *fmt, ...) {
+void __attribute__ ((format(printf, 2, 3))) t2_thread_register(struct t2 *mod, const char *fmt, ...) {
         ASSERT(!thread_registered);
 #if ON_LINUX
         char buf[16];
@@ -5352,7 +5352,7 @@ static void *shepherd(void *arg) { /* Matthew 25:32, but a dog. */
         struct t2          *mod  = ctx->mod;
         struct cache       *c    = &mod->cache;
         int                 dlt  = c->briard_shift - c->sh_shift;
-        t2_thread_register("t2.shepherd%02li", self - c->sh);
+        t2_thread_register(mod, "t2.shepherd%02li", self - c->sh);
         while (true) {
                 struct t2_te *te = mod->te;
                 struct node  *n  = sh_next(self);
@@ -5403,7 +5403,7 @@ static void *briard(void *arg) {
         struct pageout_ctx *ctx  = &self->ctx;
         struct t2          *mod  = ctx->mod;
         struct cache       *c    = &mod->cache;
-        t2_thread_register("t2.briard%02li", self - c->briard);
+        t2_thread_register(mod, "t2.briard%02li", self - c->briard);
         self->par[0] = &c->sh[self->ctx.idx >> (c->briard_shift - c->sh_shift)].min;
         while (true) {
                 struct t2_te *te = mod->te;
@@ -5473,7 +5473,7 @@ static void *buhund(void *arg) { /* For cows and eio. */
         struct t2       *mod  = self->ctx.mod;
         struct cache    *c    = &mod->cache;
         struct queue    *q    = &self->queue;
-        t2_thread_register("t2.buhund%02li", self - c->buhund);
+        t2_thread_register(mod, "t2.buhund%02li", self - c->buhund);
         self->par[0] = &c->sh    [self->ctx.idx >> (c->buhund_shift - c->sh_shift)].min;
         self->par[1] = &c->briard[self->ctx.idx >> (c->buhund_shift - c->briard_shift)].min;
         q->unordered = true;
@@ -5517,7 +5517,7 @@ enum { PULSE_TICK = BILLION / 100 };
 static void *pulse(void *arg) {
         struct t2 *mod = arg;
         struct timespec tick = { .tv_nsec = PULSE_TICK };
-        t2_thread_register("t2.pulse");
+        t2_thread_register(mod, "t2.pulse");
         while (!mod->shutdown) {
                 nanosleep(&tick, NULL);
                 WRITE_ONCE(mod->tick, now());
@@ -5665,7 +5665,7 @@ static void *maxwelld(void *arg) {
         struct t2           *mod = arg;
         struct cache        *c   = &mod->cache;
         struct maxwell_data *md  = &c->md;
-        t2_thread_register("t2.maxwelld");
+        t2_thread_register(mod, "t2.maxwelld");
         md->delta = ARRAY_SIZE(md->window) >> 1;
         while (true) {
                 struct timespec end;
@@ -11160,7 +11160,7 @@ static void wal_writer_ctx_fini() {
 
 static void *wal_aux_worker(void *arg) {
         struct wal_te *en = arg;
-        t2_thread_register("t2.walaux");
+        t2_thread_register(en->mod, "t2.walauxworker");
         wal_writer_ctx_init(en);
         wal_work(en, LOG_SYNC|PAGE_WRITE|PAGE_SYNC|BUF_CLOSE, INT_MAX, &en->logwait);
         wal_writer_ctx_fini();
@@ -11170,7 +11170,7 @@ static void *wal_aux_worker(void *arg) {
 
 static void *wal_worker(void *arg) {
         struct wal_te *en = arg;
-        t2_thread_register("t2.walworker");
+        t2_thread_register(en->mod, "t2.walworker");
         wal_writer_ctx_init(en);
         wal_work(en, LOG_WRITE, INT_MAX, &en->bufwrite);
         wal_writer_ctx_fini();
@@ -14320,7 +14320,7 @@ static void *lookup_worker(void *arg) {
         char copy[8];
         char vbuf[MAXSIZE];
         int32_t ksize;
-        t2_thread_register("lookup-worker");
+        t2_thread_register(t->ttype->mod, "lookup-worker");
         for (long i = 0; i < OPS; ++i) {
                 random_buf(kbuf, sizeof kbuf, &ksize);
                 int result = t2_lookup_ptr(t, kbuf, copy, ksize, vbuf, sizeof vbuf);
@@ -14338,7 +14338,7 @@ static void *insert_worker(void *arg) {
         char vbuf[MAXSIZE];
         int32_t ksize;
         int32_t vsize;
-        t2_thread_register("insert-worker");
+        t2_thread_register(t->ttype->mod, "insert-worker");
         for (long i = 0; i < OPS; ++i) {
                 random_buf(kbuf, sizeof kbuf, &ksize);
                 random_buf(vbuf, sizeof vbuf, &vsize);
@@ -14358,7 +14358,7 @@ static void *delete_worker(void *arg) {
         char kbuf[8];
         char copy[8];
         int32_t ksize;
-        t2_thread_register("delete-worker");
+        t2_thread_register(t->ttype->mod, "delete-worker");
         for (long i = 0; i < OPS; ++i) {
                 random_buf(kbuf, sizeof kbuf, &ksize);
                 int result = WITH_TX(t->ttype->mod, tx, t2_delete_ptr(t, kbuf, copy, ksize, tx));
@@ -14384,7 +14384,7 @@ static void *next_worker(void *arg) {
                 .tree   = t,
                 .op     = &cop
         };
-        t2_thread_register("next-worker");
+        t2_thread_register(t->ttype->mod, "next-worker");
         for (long i = 0; i < OPS; ++i) {
                 char start[8];
                 struct t2_buf startkey = BUF_VAL(start);
@@ -14727,7 +14727,7 @@ static void *ct_scan(void *arg) {
         struct ct_val     val;
         int               klen;
         int               vlen;
-        t2_thread_register("scan");
+        t2_thread_register(t->ttype->mod, "scan");
         ASSERT(cseg.iter != 0);
         while (true) {
                 makerec(tno, idx, &key, &klen, &val, &vlen);
@@ -14784,7 +14784,7 @@ static void *busy(void *arg) {
         struct ct_val   vcopy;
         int             klen;
         int             vlen;
-        t2_thread_register("busy");
+        t2_thread_register(t->ttype->mod, "busy");
         tx = t2_tx_make(t->ttype->mod);
         ASSERT(EISOK(tx));
         if (idx > 0 && todelete(idx - 1)) {
@@ -15265,7 +15265,7 @@ static void *dp_mt_worker(void *arg) {
         struct t2_tx *tx  = t2_tx_make(dp.mod);
         uint64_t      lo  = idx * (dp.n / DP_THREADS);
         uint64_t      hi  = idx == DP_THREADS - 1 ? dp.n : lo + dp.n / DP_THREADS;
-        t2_thread_register("dp-mt-worker");
+        t2_thread_register(dp.mod, "dp-mt-worker");
         if (dp_mt_mode == 0) { /* Contiguous slices, alternating directions. */
                 for (uint64_t i = lo; i < hi; ++i) {
                         dp_delete(idx % 2 == 0 ? i : hi - 1 - (i - lo), tx);
