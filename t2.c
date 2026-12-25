@@ -12570,8 +12570,29 @@ static bool ut_mem_alloc_fail() {
 
 static struct t2_storage *ut_storage = &disorder_storage.gen;
 
-static void usuite(const char *suite) {
-        printf("        %s\n", suite);
+struct ut_vec {
+        const char *suite[1024];
+        int         nr;
+};
+
+static struct ut_vec enabled = {};
+static struct ut_vec disabled = {};
+
+static void ut_vec_add(struct ut_vec *v, const char *suite) {
+        ASSERT(IS_IN(v->nr, v->suite));
+        v->suite[v->nr++] = suite;
+}
+
+static bool ut_vec_find(struct ut_vec *v, const char *suite) {
+        return EXISTS(i, ARRAY_SIZE(v->suite), v->suite[i] != NULL && strcmp(v->suite[i], suite) == 0);
+}
+
+static bool usuite(const char *suite) {
+        bool en = (enabled.nr == 0 || ut_vec_find(&enabled, suite)) && !ut_vec_find(&disabled, suite);
+        if (en) {
+                printf("        %s\n", suite);
+        }
+        return en;
 }
 
 static const char *test = NULL;
@@ -12652,7 +12673,8 @@ static void simple_ut() {
         int result;
         buf_init_str(&key, key0);
         buf_init_str(&val, val0);
-        usuite("simple-node");
+        if (!usuite("simple-node"))
+                return;
         utest("make");
         simple_make(&n, &m);
         ASSERT(sh->nr == 0);
@@ -12716,7 +12738,8 @@ static void ht_ut() {
         int c1 = 0;
         int c2 = 0;
         taddr_t addr;
-        usuite("ht");
+        if (!usuite("ht"))
+                return;
         utest("collision");
         for (uint64_t i = 0; i < N; ++i) {
                 for (uint64_t j = 0; j < i; ++j) {
@@ -12821,7 +12844,8 @@ static void traverse_ut() {
         struct path p = {};
         struct cap m = {};
         int result;
-        usuite("traverse");
+        if (!usuite("traverse"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         ttype.mod = mod;
@@ -12879,7 +12903,8 @@ static void traverse_ut() {
 }
 
 static void insert_ut() {
-        usuite("insert");
+        if (!usuite("insert"))
+                return;
         utest("init");
         char key0[] = "0";
         char val0[] = "+";
@@ -12918,7 +12943,8 @@ static void insert_ut() {
 }
 
 static void tree_ut() {
-        usuite("tree");
+        if (!usuite("tree"))
+                return;
         utest("init");
         char key0[] = "0";
         char val0[] = "+";
@@ -13091,7 +13117,8 @@ static void stress_ut_with(struct t2 *mod, struct t2_tx *tx) {
 
 static void stress_ut() {
         struct t2      *mod;
-        usuite("stress");
+        if (!usuite("stress"))
+                return;
         utest("init");
         mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         stress_ut_with(mod, NULL);
@@ -13227,7 +13254,8 @@ static void delete_ut_with(struct t2 *mod, struct t2_tx *tx) {
 }
 
 static void delete_ut() {
-        usuite("delete");
+        if (!usuite("delete"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         delete_ut_with(mod, NULL);
@@ -13552,7 +13580,8 @@ static void gdelete_ut_with(struct t2 *mod, struct t2_tx *tx) {
 }
 
 static void gdelete_ut() {
-        usuite("delete-generic");
+        if (!usuite("delete-generic"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         gdelete_ut_with(mod, NULL);
@@ -13854,7 +13883,8 @@ static void nf_format(void) {
 }
 
 static void node_format_ut() {
-        usuite("node-format");
+        if (!usuite("node-format"))
+                return;
         utest("init");
         nf.mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, nf_ntypes);
         for (int i = 0; i < ARRAY_SIZE(nf_types); ++i) {
@@ -14074,7 +14104,8 @@ static void cursor_ut_with(struct t2 *mod, struct t2_tx *tx) {
 }
 
 static void cursor_ut() {
-        usuite("cursor");
+        if (!usuite("cursor"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         cursor_ut_with(mod, NULL);
@@ -14155,7 +14186,8 @@ static void next_ut_with(struct t2 *mod, struct t2_tx *tx) {
 }
 
 static void next_ut() {
-        usuite("next");
+        if (!usuite("next"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         next_ut_with(mod, NULL);
@@ -14168,7 +14200,8 @@ static void cookie_ut() {
         uint64_t v[10];
         struct t2_cookie k;
         int result;
-        usuite("cookie");
+        if (!usuite("cookie"))
+                return;
         utest("init");
         UT_NOFAIL(signal_init());
         cookie_make(&v[0]);
@@ -14200,7 +14233,8 @@ static void cookie_ut() {
 }
 
 static void error_ut() {
-        usuite("error");
+        if (!usuite("error"))
+                return;
         utest("macros");
         int e0 = ERROR(-ENOMEM);
         int e1 = ERROR_INFO(e0, "error: %i", 6, 0);
@@ -14264,7 +14298,8 @@ static void seq_ut_with(struct t2 *mod, struct t2_tx *tx) {
 }
 
 static void seq_ut() {
-        usuite("seq");
+        if (!usuite("seq"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         utest("fini");
@@ -14273,7 +14308,8 @@ static void seq_ut() {
 }
 
 static void lib_ut() {
-        usuite("lib");
+        if (!usuite("lib"))
+                return;
         utest("minmax");
 #define MINMAX(l, g) (min_32(l, g) == l && min_32(g, l) == l && max_32(l, g) == g && max_32(g, l) == g)
         ASSERT(MINMAX(0, 1));
@@ -14461,7 +14497,8 @@ void mt_ut_with(struct t2 *mod, struct t2_tx *tx) {
 }
 
 static void mt_ut() {
-        usuite("mt");
+        if (!usuite("mt"))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         mt_ut_with(mod, NULL);
@@ -14482,7 +14519,8 @@ static void open_ut() {
         int     result;
         uint32_t id;
         uint64_t bolt;
-        usuite("open");
+        if (!usuite("open"))
+                return;
         utest("populate");
         mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t = t2_tree_create(&ttype, NULL);
@@ -14611,7 +14649,8 @@ static void wal_ut() {
         struct t2_tx *tx;
         struct t2_tree *t;
         int result;
-        usuite("wal");
+        if (!usuite("wal"))
+                return;
         /* Re-assign it in case file_storage.filename points to a device, that cannot be truncated. */
         file_storage.filename = "./pages/wp";
         utest("init");
@@ -14634,7 +14673,8 @@ static void wal_ut() {
 }
 
 static void ut_with_tx(void (*ut)(struct t2 *, struct t2_tx *), const char *label) {
-        usuite(label);
+        if (!usuite(label))
+                return;
         utest("init");
         struct t2 *mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         struct t2_tx *tx = t2_tx_make(mod);
@@ -14826,7 +14866,8 @@ static void mt_check_ut() {
         uint64_t      lo [9 * THREADS] = {};
         pthread_t     tid[ARRAY_SIZE(idx)];
         struct t2_tx *tx = NULL;
-        usuite("mt-check");
+        if (!usuite("mt-check"))
+                return;
         utest("init");
         struct t2 *mod  = T2_INIT(ut_storage, NULL, CT_SHIFT, CT_SHIFT, ttypes, ntypes);
         cseg.nr_threads = ARRAY_SIZE(idx);
@@ -15285,7 +15326,8 @@ static void delete_pattern_with(int cshift, uint64_t n, bool all, const char *la
         pthread_t     tid[DP_THREADS];
         struct t2_tx *tx;
         char          what[64];
-        usuite(label);
+        if (!usuite(label))
+                return;
         utest("init");
         dp.mod     = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, cshift, ttypes, ntypes);
         dp.n       = n;
@@ -15437,7 +15479,8 @@ static void sb_ut_refused(struct t2_node_type **nt) {
 static void sb_ut() {
         struct t2 *mod;
         struct sb *sb;
-        usuite("super-block");
+        if (!usuite("super-block"))
+                return;
         utest("make");
         mod = sb_ut_init(ntypes, true);
         ASSERT(EISOK(mod));
@@ -15524,7 +15567,8 @@ static struct t2_ll_user utll = {
 };
 
 static void ll_ut() {
-        usuite("ll");
+        if (!usuite("ll"))
+                return;
         struct t2 *mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         ll_user_register(mod, &utll);
         utest("fini");
@@ -15573,6 +15617,13 @@ int main(int argc, char **argv) {
         if (argc > 1 && tolower(argv[1][0]) == 'c') {
                 ct(argc, argv);
         } else {
+                for (int i = 1; i < argc; i++) {
+                        if (argv[i][0] == '+') {
+                                ut_vec_add(&enabled, &argv[i][1]);
+                        } else if (argv[i][0] == '-') {
+                                ut_vec_add(&disabled, &argv[i][1]);
+                        }
+                }
                 ut();
                 if (argc > 1 && argv[1][0] == 'd') {
                         printf("Re-running with disordered storage.\n");
