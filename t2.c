@@ -10497,7 +10497,11 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
                 mem_free(ws);
                 mem_free(fd);
                 mem_free(snap);
+                mem_free(pers);
                 return EPTR(-ENOMEM);
+        }
+        for (int i = 0; i < (1 << log_shift); ++i) {
+                fd[i] = -1;
         }
         en->base.ante     = &wal_ante;
         en->base.init     = &wal_init;
@@ -10592,8 +10596,13 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
                         result = wal_buf_alloc(en);
                 }
         }
-        if (result != 0) {
-                wal_fini(&en->base);
+        if (result != 0) { /* Not wal_fini(): no threads to stop, and existing logs must stay. */
+                for (int i = 0; i < (1 << en->log_shift); ++i) {
+                        if (en->fd[i] >= 0) {
+                                close(en->fd[i]);
+                        }
+                }
+                wal_destroy(&en->base);
         }
         return result == 0 ? &en->base : EPTR(result);
 }
