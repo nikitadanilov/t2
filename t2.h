@@ -192,6 +192,7 @@ struct t2_txrec { /* Transaction log record. */
         taddr_t         addr;
         int16_t         ntype;
         int32_t         off;
+        bool            cont; /* Updates the node of the preceding record. */
         struct t2_buf   part;
 };
 

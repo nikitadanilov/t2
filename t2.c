@@ -373,6 +373,8 @@ static inline void write_fence(void) {
         mutex_unlock(__lock);                   \
 })
 
+#define PACKED __attribute__((packed))
+
 /* @types */
 
 struct node;
@@ -1084,6 +1086,54 @@ struct cacheinfo {
         int32_t  allocated[TADDR_SIZE_MASK + 1];
 };
 
+/* @wal_rec */
+
+enum rec_type {
+        HEADER = '<',
+        COMPRS = '%',
+        FOOTER = '>',
+        UNDO   = 'U',
+        REDO   = 'R',
+        CONT   = 'c',
+        LOGLOG = 'L'
+};
+
+static const int16_t REC_MAGIX = 0x1804;
+
+/*
+ * Every record starts with a 32-bit head: the rtype in the high 8 bits, the length of the data that follow the record's
+ * structure in the low 24 (see wal_head()).
+ */
+struct wal_rec_header { /* HEADER, COMPRS and FOOTER. */
+        uint32_t head;
+        int16_t  magix;
+        lsn_t    lsn;
+        int64_t  ll;
+        uint8_t  data[0];
+} PACKED;
+
+struct wal_rec_update { /* UNDO and REDO. */
+        uint32_t head;
+        taddr_t  node;
+        int32_t  off;
+        int16_t  ntype;
+        uint8_t  data[0];
+} PACKED;
+
+struct wal_rec_cont { /* Another update of the node of the preceding UNDO or REDO of the same transaction. */
+        uint32_t head;
+        int32_t  off;
+        uint8_t  data[0];
+} PACKED;
+
+struct wal_rec_ll { /* LOGLOG. */
+        uint32_t head;
+        int16_t  user;
+        uint8_t  data[0];
+} PACKED;
+
+enum { WAL_LEN_BITS = 24 };
+
 enum {
         BILLION = 1000000000ull
 };
@@ -1242,8 +1292,8 @@ static void node_type_degister(struct t2_node_type *ntype);
 static struct t2_buf *ptr_buf(struct node *n, struct t2_buf *b);
 static struct t2_buf *addr_buf(taddr_t *addr, struct t2_buf *b);
 static uint32_t kval(struct ewma *a);
-static int txadd_code(struct node *n, struct t2_txrec *txr, int32_t code);
-static int txadd(struct page *g, struct t2_txrec *txr, int32_t *nob);
+static int txadd_code(struct node *n, struct t2_txrec *txr, int pos, int32_t code, int32_t *nob);
+static int txadd(struct page *g, struct t2_txrec *txr, int pos, int32_t *nob);
 static struct t2_tx *wal_make(struct t2_te *te);
 static int  wal_init    (struct t2_te *engine, struct t2 *mod);
 static int  wal_recover (struct t2_te *engine);
@@ -1965,9 +2015,9 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
                                         struct t2_txrec txr[2 * M_NR + 1];
                                         int32_t         nob = 0;
                                         struct t2_te   *te  = mod->te;
-                                        int             nr  = txadd_code(root, txr, T2_TXR_ALLOC);
-                                        nr += txadd(&groot, &txr[nr], &nob);
-                                        nr += txadd(&gsb,   &txr[nr], &nob);
+                                        int             nr  = txadd_code(root, txr, 0, T2_TXR_ALLOC, &nob);
+                                        nr += txadd(&groot, txr, nr, &nob);
+                                        nr += txadd(&gsb,   txr, nr, &nob);
                                         TXCALL(te, post(te, tx, nob, nr, txr));
                                 }
                                 t->root = root->addr;
@@ -3450,38 +3500,40 @@ static void path_print(struct path *p) {
         puts("");
 }
 
-static int txadd_code(struct node *n, struct t2_txrec *txr, int32_t code) {
+/* Adds the record at txr[pos], and its log size (see struct wal_rec_update) to *nob. */
+static void txr_set(struct t2_txrec *txr, int pos, struct node *n, int32_t off, int32_t len, void *addr, int32_t *nob) {
+        bool cont = pos > 0 && txr[pos - 1].node == (void *)n;
+        txr[pos] = (struct t2_txrec) {
+                .node = (void *)n,
+                .addr = n->addr,
+                .off  = off,
+                .cont = cont,
+                .part = {
+                        .len  = len,
+                        .addr = addr
+                }
+        };
+        *nob += len + (cont ? SOF(struct wal_rec_cont) : SOF(struct wal_rec_update));
+}
+
+static int txadd_code(struct node *n, struct t2_txrec *txr, int pos, int32_t code, int32_t *nob) {
         if (n != NULL) {
-                *txr = (struct t2_txrec) {
-                        .node = (void *)n,
-                        .addr = n->addr,
-                        .off  = code
-                };
+                txr_set(txr, pos, n, code, 0, NULL, nob);
         }
         return n != NULL;
 }
 
-static int txadd(struct page *g, struct t2_txrec *txr, int32_t *nob) {
+static int txadd(struct page *g, struct t2_txrec *txr, int pos, int32_t *nob) {
         struct node *n   = g->node;
         struct cap  *cap = &g->cap;
-        int          pos = 0;
+        int          nr  = 0;
         if (n != NULL && g->lm == WRITE) {
                 for (int i = 0; i < ARRAY_SIZE(cap->ext); ++i) {
                         int32_t start = cap->ext[i].start;
                         int32_t end   = cap->ext[i].end;
                         if (end > start) {
                                 ASSERT(start < T2_TXR_ALLOC);
-                                txr[pos] = (struct t2_txrec) {
-                                        .node = (void *)n,
-                                        .addr = n->addr,
-                                        .off  = start,
-                                        .part = {
-                                                .len  = end - start,
-                                                .addr = n->data + start
-                                        }
-                                };
-                                *nob += txr[pos].part.len;
-                                pos++;
+                                txr_set(txr, pos + nr++, n, start, end - start, n->data + start, nob);
                         }
                         NMOD(n, tx_add[i], max_32(end - start, 0));
                 }
@@ -3490,7 +3542,7 @@ static int txadd(struct page *g, struct t2_txrec *txr, int32_t *nob) {
                         NMOD(n, tx_add[i], 0);
                 }
         }
-        return pos;
+        return nr;
 }
 
 static int path_txr_nr(const struct path *p) {
@@ -3510,26 +3562,26 @@ static void path_txadd(struct path *p) {
                         struct rung *r = &p->rung[i];
                         struct node *a = r->allocated.node;
                         if (r->flags & ALUSED) { /* An unused allocation is not logged: post() would dirty it. */
-                                pos += txadd_code(a, &txr[pos], T2_TXR_ALLOC);
+                                pos += txadd_code(a, txr, pos, T2_TXR_ALLOC, &nob);
                         }
                         if (UNLIKELY(r->flags & DELEMP)) {
-                                pos += txadd_code(r->page.node, &txr[pos], T2_TXR_DEALLOC);
+                                pos += txadd_code(r->page.node, txr, pos, T2_TXR_DEALLOC, &nob);
                         }
                         if (r->flags & DELDEX) {
-                                pos += txadd_code(brother(r, RIGHT)->node, &txr[pos], T2_TXR_DEALLOC);
+                                pos += txadd_code(brother(r, RIGHT)->node, txr, pos, T2_TXR_DEALLOC, &nob);
                         }
-                        pos += txadd(brother(r, LEFT),  &txr[pos], &nob);
-                        pos += txadd(&r->page,          &txr[pos], &nob);
-                        pos += txadd(brother(r, RIGHT), &txr[pos], &nob);
+                        pos += txadd(brother(r, LEFT),  txr, pos, &nob);
+                        pos += txadd(&r->page,          txr, pos, &nob);
+                        pos += txadd(brother(r, RIGHT), txr, pos, &nob);
                         if (r->flags & ALUSED) {
-                                pos += txadd(&r->allocated, &txr[pos], &nob);
+                                pos += txadd(&r->allocated, txr, pos, &nob);
                         }
                 }
                 if (!(p->rung[0].flags & UNROOT)) {
-                        pos += txadd_code(p->newroot.node, &txr[pos], T2_TXR_ALLOC);
-                        pos += txadd(&p->newroot,          &txr[pos], &nob);
+                        pos += txadd_code(p->newroot.node, txr, pos, T2_TXR_ALLOC, &nob);
+                        pos += txadd(&p->newroot,          txr, pos, &nob);
                 }
-                pos += txadd(&p->sb, &txr[pos], &nob);
+                pos += txadd(&p->sb, txr, pos, &nob);
                 ASSERT(pos <= path_txr_nr(p));
                 TXCALL(te, post(te, p->tx, nob, pos, txr));
         }
@@ -5903,7 +5955,7 @@ static int seg_make_node(struct t2 *mod, uint32_t tree_id, int8_t level, struct 
                                 g.node = n;
                                 struct t2_txrec txr; /* Only 1 record is needed. */
                                 int32_t         nob = 0;
-                                int             nr  = txadd(&g, &txr, &nob);
+                                int             nr  = txadd(&g, &txr, 0, &nob);
                                 ASSERT(nr == 1);
                                 result = t2_tx_open(mod, tx);
                                 lock(n, WRITE);
@@ -7561,7 +7613,7 @@ static void buf_free(struct t2_buf *b) {
 struct dir_element {
         int32_t koff; /* Start of the key. */
         int32_t voff; /* End of the value. */
-} __attribute__((packed));
+} PACKED;
 
 struct sheader { /* Simple node format. */
         struct header head;
@@ -8747,12 +8799,12 @@ struct oitem { /* At orec::off: the lengths, followed by the key and the value. 
         int16_t klen;
         int16_t vlen;
         uint8_t data[0];
-} __attribute__((packed));
+} PACKED;
 
 struct ohole {
         int16_t next;
         int16_t len;
-} __attribute__((packed));
+} PACKED;
 
 enum {
         OHSIZE = SOF(struct oheader),
@@ -9442,38 +9494,6 @@ struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) {
         }
 }
 
-enum rec_type {
-        HEADER = '<',
-        COMPRS = '%',
-        FOOTER = '>',
-        UNDO   = 'U',
-        REDO   = 'R',
-        LOGLOG = 'L'
-};
-
-static const int16_t REC_MAGIX = 0x1804;
-
-struct wal_rec {
-        int16_t magix;
-        int16_t rtype;
-        int32_t len;
-        union {
-                struct {
-                        taddr_t node;
-                        int32_t off;
-                        int16_t ntype;
-                } update;
-                struct {
-                        lsn_t   lsn;
-                        int64_t ll;
-                } header;
-                struct {
-                        int16_t user;
-                } ll;
-        } u;
-        uint8_t data[0];
-} __attribute__((packed));
-
 struct wal_tx {
         struct t2_tx       base;
         lsn_t              id;
@@ -9696,14 +9716,14 @@ static void wal_space_put(struct wal_buf *buf) {
 }
 
 struct wal_header {
-        struct wal_rec h;
+        struct wal_rec_header h;
         struct hdata {
                 lsn_t    start;
                 lsn_t    end;
                 int32_t  nob;
                 uint32_t crc;
         } data;
-} __attribute__((packed));
+} PACKED;
 
 SASSERT(offsetof(struct wal_header, data) == offsetof(struct wal_header, h.data));
 
@@ -9718,7 +9738,7 @@ static int wal_buf_alloc(struct wal_te *en) {
                 NOFAIL(pthread_cond_init(&buf->signal, NULL));
                 cds_list_add(&buf->link, &en->ready);
                 buf->off  = sizeof(struct wal_header);
-                buf->free = en->buf_size - sizeof(struct wal_rec) - sizeof(struct wal_header);
+                buf->free = en->buf_size - sizeof(struct wal_rec_header) - sizeof(struct wal_header);
                 ll_buf_init(&buf->ll);
                 ++en->ready_nr;
                 return 0;
@@ -9797,25 +9817,77 @@ static int32_t wal_decompress(void *dst, int32_t dst_len, const void *src, int32
         return ZSTD_decompress(dst, dst_len, src, src_len); /* TODO: Use ZSTD_decompressDCtx(). */
 }
 
-static bool wal_is_header(const struct wal_rec *rec) {
-        return rec->rtype == HEADER || rec->rtype == COMPRS;
+static uint32_t wal_head(int rtype, int32_t len) {
+        ASSERT(0 <= len && len < 1 << WAL_LEN_BITS);
+        return (uint32_t)rtype << WAL_LEN_BITS | len;
 }
 
-static struct wal_rec *wal_next(struct wal_rec *rec) {
-        return (void *)&rec->data[rec->len];
+static uint32_t wal_head_get(const void *rec) { /* Records are not aligned. */
+        uint32_t head;
+        memcpy(&head, rec, sizeof head);
+        return head;
 }
 
-static void wal_rec_print(const struct wal_rec *rec) {
-        printf("%c %5i ", rec->rtype, rec->len);
-        switch (rec->rtype) {
+static void wal_head_set(void *rec, int rtype, int32_t len) {
+        uint32_t head = wal_head(rtype, len);
+        memcpy(rec, &head, sizeof head);
+}
+
+static int wal_rtype(const void *rec) {
+        return wal_head_get(rec) >> WAL_LEN_BITS;
+}
+
+static int32_t wal_len(const void *rec) {
+        return wal_head_get(rec) & MASK(WAL_LEN_BITS);
+}
+
+static bool wal_is_header(const void *rec) {
+        return wal_rtype(rec) == HEADER || wal_rtype(rec) == COMPRS;
+}
+
+static int32_t wal_rec_hsize(const void *rec) {
+        switch (wal_rtype(rec)) {
+        case UNDO:
+        case REDO:
+                return SOF(struct wal_rec_update);
+        case CONT:
+                return SOF(struct wal_rec_cont);
+        case LOGLOG:
+                return SOF(struct wal_rec_ll);
+        default:
+                return SOF(struct wal_rec_header);
+        }
+}
+
+static void *wal_rec_data(const void *rec) {
+        return (void *)rec + wal_rec_hsize(rec);
+}
+
+static void *wal_next(void *rec) {
+        return wal_rec_data(rec) + wal_len(rec);
+}
+
+static void wal_rec_print(const void *rec) {
+        const struct wal_rec_header *h = rec;
+        const struct wal_rec_update *u = rec;
+        const struct wal_rec_cont   *c = rec;
+        const struct wal_rec_ll     *l = rec;
+        printf("%c %5i ", wal_rtype(rec), wal_len(rec));
+        switch (wal_rtype(rec)) {
         case HEADER:
         case COMPRS:
         case FOOTER:
-                printf("lsn: %08"PRIx64"\n", rec->u.header.lsn);
+                printf("lsn: %08"PRIx64"\n", h->lsn);
                 break;
         case UNDO:
         case REDO:
-                printf("node: %08"PRIx64" off: %5i ntype: %4i\n", rec->u.update.node, rec->u.update.off, rec->u.update.ntype);
+                printf("node: %08"PRIx64" off: %5i ntype: %4i\n", u->node, u->off, u->ntype);
+                break;
+        case CONT:
+                printf("off: %5i\n", c->off);
+                break;
+        case LOGLOG:
+                printf("user: %4i\n", l->user);
                 break;
         default:
                 printf("illegible.\n");
@@ -9824,16 +9896,16 @@ static void wal_rec_print(const struct wal_rec *rec) {
 
 static void wal_buf_print(struct wal_te *en, void *data) ATTRIBUTE_RETAIN;
 static void wal_buf_print(struct wal_te *en, void *data) {
-        for (struct wal_rec *rec = data; (void *)rec < data + en->buf_size; rec = wal_next(rec)) {
+        for (void *rec = data; rec < data + en->buf_size; rec = wal_next(rec)) {
                 wal_rec_print(rec);
         }
 }
 
-static bool wal_rec_invariant(const struct wal_rec *rec);
+static bool wal_rec_invariant(const void *rec);
 
 static bool wal_buf_invariant(struct wal_te *en, void *data) {
-        struct wal_rec *rec;
-        for (rec = data + SOF(struct wal_header); (void *)rec < data + en->buf_size; rec = wal_next(rec)) {
+        void *rec;
+        for (rec = data + SOF(struct wal_header); rec < data + en->buf_size; rec = wal_next(rec)) {
                 if (wal_is_header(rec)) {
                         return false;
                 }
@@ -9866,7 +9938,7 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
         uint32_t           crc;
         uint64_t __attribute__((unused)) start;
         ASSERT(wal_log_free(en) > 0);
-        ASSERT(buf->off + SOF(struct wal_rec) <= en->buf_size);
+        ASSERT(buf->off + SOF(struct wal_rec_header) <= en->buf_size);
         ASSERT(en->cur != buf);
         cds_list_move(&buf->link, &en->inflight);
         --en->full_nr;
@@ -9880,15 +9952,10 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
         ll_buf_write(en->mod, &buf->ll, buf->lsn);
         rt = HEADER;
         data = buf->data;
-        *(struct wal_rec *)(data + buf->off) = (struct wal_rec) {
+        *(struct wal_rec_header *)(data + buf->off) = (struct wal_rec_header) {
+                .head  = wal_head(FOOTER, buf->free),
                 .magix = REC_MAGIX,
-                .rtype = FOOTER,
-                .len   = buf->free,
-                .u     = {
-                        .header = {
-                                .lsn = buf->lsn
-                        }
-                }
+                .lsn   = buf->lsn
         };
         ASSERT(buf->lsn != 0);
         EXPENSIVE_ASSERT(wal_buf_invariant(en, data));
@@ -9913,15 +9980,10 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
         }
         *(header = data) = (struct wal_header) {
                 .h = {
+                        .head  = wal_head(rt, sizeof(struct hdata)),
                         .magix = REC_MAGIX,
-                        .rtype = rt,
-                        .len   = sizeof(struct hdata),
-                        .u     = {
-                                .header = {
-                                        .lsn = buf->lsn,
-                                        .ll  = buf->ll.tail
-                                }
-                        }
+                        .lsn   = buf->lsn,
+                        .ll    = buf->ll.tail
                 },
                 .data = {
                         .start = bstart,
@@ -9980,7 +10042,7 @@ static void wal_buf_start(struct wal_te *en) {
         --en->ready_nr;
         buf->lsn  = en->lsn;
         buf->off  = sizeof(struct wal_header);
-        buf->free = en->buf_size - sizeof(struct wal_header) - sizeof(struct wal_rec);
+        buf->free = en->buf_size - sizeof(struct wal_header) - sizeof(struct wal_rec_header);
         en->cur_age = READ_ONCE(en->mod->tick);
 }
 
@@ -10064,14 +10126,14 @@ static void wal_wait_for(struct t2_te *engine, lsn_t lsn, bool force) {
 static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr, int32_t rtype) {
         struct wal_te  *en = COF(engine, struct wal_te, base);
         struct wal_tx  *tx = COF(trax, struct wal_tx, base);
-        struct wal_rec *rec;
+        void           *rec;
         struct wal_buf *buf;
         struct node    *n;
         struct node    *prev = NULL;
         void           *space;
         int             ll_nr  = 0;
         int32_t         ll_nob = ll_space(&trax->ll, &ll_nr);
-        int32_t         size   = nob + ll_nob + (nr + ll_nr) * sizeof *rec;
+        int32_t         size   = nob + ll_nob + ll_nr * SOF(struct wal_rec_ll);
         bool            slow;
         struct node    *add[nr]; /* VLA */
         int             added = 0;
@@ -10103,38 +10165,40 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
                 wal_unlock(en);
         }
         for (int i = 0; i < nr; ++i) {
-                ASSERT((void *)rec + sizeof *rec + txr[i].part.len <= space + size);
-                *rec = (struct wal_rec) {
-                        .magix = REC_MAGIX,
-                        .rtype = rtype,
-                        .len   = txr[i].part.len,
-                        .u = {
-                                .update = {
-                                        .off   = txr[i].off,
-                                        .node  = txr[i].addr,
-                                        .ntype = ((struct node *)txr[i].node)->ntype->id
-                                }
-                        }
-                };
-                memcpy(rec->data, txr[i].part.addr, rec->len);
+                int32_t len = txr[i].part.len;
+                if (txr[i].cont) {
+                        struct wal_rec_cont *c = rec;
+                        *c = (struct wal_rec_cont) {
+                                .head = wal_head(CONT, len),
+                                .off  = txr[i].off
+                        };
+                } else {
+                        struct wal_rec_update *u = rec;
+                        *u = (struct wal_rec_update) {
+                                .head  = wal_head(rtype, len),
+                                .node  = txr[i].addr,
+                                .off   = txr[i].off,
+                                .ntype = ((struct node *)txr[i].node)->ntype->id
+                        };
+                }
+                ASSERT(wal_rec_data(rec) + len <= space + size);
+                memcpy(wal_rec_data(rec), txr[i].part.addr, len);
                 rec = wal_next(rec);
         }
         for (int i = 0; i < ARRAY_SIZE(trax->ll.user); ++i) {
                 int32_t len = trax->ll.user[i].len;
                 if (len != 0) {
-                        ASSERT((void *)rec + sizeof *rec + len <= space + size);
-                        *rec = (struct wal_rec) {
-                                .magix = REC_MAGIX,
-                                .rtype = LOGLOG,
-                                .len   = len,
-                                .u = {
-                                        .ll = { .user = i }
-                                }
+                        struct wal_rec_ll *l = rec;
+                        *l = (struct wal_rec_ll) {
+                                .head = wal_head(LOGLOG, len),
+                                .user = i
                         };
-                        memcpy(rec->data, trax->ll.user[i].addr, len);
+                        ASSERT(wal_rec_data(rec) + len <= space + size);
+                        memcpy(wal_rec_data(rec), trax->ll.user[i].addr, len);
                         rec = wal_next(rec);
                 }
         }
+        ASSERT(rec == space + size);
         for (int i = 0; i < nr; ++i, prev = n) {
                 n = (void *)txr[i].node;
                 if (!(n->flags & DIRTY)) {
@@ -10419,7 +10483,7 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         int             *fd     = mem_alloc((1 << log_shift) * sizeof fd[0]);
         int              pshift = ilog2(nr_bufs) + 1;
         struct wal_prec *pers   = mem_alloc((1 << pshift) * sizeof pers[0]);
-        int              nob    = (sizeof *en->snapbuf + sizeof (struct wal_rec) + DIRECTIO_ALIGNMENT - 1) / DIRECTIO_ALIGNMENT * DIRECTIO_ALIGNMENT;
+        int              nob    = (sizeof *en->snapbuf + sizeof (struct wal_rec_header) + DIRECTIO_ALIGNMENT - 1) / DIRECTIO_ALIGNMENT * DIRECTIO_ALIGNMENT;
         void            *snap   = mem_alloc_align(nob, DIRECTIO_ALIGNMENT);
         int              result = 0;
         ASSERT(nr_bufs > 0);
@@ -10494,15 +10558,13 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         en->snapbuf_size        = nob;
         en->snapbuf[0]          = (struct wal_header) {
                 .h = {
-                        .magix = REC_MAGIX,
-                        .rtype = HEADER,
-                        .len   = sizeof (struct hdata)
+                        .head  = wal_head(HEADER, sizeof (struct hdata)),
+                        .magix = REC_MAGIX
                 }
         };
-        *((struct wal_rec *)&en->snapbuf[1]) = (struct wal_rec) {
-                .magix = REC_MAGIX,
-                .rtype = FOOTER,
-                .len   = en->buf_size - sizeof *en->snapbuf - sizeof (struct wal_rec)
+        *((struct wal_rec_header *)&en->snapbuf[1]) = (struct wal_rec_header) {
+                .head  = wal_head(FOOTER, en->buf_size - sizeof *en->snapbuf - sizeof (struct wal_rec_header)),
+                .magix = REC_MAGIX
         };
         for (int i = 0; result == 0 && i < (1 << en->log_shift); ++i) {
                 if (flags & MAKE) {
@@ -10536,29 +10598,30 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         return result == 0 ? &en->base : EPTR(result);
 }
 
-static bool wal_rec_invariant(const struct wal_rec *rec) {
-        struct wal_header *h = (void *)rec;
-        lsn_t lsn = rec->u.header.lsn;
-        return  rec->magix == REC_MAGIX &&
-                (rec->rtype == HEADER || rec->rtype == COMPRS || rec->rtype == FOOTER ||
-                 rec->rtype == UNDO || rec->rtype == REDO || rec->rtype == LOGLOG) &&
-                (wal_is_header(rec) ? (rec->len == sizeof (struct hdata) && /* Snapshot's lsn is 0. */
+static bool wal_rec_invariant(const void *rec) {
+        const struct wal_header *h     = rec;
+        int                      rtype = wal_rtype(rec);
+        lsn_t                    lsn   = h->h.lsn;
+        bool                     frame = rtype == HEADER || rtype == COMPRS || rtype == FOOTER;
+        return  (frame ? h->h.magix == REC_MAGIX : rtype == UNDO || rtype == REDO || rtype == CONT || rtype == LOGLOG) &&
+                (wal_is_header(rec) ? (wal_len(rec) == sizeof (struct hdata) && /* Snapshot's lsn is 0. */
                                        h->data.start > 0 && (lsn == 0 || h->data.start <= lsn) &&
                                        h->data.end   > 0 && (lsn == 0 || h->data.end   <= lsn) &&
                                        h->data.start <= h->data.end) : true);
 }
 
-static bool wal_buf_is_valid(struct wal_te *en, struct wal_rec *rec) {
+static bool wal_buf_is_valid(struct wal_te *en, void *rec) {
         return wal_rec_invariant(rec) && wal_is_header(rec);
 }
 
 static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len, struct t2_ll_buf *accum) {
-        struct wal_rec     *rec;
-        struct wal_header  *h      = space;
-        int                 result = 0;
-        lsn_t               lsn    = -1;
+        void                  *rec;
+        struct wal_header     *h      = space;
+        int                    result = 0;
+        lsn_t                  lsn    = -1;
+        struct wal_rec_update *upd    = NULL; /* The node of a CONT. */
         ASSERT((en->flags & (FORCE|STEAL)) == 0); /* Redo-Noundo */
-        if (h->h.rtype == COMPRS) {
+        if (wal_rtype(&h->h) == COMPRS) {
                 if (len != en->buf_size) {
                         LOG("Compressed buffer too short: %i", len);
                         return ERROR(-EIO);
@@ -10566,7 +10629,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                 len = wal_decompress(scratch + SOF(*h), en->buf_size - SOF(*h),
                                      space   + SOF(*h), h->data.nob  - SOF(*h));
                 if (UNLIKELY(ZSTD_isError(len))) {
-                        LOG("Decompression error: %"PRIx64" '%s' (%i)", h->h.u.header.lsn, ZSTD_getErrorName(len), len);
+                        LOG("Decompression error: %"PRIx64" '%s' (%i)", h->h.lsn, ZSTD_getErrorName(len), len);
                         return ERROR(-EIO);
                 }
                 *(struct wal_header *)scratch = *h;
@@ -10580,39 +10643,57 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                 return ERROR(-EIO);
         }
         EXPENSIVE_ASSERT(wal_buf_invariant(en, space));
-        for (rec = space; result == 0 && (void *)rec < space + len; rec = wal_next(rec)) {
+        for (rec = space; result == 0 && rec < space + len; rec = wal_next(rec)) {
+                const struct wal_rec_header *hdr   = rec;
+                int                          rtype = wal_rtype(rec);
+                int32_t                      off   = 0;
                 if (!wal_rec_invariant(rec)) {
                         result = ERROR(-EIO);
-                } else if (wal_is_header(rec)) {
-                        lsn = rec->u.header.lsn;
-                        accum->tail = rec->u.header.ll;
+                        break;
+                }
+                if (rtype == UNDO || rtype == REDO) {
+                        upd = rec;
+                        off = upd->off;
+                } else if (rtype == CONT) {
+                        if (upd == NULL) {
+                                LOG("Continuation without update: %"PRIx64, lsn);
+                                result = ERROR(-EIO);
+                                break;
+                        }
+                        off = ((struct wal_rec_cont *)rec)->off;
+                } else {
+                        upd = NULL;
+                }
+                if (wal_is_header(rec)) {
+                        lsn = hdr->lsn;
+                        accum->tail = hdr->ll;
                         /* For pageout(): a node replayed again while written must have lsn_hi >= req->lsn. */
                         WITH_LOCK_VOID(en->lsn = max_64(en->lsn, lsn), &en->curlock);
-                } else if (rec->rtype == FOOTER) {
+                } else if (rtype == FOOTER) {
                         if (lsn == -1) {
                                 LOG("Footer without header: %"PRIx64, lsn);
                                 return ERROR(-EIO);
                         }
-                        if (rec->u.header.lsn != lsn) {
-                                LOG("Mismatch: header: %"PRIx64" footer: %"PRIx64, lsn, rec->u.header.lsn);
+                        if (hdr->lsn != lsn) {
+                                LOG("Mismatch: header: %"PRIx64" footer: %"PRIx64, lsn, hdr->lsn);
                                 return ERROR(-EIO);
                         }
                         break;
-                } else if (rec->rtype == REDO) {
+                } else if (upd != NULL && wal_rtype(upd) == REDO) {
                         if (lsn == -1) {
                                 LOG("Redo without header: %"PRIx64, lsn);
                                 return ERROR(-EIO);
                         }
-                        if (rec->u.update.off == T2_TXR_ALLOC || rec->u.update.off == T2_TXR_DEALLOC) {
-                                result = SCALL(en->mod, replay, rec->u.update.node, rec->u.update.off);
+                        if (off == T2_TXR_ALLOC || off == T2_TXR_DEALLOC) {
+                                result = SCALL(en->mod, replay, upd->node, off);
                         } else {
                                 struct t2_txrec txr = {
-                                        .addr  = rec->u.update.node,
-                                        .off   = rec->u.update.off,
-                                        .ntype = rec->u.update.ntype,
+                                        .addr  = upd->node,
+                                        .off   = off,
+                                        .ntype = upd->ntype,
                                         .part  = {
-                                                .len  = rec->len,
-                                                .addr = &rec->data
+                                                .len  = wal_len(rec),
+                                                .addr = wal_rec_data(rec)
                                         }
                                 };
                                 struct node *n = (void *)t2_apply(en->mod, &txr);
@@ -10632,21 +10713,21 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                                         result = ERROR(ERRCODE(n));
                                 }
                         }
-                } else if (rec->rtype == LOGLOG) {
-                        int16_t user = rec->u.ll.user;
+                } else if (rtype == LOGLOG) {
+                        int16_t user = ((struct wal_rec_ll *)rec)->user;
                         if (user < 0 || user >= T2_LL_USER_NR || en->mod->ll.user[user] == NULL) {
                                 LOG("Logical log record of an unknown user: %"PRIx64" %i.", lsn, user);
                                 result = ERROR(-EPROTO);
                         } else {
                                 struct t2_ll_tx ltx = { . reserved = INT32_MAX };
-                                ltx.user[user] = (struct t2_buf) { .addr = rec->data, .len = rec->len };
+                                ltx.user[user] = (struct t2_buf) { .addr = wal_rec_data(rec), .len = wal_len(rec) };
                                 ll_merge(&en->mod->ll, accum, &ltx);
                         }
                 }
         }
         if (result == 0) {
                 if (wal_next(rec) != space + en->buf_size) {
-                        LOG("Malformed buffer: %"PRIx64" size: %"PRIx64, lsn, (void *)wal_next(rec) - space);
+                        LOG("Malformed buffer: %"PRIx64" size: %"PRIx64, lsn, wal_next(rec) - space);
                         result = ERROR(-EIO);
                 } else {
                         ll_buf_write(en->mod, accum, lsn);
@@ -10705,10 +10786,6 @@ static void rbuf_print(const struct rbuf *rbuf) {
 static int wal_index_replay(struct wal_te *en, int nr, struct rbuf *index, lsn_t start, lsn_t end, void *buf0, void *buf1) {
         int result = 0;
         printf("Replaying %i groups from %"PRId64" to %"PRId64" [", nr, start, end);
-        result = ll_pin(en->mod, ll_nr(&en->mod->ll));
-        if (result != 0) {
-                return ERROR(result);
-        }
         for (int i = 0; result == 0 && i < nr; ++i) {
                 struct rbuf *r = &index[i];
                 if (start <= r->lsn && r->lsn < end) {
@@ -10757,10 +10834,10 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
                         if (hdr.h.magix != REC_MAGIX || !wal_is_header(&hdr.h)) {
                                 LOG("Wrong record in log %04x+%"PRId64": %016"PRIx64" != %016"PRIx64
                                     " or %016"PRIx32" != %016"PRIx32" and %016"PRIx32" != %016"PRIx32".",
-                                    i, off, hdr.h.magix, REC_MAGIX, hdr.h.rtype, (int32_t)HEADER, hdr.h.rtype, (int32_t)COMPRS);
+                                    i, off, hdr.h.magix, REC_MAGIX, wal_rtype(&hdr.h), (int32_t)HEADER, wal_rtype(&hdr.h), (int32_t)COMPRS);
                                 return ERROR(-EIO);
                         }
-                        lsn = hdr.h.u.header.lsn;
+                        lsn = hdr.h.lsn;
                         ASSERT(pos < *nr);
                         index[pos++] = (struct rbuf) {
                                 .idx   = i,
