@@ -104,11 +104,6 @@ enum {
         T2_LL_REC_MAX = 128
 };
 
-struct t2_ll_tx {
-        struct t2_buf user[T2_LL_USER_NR];
-        int32_t       reserved;
-};
-
 struct t2_ll_accum {
         int32_t nr;
         void   *data;
@@ -125,7 +120,6 @@ struct t2_ll_user {
 };
 
 struct t2_tx { /* Transaction. */
-        struct t2_ll_tx ll;
 };
 
 typedef int64_t lsn_t;
@@ -151,6 +145,8 @@ struct t2_te { /* Transaction engine. */
         void          (*maxpaged)(struct t2_te *te, lsn_t max);
         void          (*clean)   (struct t2_te *te, struct t2_node **nodes, int nr);
         void          (*print)   (struct t2_te *te);
+        int           (*ll_reserve)(struct t2_te *te, struct t2_tx *tx, int32_t nodes);
+        void          (*ll_add)    (struct t2_te *te, struct t2_tx *tx, int16_t user, const struct t2_buf *rec);
         const char     *name;
 };
 
@@ -295,6 +291,9 @@ int           t2_tx_open (struct t2 *mod, struct t2_tx *tx);
 void          t2_tx_close(struct t2 *mod, struct t2_tx *tx);
 int           t2_tx_wait (struct t2 *mod, struct t2_tx *tx, bool force);
 void          t2_tx_done (struct t2 *mod, struct t2_tx *tx);
+
+int  t2_ll_reserve(struct t2 *mod, struct t2_tx *tx, int32_t nodes); /* Reserves ring nodes for the tx's records. */
+void t2_ll_add    (struct t2 *mod, struct t2_tx *tx, int16_t user, const struct t2_buf *rec); /* Before a change. */
 
 void    t2_release(struct t2_node *n);
 void    t2_lsnset (struct t2_node *n, lsn_t lsn);

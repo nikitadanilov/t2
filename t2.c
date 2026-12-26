@@ -600,23 +600,44 @@ struct seg {
 };
 
 struct ll_rec;
+struct ll_wait;
 
+/*
+ * The logical log ring. Sequence numbers (seq) grow monotonically, a node is at seq modulo the ring size.
+ *
+ *     [head, tail): serialised records, not yet executed (ll_worker()),
+ *     [tail, last): assigned to closed log buffers, parked, not yet serialised (ll_writer()).
+ *
+ * All nodes are referenced (but not locked) from ll_init() to ll_fini(). A node is locked only while it is written
+ * (ll_buf_write()) or executed. reserved counts the nodes promised to transactions and to open log buffers:
+ * last + reserved <= head + ring size.
+ */
 struct ll {
-        pthread_mutex_t     lock;
-        pthread_cond_t      wake;
-        pthread_cond_t      progress;
-        taddr_t             start;
-        uint8_t             shift;
-        struct node       **nodes;
-        uint8_t            *flags;
-        int64_t             head;
-        int64_t             tail;
-        int64_t             last;
-        int64_t             pinned;
-        pthread_t           worker;
-        bool                shutdown;
-        struct t2_node_type nt;
-        struct t2_ll_user  *user[T2_LL_USER_NR];
+        pthread_mutex_t      lock;
+        pthread_cond_t       wake;     /* For ll_worker(): tail moved or shutdown. */
+        pthread_cond_t       progress; /* For ll_tx_reserve(): head moved. */
+        pthread_cond_t       park;     /* For ll_writer(): a buffer is parked or stop. */
+        pthread_cond_t       idle;     /* For ll_drain(): a parked buffer is serialised. */
+        taddr_t              start;
+        uint8_t              shift;
+        bool                 inited;   /* The lock and conditions are initialised. */
+        bool                 ready;    /* The nodes are loaded. */
+        struct node        **nodes;
+        struct ll_wait      *wait;
+        int64_t              head;
+        int64_t              tail;
+        int64_t              last;
+        int64_t              flushed;
+        int64_t              reserved;
+        struct cds_list_head parked;
+        struct cds_list_head free;
+        pthread_t            worker;
+        pthread_t            writer;
+        bool                 shutdown;
+        bool                 writing;
+        bool                 stop;
+        struct t2_node_type  nt;
+        struct t2_ll_user   *user[T2_LL_USER_NR];
 };
 
 struct t2 {
@@ -1329,6 +1350,8 @@ static void wal_pulse   (struct t2 *mod);
 static void wal_compression_set(struct t2_te *engine, int level);
 static lsn_t wal_lsn(struct t2_te *engine);
 static void wal_tx_attach(struct t2 *mod, struct t2_tx *tx, int32_t nob, struct t2_txrec *txr, int32_t nr);
+static int  wal_ll_reserve(struct t2_te *engine, struct t2_tx *trax, int32_t nodes);
+static void wal_ll_add    (struct t2_te *engine, struct t2_tx *trax, int16_t user, const struct t2_buf *rec);
 static struct t2_te *wal_prep  (const char *logname, int nr_bufs, int buf_size, int32_t flags, int workers, int log_shift, double log_sleep,
                                 uint64_t age_limit, uint64_t sync_age, uint64_t sync_nob, lsn_t max_log, int reserve_quantum,
                                 int threshold_paged, int threshold_page, int threshold_log_syncd, int threshold_log_sync, int ready_lo, bool directio, bool crc);
@@ -1366,8 +1389,8 @@ static uint32_t seg_root_add(struct seg *s, taddr_t root, struct cap *cap);
 static taddr_t seg_root_get(struct seg *s, uint32_t id);
 static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool mkfs);
 static int ll_start(struct t2 *mod, bool mkfs);
-static void ll_tx_release(struct t2 *mod, struct t2_ll_tx *tx);
 static void ll_stop(struct t2 *mod);
+static void ll_destroy(struct t2 *mod);
 static int mkfs_sync(struct t2 *mod);
 static void ll_fini(struct t2 *mod);
 static bool cookie_is_valid(const struct t2_cookie *k);
@@ -1723,6 +1746,7 @@ void t2_fini(struct t2 *mod) {
                 __attribute__((fallthrough));
         case CACHE_INIT:
                 cache_fini(mod);
+                ll_destroy(mod);
                 if (te != NULL) {
                         te->destroy(te); /* Call directly, because mod->te is NULL already. */
                 }
@@ -4608,8 +4632,15 @@ int t2_tx_wait(struct t2 *mod, struct t2_tx *tx, bool force) {
 }
 
 void t2_tx_done(struct t2 *mod, struct t2_tx *tx) {
-        ll_tx_release(mod, &tx->ll);
         return TXCALL(mod->te, done(mod->te, tx));
+}
+
+int t2_ll_reserve(struct t2 *mod, struct t2_tx *tx, int32_t nodes) {
+        return TXCALL(mod->te, ll_reserve(mod->te, tx, nodes));
+}
+
+void t2_ll_add(struct t2 *mod, struct t2_tx *tx, int16_t user, const struct t2_buf *rec) {
+        TXCALL(mod->te, ll_add(mod->te, tx, user, rec));
 }
 
 /* @cookie */
@@ -6074,10 +6105,6 @@ enum {
         LL_NODE_OVERFLOW = 1 << 0
 };
 
-enum ll_node_flag {
-        NF_FILLING = 1ul << 0,
-};
-
 struct ll_header {
         struct header h;
         uint64_t      seq;
@@ -6095,11 +6122,23 @@ struct ll_rec {
 };
 
 struct t2_ll_buf {
-        int32_t            nodes;
-        int32_t            nob;
-        int64_t            tail;
-        pthread_mutex_t    lock;
-        struct t2_ll_accum user[T2_LL_USER_NR];
+        int32_t              nodes;
+        int32_t              nob;
+        int64_t              tail;
+        lsn_t                lsn;  /* Of the log buffer, when parked. */
+        struct cds_list_head link; /* In ll->parked or ll->free. */
+        pthread_mutex_t      lock;
+        struct t2_ll_accum   user[T2_LL_USER_NR];
+};
+
+struct t2_ll_tx { /* A transaction's logical log records, see wal_tx. */
+        struct t2_buf user[T2_LL_USER_NR];
+        int32_t       reserved; /* Ring nodes, see ll_tx_reserve(). */
+};
+
+struct ll_wait { /* A serialised node, possibly not yet on the storage, see ll_floor(). */
+        lsn_t log;   /* The log buffer of the node's records, 0 if not tracked. */
+        lsn_t dirty; /* The lsn the node was dirtied with. */
 };
 
 static int32_t ll_nr(const struct ll *ll) {
@@ -6118,16 +6157,12 @@ static struct node *ll_get(struct t2 *mod, struct ll *ll, int32_t idx) {
         return get(mod, ll_addr(ll, idx));
 }
 
-static uint8_t *ll_flag(const struct ll *ll, int32_t idx) {
-        return &ll->flags[ll_idx(ll, idx)];
-}
-
-static struct node **ll_apt(const struct ll *ll, int32_t idx) {
-        return &ll->nodes[ll_idx(ll, idx)];
-}
-
 static struct node *ll_at(const struct ll *ll, int32_t idx) {
-        return *ll_apt(ll, idx);
+        return ll->nodes[ll_idx(ll, idx)];
+}
+
+static struct ll_wait *ll_wait(const struct ll *ll, int32_t idx) {
+        return &ll->wait[ll_idx(ll, idx)];
 }
 
 static struct ll_header *ll_header(const struct node *n) {
@@ -6142,9 +6177,11 @@ static bool ll_node_invariant(const struct ll *ll, const struct node *n, int32_t
                 (h->flags & LL_NODE_OVERFLOW) <= (h->tail == nsize(n));
 }
 
-static bool ll_invariant(const struct ll *ll) {
-        return  ll->nodes != NULL &&
-                FORALL(i, ll_nr(ll), ll_at(ll, i) == NULL || ll_node_invariant(ll, ll_at(ll, i), i));
+static bool ll_invariant(const struct ll *ll) { /* Reads the nodes without locks: only when nothing writes them. */
+        return  ll->nodes != NULL && ll->wait != NULL &&
+                ll->head <= ll->tail && ll->tail <= ll->last && ll->reserved >= 0 &&
+                ll->last + ll->reserved <= ll->head + ll_nr(ll) &&
+                FORALL(i, ll_nr(ll), ll->nodes[i] != NULL && ll_node_invariant(ll, ll->nodes[i], i));
 }
 
 static void ll_unreachable() {
@@ -6216,22 +6253,20 @@ static int ll_scan(struct t2 *mod) {
         uint64_t max_seq = 0;
 
         for (int32_t i = 0; i < ll_nr(ll); ++i) {
-                struct node *n = ll_get(mod, ll, i);
-                if (EISERR(n)) {
-                        return ERRCODE(n);
-                }
-                struct ll_header *lh = ll_header(n);
+                struct ll_header *lh = ll_header(ll_at(ll, i));
                 if (lh->tail > lh->head) {
                         ll->head = min_seq = min_64(min_seq, lh->seq);
                         ll->tail = ll->last = max_seq = max_64(max_seq, lh->seq + !!(lh->flags & LL_NODE_OVERFLOW) + 1);
                 }
-                put(n);
         }
+        ll->flushed = ll->head;
+        ASSERT(ll_invariant(ll));
         return 0;
 }
 
 static int ll_rec_get(struct t2 *mod, struct node *n, int64_t idx,
                        struct ll_rec *rec, uint8_t *data, struct t2_txrec *txr, int32_t *nob);
+static lsn_t ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t dirty);
 
 static int ll_rec_process(struct t2 *mod, struct t2_tx *tx, struct ll_rec *rec,
                           struct t2_txrec *txr, int32_t nob, uint8_t *dat) {
@@ -6249,82 +6284,176 @@ static int ll_rec_process(struct t2 *mod, struct t2_tx *tx, struct ll_rec *rec,
         return result;
 }
 
-static void *ll_worker(void *arg) {
+static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
         struct t2    *mod = arg;
         struct ll    *ll  = &mod->ll;
-        struct t2_tx *tx  = t2_tx_make(mod);
+        struct t2_tx *tx;
         int           err = 0;
         t2_thread_register(mod, "t2.ll-worker");
-        while (LIKELY(!ll->shutdown)) {
-                int result = 0;
+        tx = t2_tx_make(mod);
+        mutex_lock(&ll->lock);
+        while (true) {
                 if (err > 0) {
                         struct timespec slowdown;
-                        NOFAIL(WITH_LOCK(pthread_cond_timedwait(&ll->wake, &ll->lock,
-                                                                deadline(0, min_64(1ull << min_32(err >> 2, 30), BILLION), &slowdown)),
-                                         &ll->lock));
+                        int rc = pthread_cond_timedwait(&ll->wake, &ll->lock,
+                                                        deadline(0, min_64(1ull << min_32(err >> 2, 30), BILLION), &slowdown));
+                        ASSERT(rc == 0 || rc == ETIMEDOUT);
                 }
-                struct node *head = ll_get(mod, ll, ll->head);
-                if (EISERR(head)) { /* There is nothing we can really do if get() fails. */
-                        LOG("Loglog: cannot get head: %i.", ERRCODE(head));
-                        err++;
-                        continue;
-                }
-                struct ll_header *h = ll_header(head);
-                mutex_lock(&ll->lock);
+                struct node      *head = ll_at(ll, ll->head);
+                struct ll_header *h    = ll_header(head);
                 while (LIKELY(!ll->shutdown) && ll->tail < ll->head + 1 + !!(h->flags & LL_NODE_OVERFLOW)) {
                         NOFAIL(pthread_cond_wait(&ll->wake, &ll->lock));
                 }
-                mutex_unlock(&ll->lock);
                 if (UNLIKELY(ll->shutdown)) {
-                        put(head);
                         break;
                 }
-                while (h->head != h->tail) {
+                mutex_unlock(&ll->lock);
+                int  result = 0;
+                bool done   = false;
+                while (!done && result == 0) {
                         struct ll_rec   rec = {};
                         struct t2_txrec txr = {};
                         int32_t         nob = 0;
                         uint8_t         dat[T2_LL_REC_MAX];
-                        int result = t2_tx_open(mod, tx);
+                        result = t2_tx_open(mod, tx);
                         if (result == 0) {
                                 lock(head, WRITE);
-                                result = ll_rec_get(mod, head, ll->head, &rec, dat, &txr, &nob) ?:
-                                         ll_rec_process(mod, tx, &rec, &txr, nob, dat);
+                                CDEC(wlock); /* Held across ->exec(), outside of the tree locking. */
+                                h    = ll_header(head); /* Under the lock: a cow moves the data. */
+                                done = h->head == h->tail;
+                                if (!done) {
+                                        result = ll_rec_get(mod, head, ll->head, &rec, dat, &txr, &nob) ?:
+                                                 ll_rec_process(mod, tx, &rec, &txr, nob, dat);
+                                }
+                                CINC(wlock);
                                 unlock(head, WRITE);
                                 t2_tx_close(mod, tx);
                         }
-                        if (result != 0) {
-                                LOG("Loglog: failure %i.", result);
-                                err++;
-                                break;
-                        }
                 }
-                put(head);
+                if (result != 0) {
+                        LOG("Loglog: failure %i.", result);
+                }
+                mutex_lock(&ll->lock);
                 if (LIKELY(result == 0)) {
-                        mutex_lock(&ll->lock);
                         ll->head++;
                         NOFAIL(pthread_cond_broadcast(&ll->progress));
-                        mutex_unlock(&ll->lock);
                         err = 0;
+                } else {
+                        err++;
                 }
         }
+        mutex_unlock(&ll->lock);
         t2_tx_done(mod, tx);
         t2_thread_degister(mod);
         return NULL;
 }
 
+static void ll_park_done(struct ll *ll, struct t2_ll_buf *lb, int32_t nodes, lsn_t dirty) { /* Under ll->lock. */
+        ASSERT(COF(ll->parked.next, struct t2_ll_buf, link) == lb && ll->tail == lb->tail);
+        for (int64_t i = lb->tail; i < lb->tail + nodes; i++) {
+                *ll_wait(ll, i) = (struct ll_wait) { .log = lb->lsn, .dirty = dirty };
+        }
+        cds_list_move(&lb->link, &ll->free);
+        ll->tail += nodes;
+        NOFAIL(pthread_cond_signal(&ll->wake));
+        NOFAIL(pthread_cond_broadcast(&ll->idle));
+}
+
+static void ll_serialise(struct t2 *mod, struct t2_ll_buf *lb) { /* Called and returns under ll->lock. */
+        struct ll *ll    = &mod->ll;
+        int32_t    nodes = lb->nodes;
+        lsn_t      dirty;
+        mutex_unlock(&ll->lock);
+        dirty = ll_buf_write(mod, lb, 0);
+        mutex_lock(&ll->lock);
+        ll_park_done(ll, lb, nodes, dirty);
+}
+
+/*
+ * Serialises the parked buffers into [tail, last), in the log order. It must not wait for the log locks (->lock and
+ * ->curlock), because ll_buf_end() can wait for it with the log locks held.
+ */
+static void *ll_writer(void *arg) {
+        struct t2 *mod = arg;
+        struct ll *ll  = &mod->ll;
+        t2_thread_register(mod, "t2.ll-writer");
+        mutex_lock(&ll->lock);
+        while (true) {
+                while (cds_list_empty(&ll->parked) && !ll->stop) {
+                        NOFAIL(pthread_cond_wait(&ll->park, &ll->lock));
+                }
+                if (cds_list_empty(&ll->parked)) {
+                        break;
+                }
+                ll_serialise(mod, COF(ll->parked.next, struct t2_ll_buf, link));
+        }
+        mutex_unlock(&ll->lock);
+        t2_thread_degister(mod);
+        return NULL;
+}
+
+static void ll_drain(struct t2 *mod) { /* Serialises all parked buffers. */
+        struct ll *ll = &mod->ll;
+        if (!READ_ONCE(ll->inited)) {
+                return;
+        }
+        mutex_lock(&ll->lock);
+        while (ll->ready && !cds_list_empty(&ll->parked)) {
+                if (ll->writing) {
+                        NOFAIL(pthread_cond_wait(&ll->idle, &ll->lock));
+                } else {
+                        ll_serialise(mod, COF(ll->parked.next, struct t2_ll_buf, link));
+                }
+        }
+        mutex_unlock(&ll->lock);
+}
+
+static bool ll_written(const struct ll *ll, int32_t idx) { /* Has the node been written to the storage since serialised? */
+        struct ll_wait *w = ll_wait(ll, idx);
+        struct node    *n = ll_at(ll, idx);
+        return w->log == 0 || !(READ_ONCE(n->flags) & DIRTY) || READ_ONCE(n->lsn_lo) > w->dirty;
+}
+
+/*
+ * Returns the oldest log buffer with records that are not executed and not on the storage: the log must be kept from
+ * there (see wal_maxpaged()). These are the parked buffers and the nodes in [head, tail), dirtied with a later lsn
+ * (ll_buf_write()). Executed records need not be kept: their effects are logged by the executing transactions.
+ */
+static lsn_t ll_floor(struct t2 *mod) {
+        struct ll *ll    = &mod->ll;
+        lsn_t      floor = MAX_LSN;
+        if (READ_ONCE(ll->inited)) {
+                mutex_lock(&ll->lock);
+                if (ll->ready) {
+                        ll->flushed = max_64(ll->flushed, ll->head);
+                        while (ll->flushed < ll->tail && ll_written(ll, ll->flushed)) {
+                                ll->flushed++;
+                        }
+                        if (ll->flushed < ll->tail) {
+                                floor = ll_wait(ll, ll->flushed)->log;
+                        } else if (!cds_list_empty(&ll->parked)) {
+                                floor = COF(ll->parked.next, struct t2_ll_buf, link)->lsn;
+                        }
+                }
+                mutex_unlock(&ll->lock);
+        }
+        return floor;
+}
+
 static int ll_start(struct t2 *mod, bool make) {
         struct ll *ll     = &mod->ll;
-        int        result = 0;
-        if (!make) {
-                result = ll_scan(mod);
-        }
+        int        result = make ? 0 : ll_scan(mod);
         if (result == 0) {
-                result = -thread_start(&ll->worker, &ll_worker, mod);
+                result = -thread_start(&ll->writer, &ll_writer, mod);
+                if (result == 0) {
+                        ll->writing = true;
+                        result = -thread_start(&ll->worker, &ll_worker, mod);
+                }
         }
         return result;
 }
 
-static void ll_stop(struct t2 *mod) {
+static void ll_stop(struct t2 *mod) { /* Stops the execution. The serialisation goes on until ll_fini(). */
         struct ll *ll  = &mod->ll;
         mutex_lock(&ll->lock);
         ll->shutdown = true;
@@ -6347,32 +6476,107 @@ static void ll_user_degister(struct t2 *mod, struct t2_ll_user *user) {
         ll->user[user->id] = NULL;
 }
 
-static void ll_release(struct ll *ll, struct node *n, int32_t idx) {
-        ASSERT(ll_at(ll, idx) == n);
-        unlock(n, WRITE);
-        put(n);
-        *ll_apt(ll, idx) = NULL;
+static void ll_buf_init(struct t2_ll_buf *lb) {
+        NOFAIL(pthread_mutex_init(&lb->lock, NULL));
+        CDS_INIT_LIST_HEAD(&lb->link);
 }
 
-static void ll_release_all(struct t2 *mod) {
+static void ll_buf_fini(struct t2 *mod, struct t2_ll_buf *lb) {
         struct ll *ll = &mod->ll;
-        for (int32_t i = 0; i < ll_nr(ll); ++i) {
-                if (ll->nodes[i] != NULL) {
-                        ll_release(ll, ll->nodes[i], i);
+        for (int32_t i = 0; i < ARRAY_SIZE(lb->user); i++) {
+                if (ll->user[i] != NULL) {
+                        ll->user[i]->fini(&lb->user[i]);
                 }
         }
-        ll->pinned = 0;
+        NOFAIL(pthread_mutex_destroy(&lb->lock));
+}
+
+static struct t2_ll_buf *ll_buf_alloc(void) {
+        struct t2_ll_buf *lb = mem_alloc(sizeof *lb);
+        if (LIKELY(lb != NULL)) {
+                ll_buf_init(lb);
+        }
+        return lb;
+}
+
+static void ll_buf_free(struct t2 *mod, struct t2_ll_buf *lb) {
+        if (lb != NULL) {
+                ll_buf_fini(mod, lb);
+                mem_free(lb);
+        }
+}
+
+/*
+ * Pre-allocates the buffers that ll_buf_end() swaps for the parked ones, so that it does not allocate under the log
+ * locks. Parked buffers are fewer than both the log groups (ll_floor() keeps them in the log) and the ring nodes (each
+ * holds a node in [tail, last)), and each log buffer owns another one.
+ */
+static int ll_pool(struct t2 *mod, int64_t groups) {
+        struct ll *ll = &mod->ll;
+        int64_t    nr = min_64(groups, ll_nr(ll));
+        for (int64_t i = 0; i < nr; i++) {
+                struct t2_ll_buf *lb = ll_buf_alloc();
+                if (UNLIKELY(lb == NULL)) {
+                        return ERROR(-ENOMEM); /* ll_fini() frees the allocated ones. */
+                }
+                WITH_LOCK_VOID(cds_list_add(&lb->link, &ll->free), &ll->lock);
+        }
+        return 0;
+}
+
+static struct t2_ll_buf *ll_buf_get(struct ll *ll) { /* Under ll->lock. */
+        struct t2_ll_buf *lb;
+        ASSERT(!cds_list_empty(&ll->free)); /* See ll_pool(). */
+        lb = COF(ll->free.next, struct t2_ll_buf, link);
+        cds_list_del_init(&lb->link);
+        return lb;
 }
 
 static void ll_fini(struct t2 *mod) {
         struct ll *ll = &mod->ll;
-        if (ll->nodes != NULL) {
-                ll_release_all(mod);
-                mem_free(ll->nodes);
+        ll_drain(mod);
+        if (ll->writing) {
+                mutex_lock(&ll->lock);
+                ll->stop = true;
+                NOFAIL(pthread_cond_broadcast(&ll->park));
+                mutex_unlock(&ll->lock);
+                NOFAIL(pthread_join(ll->writer, NULL));
+                ll->writing = false;
         }
-        NOFAIL(pthread_cond_destroy(&ll->progress));
-        NOFAIL(pthread_cond_destroy(&ll->wake));
-        NOFAIL(pthread_mutex_destroy(&ll->lock));
+        if (ll->inited) {
+                mutex_lock(&ll->lock); /* Against ll_floor(). */
+                ll->ready = false;
+                mutex_unlock(&ll->lock);
+                ASSERT(cds_list_empty(&ll->parked));
+                while (!cds_list_empty(&ll->free)) {
+                        struct t2_ll_buf *lb = COF(ll->free.next, struct t2_ll_buf, link);
+                        cds_list_del_init(&lb->link);
+                        ll_buf_free(mod, lb);
+                }
+        }
+        if (ll->nodes != NULL) {
+                for (int32_t i = 0; i < ll_nr(ll); ++i) {
+                        if (ll->nodes[i] != NULL) {
+                                put(ll->nodes[i]);
+                        }
+                }
+                mem_free(ll->nodes);
+                ll->nodes = NULL;
+        }
+        mem_free(ll->wait);
+        ll->wait = NULL;
+}
+
+static void ll_destroy(struct t2 *mod) { /* After the shepherds are stopped, see ll_floor(). */
+        struct ll *ll = &mod->ll;
+        if (ll->inited) {
+                NOFAIL(pthread_cond_destroy(&ll->idle));
+                NOFAIL(pthread_cond_destroy(&ll->park));
+                NOFAIL(pthread_cond_destroy(&ll->progress));
+                NOFAIL(pthread_cond_destroy(&ll->wake));
+                NOFAIL(pthread_mutex_destroy(&ll->lock));
+                ll->inited = false;
+        }
 }
 
 static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool make) {
@@ -6382,6 +6586,11 @@ static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool make) {
         NOFAIL(pthread_mutex_init(&ll->lock, NULL));
         NOFAIL(pthread_cond_init(&ll->wake, NULL));
         NOFAIL(pthread_cond_init(&ll->progress, NULL));
+        NOFAIL(pthread_cond_init(&ll->park, NULL));
+        NOFAIL(pthread_cond_init(&ll->idle, NULL));
+        CDS_INIT_LIST_HEAD(&ll->parked);
+        CDS_INIT_LIST_HEAD(&ll->free);
+        WRITE_ONCE(ll->inited, true);
         for (struct t2_ll_user **u = conf->llusers; u != NULL && *u != NULL; u++) {
                 ll_user_register(mod, *u);
         }
@@ -6395,15 +6604,26 @@ static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool make) {
         ll->start = sb->ll_start;
         ll->shift = sb->ll_shift;
         ll->nodes = mem_alloc(ll_nr(ll) * sizeof ll->nodes[0]);
-        if (ll->nodes != NULL) {
+        ll->wait  = mem_alloc(ll_nr(ll) * sizeof ll->wait[0]);
+        if (ll->nodes != NULL && ll->wait != NULL) {
                 result = make ? ll_mkfs(mod) : 0;
+                for (int32_t i = 0; result == 0 && i < ll_nr(ll); i++) {
+                        struct node *n = ll_get(mod, ll, i);
+                        if (EISOK(n)) {
+                                ll->nodes[i] = n;
+                        } else {
+                                result = ERRCODE(n);
+                        }
+                }
         } else {
                 result = ERROR(-ENOMEM);
         }
-        if (result != 0) {
+        if (result == 0) {
+                WITH_LOCK_VOID(ll->ready = true, &ll->lock);
+                ASSERT(ll_invariant(ll));
+        } else {
                 ll_fini(mod);
         }
-        ASSERT((result == 0) <= ll_invariant(ll));
         return result;
 }
 
@@ -6436,60 +6656,29 @@ static int mkfs_sync(struct t2 *mod) {
         return result ?: SCALL(mod, sync, true);
 }
 
-static int ll_pin(struct t2 *mod, int32_t need) {
-        struct ll   *ll = &mod->ll;
-        struct node *n;
-        ASSERT(ll_invariant(ll));
-        for (; ll->pinned < need; ll->pinned++) {
-                int32_t idx = ll_idx(ll, ll->last + ll->pinned);
-                ASSERT(ll_at(ll, idx) == NULL);
-                n = ll_get(mod, ll, idx);
-                if (!EISERR(n)) {
-                        *ll_apt(ll, idx) = n;
-                } else {
-                        return ERRCODE(n);
-                }
-                NOFAIL(lock(n, WRITE));
-        }
-        ASSERT(ll_invariant(ll));
-        return 0;
-}
-
-static void ll_unpin(struct t2 *mod, int32_t need) {
-        struct ll   *ll = &mod->ll;
-        struct node *n;
-        ASSERT(ll_invariant(ll));
-        ASSERT(need >= 0);
-        for (; ll->pinned > need; ll->pinned--) {
-                int32_t idx = ll_idx(ll, ll->last + ll->pinned - 1);
-                n = ll_at(ll, idx);
-                ASSERT(n != NULL);
-                unlock(n, WRITE);
-                put(n);
-                *ll_apt(ll, idx) = NULL;
-        }
-        ASSERT(ll_invariant(ll));
-}
-
-static void ll_tx_reserve(struct t2 *mod, struct t2_ll_tx *tx, int32_t need) {
+static int ll_tx_reserve(struct t2 *mod, struct t2_ll_tx *tx, int32_t need) { /* Reserves ring nodes for the records. */
         int32_t delta = need - tx->reserved;
         if (delta > 0) {
                 struct ll *ll = &mod->ll;
+                ASSERT(delta <= ll_nr(ll));
                 mutex_lock(&ll->lock);
-                while (ll->last + ll->pinned + delta >= ll->head + ll_nr(ll)) {
+                while (ll->last + ll->reserved + delta > ll->head + ll_nr(ll)) {
                         NOFAIL(pthread_cond_wait(&ll->progress, &ll->lock));
                 }
-                ll_pin(mod, ll->pinned + delta);
+                ll->reserved += delta;
                 mutex_unlock(&ll->lock);
                 tx->reserved += delta;
         }
+        return 0;
 }
 
-static void ll_tx_release(struct t2 *mod, struct t2_ll_tx *tx) {
+static void ll_tx_release(struct t2 *mod, struct t2_ll_tx *tx) { /* Returns the unused reservation. */
         if (tx->reserved > 0) {
                 struct ll *ll = &mod->ll;
                 mutex_lock(&ll->lock);
-                ll_unpin(mod, ll->pinned - tx->reserved);
+                ll->reserved -= tx->reserved;
+                ASSERT(ll->reserved >= 0);
+                NOFAIL(pthread_cond_broadcast(&ll->progress));
                 mutex_unlock(&ll->lock);
                 tx->reserved = 0;
         }
@@ -6503,28 +6692,25 @@ static void ll_dirty(struct ll *ll, struct node *n, lsn_t lsn) {
         }
 }
 
-static void ll_buf_init(struct t2_ll_buf *lb) {
-        NOFAIL(pthread_mutex_init(&lb->lock, NULL));
-}
-
-static void ll_buf_fini(struct t2 *mod, struct t2_ll_buf *lb) {
+/*
+ * Called with the log locks held, after the buffer's transactions are done with it. Assigns [last, last + nodes) to
+ * the buffer and parks it for ll_writer(). Returns the buffer to accumulate the next log buffer's records in.
+ */
+static struct t2_ll_buf *ll_buf_end(struct t2 *mod, struct t2_ll_buf *lb, lsn_t lsn, int64_t *tail) {
         struct ll *ll = &mod->ll;
-        for (int32_t i = 0; i < ARRAY_SIZE(lb->user); i++) {
-                if (ll->user[i] != NULL) {
-                        ll->user[i]->fini(&lb->user[i]);
-                }
+        *tail = lb->tail = ll->last; /* ll->last only changes here and before the log starts. */
+        if (lb->nodes > 0) {
+                mutex_lock(&ll->lock);
+                ll->last     += lb->nodes;
+                ll->reserved -= lb->nodes;
+                ASSERT(ll->reserved >= 0 && ll->last + ll->reserved <= ll->head + ll_nr(ll));
+                lb->lsn = lsn;
+                cds_list_add_tail(&lb->link, &ll->parked);
+                NOFAIL(pthread_cond_signal(&ll->park));
+                lb = ll_buf_get(ll);
+                mutex_unlock(&ll->lock);
         }
-        NOFAIL(pthread_mutex_destroy(&lb->lock));
-}
-
-static void ll_buf_end(struct t2 *mod, struct t2_ll_buf *lb, lsn_t lsn) {
-        struct ll *ll = &mod->ll;
-        ASSERT(ll_invariant(ll));
-        *ll_flag(ll, ll->last) |= NF_FILLING;
-        lb->tail = ll->last;
-        ll->last += lb->nodes;
-        ll->pinned -= lb->nodes;
-        ASSERT(ll_invariant(ll));
+        return lb;
 }
 
 struct ll_stream {
@@ -6545,20 +6731,13 @@ static void ll_stream_attach(struct ll_stream *s, struct node *n, int64_t idx) {
 }
 
 static int ll_stream_open(struct ll_stream *s, struct ll *ll, int64_t idx) {
-        struct node *n = ll_get(COF(ll, struct t2, ll), ll, idx);
-        if (EISOK(n)) {
-                s->cur    = n;
-                s->idx    = idx;
-                s->offset = ll_header(s->cur)->head;
-                return 0;
-        } else {
-                return ERRCODE(n);
-        }
+        ll_stream_attach(s, ll_at(ll, idx), idx);
+        return 0;
 }
 
-static int ll_stream_init(struct ll_stream *s, struct ll *ll, int64_t idx, lsn_t lsn) {
+static int ll_stream_init(struct ll_stream *s, struct ll *ll, int64_t idx, lsn_t lsn) { /* The node is locked. */
         struct ll_header *h;
-        ll_stream_attach(s, ll_at(ll, idx), idx); /* Pinned and locked by ll_pin(). */
+        ll_stream_attach(s, ll_at(ll, idx), idx);
         s->lsn    = lsn;
         h         = ll_header(s->cur);
         h->seq    = idx;
@@ -6570,38 +6749,11 @@ static int ll_stream_init(struct ll_stream *s, struct ll *ll, int64_t idx, lsn_t
         return 0;
 }
 
-static void ll_tail_advance(struct ll *ll) {
-        bool moved = false;
-        mutex_lock(&ll->lock);
-        for (; !(ll->flags[ll_idx(ll, ll->tail)] & NF_FILLING) && ll->tail < ll->last; ll->tail++) {
-                moved = true;
-        }
-        if (moved) {
-                NOFAIL(pthread_cond_signal(&ll->wake));
-        }
-        mutex_unlock(&ll->lock);
-}
-
 static void ll_stream_leave(struct ll_stream *s) {
         if (s->cur != NULL) {
                 put(s->cur);
                 s->cur = NULL;
         }
-}
-
-static void ll_stream_fini(struct ll_stream *s, struct ll *ll, int64_t idx0, int32_t nr) {
-        int64_t         end = s->offset > SOF(struct ll_header) ? s->idx + 1 : s->idx;
-        ASSERT(ll->flags[ll_idx(ll, idx0)] & NF_FILLING);
-        ASSERT(idx0 <= end && end <= idx0 + nr);
-        for (int64_t i = idx0; i < idx0 + nr; i++) {
-                if (i < end) {
-                        ll_dirty(ll, ll_at(ll, i), s->lsn);
-                } /* Otherwise, a failure left the node unwritten: release it as is. */
-                ll_release(ll, ll_at(ll, i), i);
-        }
-        ll->flags[ll_idx(ll, idx0)] &= ~NF_FILLING;
-        ll_tail_advance(ll);
-        ll_stream_leave(s);
 }
 
 static int ll_stream_normalise(struct ll_stream *s, bool write) {
@@ -6646,7 +6798,7 @@ static int ll_stream_put(struct ll_stream *s, uint16_t user, int32_t nob, uint8_
                 int32_t      start = s->offset;
                 result = ll_stream_write(s, SOF(lr), (void *)&lr) ?:
                          ll_stream_write(s, nob, data);
-                if (result != 0) { /* Drop the partial record. n is still pinned. */
+                if (result != 0) { /* Drop the partial record. */
                         ll_header(n)->tail = start;
                 } else if (s->cur != n) {
                         ll_header(n)->flags |= LL_NODE_OVERFLOW;
@@ -6685,36 +6837,56 @@ static int ll_stream_get(struct ll_stream *s, struct ll_rec *rec, uint8_t *data)
         return result;
 }
 
-static int ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t lsn) {
-        struct ll       *ll   = &mod->ll;
-        int64_t          tail = lb->tail;
-        bool             any  = false;
-        struct ll_stream s    = { .idx = tail, .offset = SOF(struct ll_header), .lsn = lsn };
-        int              result;
-        if (lb->nodes == 0) {
-                return 0;
+static void ll_lock(struct node *n) {
+        while (UNLIKELY(lock(n, WRITE) != 0)) { /* A cow could not allocate: retry. */
+                struct timespec pause = { .tv_nsec = BILLION / 1000 };
+                nanosleep(&pause, NULL);
         }
-        result = ll_stream_init(&s, ll, tail, lsn);
-        for (int32_t i = 0; result == 0 && i < ARRAY_SIZE(lb->user); i++) {
+}
+
+/*
+ * Writes the buffer's records into [lb->tail, lb->tail + lb->nodes). The nodes are dirtied with dirty, or, if it is 0,
+ * with the current lsn: the buffer's lsn is older than the lsn-s the shepherds have seen (see sh_min()) and would let
+ * pageout_done() clean a cowed node. Returns the lsn the nodes are dirtied with.
+ */
+static lsn_t ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t dirty) {
+        struct ll       *ll    = &mod->ll;
+        int64_t          tail  = lb->tail;
+        int32_t          nodes = lb->nodes;
+        bool             any   = false;
+        struct ll_stream s     = {};
+        if (nodes == 0) {
+                return dirty;
+        }
+        for (int64_t i = tail; i < tail + nodes; i++) {
+                ll_lock(ll_at(ll, i));
+        }
+        if (dirty == 0) { /* After the locks: not below the lsn-s of the nodes' earlier changes. */
+                dirty = TXCALL(mod->te, lsn(mod->te));
+        }
+        NOFAIL(ll_stream_init(&s, ll, tail, lb->lsn));
+        for (int32_t i = 0; i < ARRAY_SIZE(lb->user); i++) {
                 struct t2_ll_accum *acc = &lb->user[i];
                 int32_t             nr  = acc->nr;
-                ASSERT(ll_invariant(ll) && s.cur != NULL);
                 if (nr > 0) {
                         struct t2_buf payload[nr]; /* VLA */
                         ll->user[i]->prep(acc, payload);
-                        for (int32_t j = 0; result == 0 && j < nr; j++) {
+                        for (int32_t j = 0; j < nr; j++) {
                                 ASSERT(payload[j].len <= T2_LL_REC_MAX);
-                                result = ll_stream_put(&s, i, payload[j].len, payload[j].addr);
+                                NOFAIL(ll_stream_put(&s, i, payload[j].len, payload[j].addr));
                                 any = true;
                         }
                         ll->user[i]->clean(acc);
                 }
         }
-        ASSERT(result != 0 || lb->nodes == s.idx - tail + any);
-        ll_stream_fini(&s, ll, tail, lb->nodes);
-        ASSERT(ll_invariant(ll));
+        ASSERT(nodes == s.idx - tail + any);
+        ll_stream_leave(&s);
+        for (int64_t i = tail; i < tail + nodes; i++) {
+                ll_dirty(ll, ll_at(ll, i), dirty);
+                unlock(ll_at(ll, i), WRITE);
+        }
         lb->nodes = lb->nob = 0;
-        return result;
+        return dirty;
 }
 
 static int ll_rec_get(struct t2 *mod, struct node *n, int64_t idx,
@@ -6740,8 +6912,8 @@ static int ll_rec_get(struct t2 *mod, struct node *n, int64_t idx,
                 ext.end   = ext.start + SOF(h->head);
         } else { /* Node processed. */
                 struct cap cap = {};
-                NCALL(n, make(n, &cap));
-                ASSERT(FORALL(i, ARRAY_SIZE(cap.ext), (i != HDR) == IS0(&cap.ext[i])));
+                ll_node_make(n, &cap); /* Not NCALL(): it dispatches to the default tree format. */
+                ASSERT(FORALL(e, ARRAY_SIZE(cap.ext), (e != HDR) == IS0(&cap.ext[e])));
                 ext = cap.ext[HDR];
         }
         txr_set(txr, 0, n, ext.start, ext.end - ext.start, n->data + ext.start, nob);
@@ -9790,6 +9962,7 @@ struct wal_tx {
         struct t2_tx       base;
         lsn_t              id;
         lsn_t              reserved;
+        struct t2_ll_tx    ll;
         struct wal_tx_attach {
                 int32_t          nob;
                 int32_t          nr;
@@ -9806,7 +9979,8 @@ struct wal_buf {
         lsn_t                                  lsn;
         alignas(MAX_CACHELINE) pthread_cond_t  signal;
         struct cds_list_head                   link;
-        struct t2_ll_buf                       ll;
+        struct t2_ll_buf                      *ll;     /* Accumulates the logical log records. */
+        int64_t                                lltail; /* Where ll_buf_end() placed them. */
 };
 
 enum {
@@ -10027,19 +10201,21 @@ SASSERT(offsetof(struct wal_header, data) == offsetof(struct wal_header, h.data)
 enum { DIRECTIO_ALIGNMENT = 512 };
 
 static int wal_buf_alloc(struct wal_te *en) {
-        struct wal_buf *buf  = mem_alloc(sizeof *buf);
-        void           *data = en->directio ? mem_alloc_align(en->buf_size, DIRECTIO_ALIGNMENT) : mem_alloc(en->buf_size);
-        if (LIKELY(buf != NULL && data != NULL)) {
+        struct wal_buf   *buf  = mem_alloc(sizeof *buf);
+        void             *data = en->directio ? mem_alloc_align(en->buf_size, DIRECTIO_ALIGNMENT) : mem_alloc(en->buf_size);
+        struct t2_ll_buf *lb   = ll_buf_alloc();
+        if (LIKELY(buf != NULL && data != NULL && lb != NULL)) {
                 buf->data = data;
+                buf->ll   = lb;
                 NOFAIL(pthread_mutex_init(&buf->lock, NULL));
                 NOFAIL(pthread_cond_init(&buf->signal, NULL));
                 cds_list_add(&buf->link, &en->ready);
                 buf->off  = sizeof(struct wal_header);
                 buf->free = en->buf_size - sizeof(struct wal_rec_header) - sizeof(struct wal_header);
-                ll_buf_init(&buf->ll);
                 ++en->ready_nr;
                 return 0;
         } else {
+                ll_buf_free(en->mod, lb);
                 mem_free(buf);
                 mem_free(data);
                 return ERROR(-ENOMEM);
@@ -10047,7 +10223,7 @@ static int wal_buf_alloc(struct wal_te *en) {
 }
 
 static void wal_buf_fini(struct wal_te *en, struct wal_buf *buf) {
-        ll_buf_fini(en->mod, &buf->ll);
+        ll_buf_free(en->mod, buf->ll);
         cds_list_del_init(&buf->link);
         NOFAIL(pthread_mutex_destroy(&buf->lock));
         NOFAIL(pthread_cond_destroy(&buf->signal));
@@ -10246,11 +10422,6 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
         en->max_inflight = max_64(en->max_inflight, buf->lsn + 1);
         wal_unlock(en);
         CINC(wal_write);
-        result = ll_buf_write(en->mod, &buf->ll, buf->lsn);
-        if (UNLIKELY(result != 0)) {
-                wal_lock(en);
-                return result;
-        }
         rt = HEADER;
         data = buf->data;
         *(struct wal_rec_header *)(data + buf->off) = (struct wal_rec_header) {
@@ -10284,7 +10455,7 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                         .head  = wal_head(rt, sizeof(struct hdata)),
                         .magix = REC_MAGIX,
                         .lsn   = buf->lsn,
-                        .ll    = buf->ll.tail
+                        .ll    = buf->lltail
                 },
                 .data = {
                         .start = bstart,
@@ -10359,7 +10530,7 @@ static void wal_buf_end_locked(struct wal_te *en) {
                 NOFAIL(pthread_cond_wait(&buf->signal, &buf->lock));
         }
         mutex_unlock(&buf->lock);
-        ll_buf_end(en->mod, &buf->ll, buf->lsn);
+        buf->ll = ll_buf_end(en->mod, buf->ll, buf->lsn, &buf->lltail);
         cds_list_add(&buf->link, &en->full);
         WRITE_ONCE(en->lsn, en->lsn + 1);
         ++en->full_nr;
@@ -10475,7 +10646,7 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
         struct node    *prev = NULL;
         void           *space;
         int             ll_nr  = 0;
-        int32_t         ll_nob = ll_space(&trax->ll, &ll_nr);
+        int32_t         ll_nob = ll_space(&tx->ll, &ll_nr);
         int32_t         size   = nob + ll_nob + tx->attach.nob + ll_nr * SOF(struct wal_rec_ll);
         bool            slow;
         struct node    *add[nr + tx->attach.nr]; /* VLA */
@@ -10513,8 +10684,8 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
         for (int i = 0; i < tx->attach.nr; ++i) {
                 rec = wal_txr_put(rec, &tx->attach.txr[i], rtype, space + size);
         }
-        for (int i = 0; i < ARRAY_SIZE(trax->ll.user); ++i) {
-                int32_t len = trax->ll.user[i].len;
+        for (int i = 0; i < ARRAY_SIZE(tx->ll.user); ++i) {
+                int32_t len = tx->ll.user[i].len;
                 if (len != 0) {
                         struct wal_rec_ll *l = rec;
                         *l = (struct wal_rec_ll) {
@@ -10522,7 +10693,7 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
                                 .user = i
                         };
                         ASSERT(wal_rec_data(rec) + len <= space + size);
-                        memcpy(wal_rec_data(rec), trax->ll.user[i].addr, len);
+                        memcpy(wal_rec_data(rec), tx->ll.user[i].addr, len);
                         rec = wal_next(rec);
                 }
         }
@@ -10543,7 +10714,7 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
         }
         sh_add(en->mod, add, added);
         if (ll_nr > 0) {
-                ll_merge(&en->mod->ll, &buf->ll, &trax->ll);
+                ll_merge(&en->mod->ll, buf->ll, &tx->ll);
         }
         wal_space_put(buf); /* Release the buf. This must be last. */
         ASSERT(tx->reserved > 0);
@@ -10707,6 +10878,9 @@ static void wal_quiesce(struct t2_te *engine) {
                 wal_cond_wait(en, &en->bufwait);
         }
         ASSERT(cds_list_empty(&en->full));
+        wal_unlock(en);
+        ll_drain(en->mod); /* Serialise the last buffers' logical records, before the nodes are paged out. */
+        wal_lock(en);
         wal_snapshot(en);
         wal_snapshot(en);
         wal_unlock(en);
@@ -10847,6 +11021,8 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         en->base.pinned   = &wal_pinned;
         en->base.throttle = &wal_throttle;
         en->base.print    = &wal_print;
+        en->base.ll_reserve = &wal_ll_reserve;
+        en->base.ll_add     = &wal_ll_add;
         en->base.name     = "wal";
 
         CDS_INIT_LIST_HEAD(&en->ready);
@@ -11063,7 +11239,8 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                         LOG("Malformed buffer: %"PRIx64" size: %"PRIx64, lsn, wal_next(rec) - space);
                         result = ERROR(-EIO);
                 } else {
-                        ll_buf_write(en->mod, accum, lsn);
+                        accum->lsn = lsn;
+                        ll_buf_write(en->mod, accum, lsn); /* In the log order: the buffer's lsn is safe. */
                 }
         }
         return result;
@@ -11131,7 +11308,6 @@ static int wal_index_replay(struct wal_te *en, int nr, struct rbuf *index, lsn_t
                         printf(".");
                 }
         }
-        ll_release_all(en->mod);
         printf("]\n");
         return result;
 }
@@ -11354,7 +11530,20 @@ static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
         if (tx->reserved > 0) {
                 WITH_LOCK(en->reserved -= tx->reserved, &en->curlock);
         }
+        ll_tx_release(en->mod, &tx->ll);
         mem_free(tx);
+}
+
+static int wal_ll_reserve(struct t2_te *engine, struct t2_tx *trax, int32_t nodes) {
+        struct wal_te *en = COF(engine, struct wal_te, base);
+        struct wal_tx *tx = COF(trax, struct wal_tx, base);
+        return ll_tx_reserve(en->mod, &tx->ll, nodes);
+}
+
+static void wal_ll_add(struct t2_te *engine, struct t2_tx *trax, int16_t user, const struct t2_buf *rec) {
+        struct wal_tx *tx = COF(trax, struct wal_tx, base);
+        ASSERT(IS_IN(user, tx->ll.user) && rec->len <= T2_LL_REC_MAX);
+        tx->ll.user[user] = *rec;
 }
 
 static void wal_tx_attach(struct t2 *mod, struct t2_tx *trax, int32_t nob, struct t2_txrec *txr, int32_t nr)
@@ -11396,6 +11585,7 @@ static void wal_clean(struct t2_te *engine, struct t2_node **nodes, int nr) {
 
 static void wal_maxpaged(struct t2_te *te, lsn_t min) {
         struct wal_te *en = COF(te, struct wal_te, base);
+        min = min_64(min, ll_floor(en->mod)); /* Before wal_lock(): ll->lock nests inside the log locks. */
         wal_lock(en);
         min = min_64(min, en->max_persistent);
         if (min > en->max_paged) {
@@ -11510,7 +11700,7 @@ static int wal_init(struct t2_te *engine, struct t2 *mod) {
 
 static int wal_recover(struct t2_te *engine) { /* After seg_init() and ll_init(), see t2_init(). */
         struct wal_te *en     = COF(engine, struct wal_te, base);
-        int            result = en->recovered ? 0 : wal_recover_log(en);
+        int            result = ll_pool(en->mod, en->log_size) ?: (en->recovered ? 0 : wal_recover_log(en));
         ASSERT(result == 0 ? wal_invariant(en) : true);
         return result;
 }
@@ -15873,14 +16063,19 @@ static void utll_fini(struct t2_ll_accum *dst) {
 
 static struct t2_tree *utll_tree = NULL;
 
+struct utll_key {
+        uint64_t prefix;
+        uint64_t seq;
+};
+
+enum { UTLL_PREFIX = 0x1122334455667788 };
+
+static uint64_t utll_seq = 0;
+
 static int utll_exec(struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload) {
         struct utll_op *op = payload->addr;
         ASSERT(payload->len == SOF(*op));
-        static uint64_t seq = 0;
-        struct utll_key {
-                uint64_t prefix;
-                uint64_t seq;
-        } key = { .prefix = 0x1122334455667788, .seq = seq++ }, scratch = {};
+        struct utll_key key = { .prefix = UTLL_PREFIX, .seq = utll_seq++ }, scratch = {};
         int result = t2_insert_ptr(utll_tree, &key, &scratch, SOF(key), &op->delta, SOF(op->delta), tx);
         ASSERT(result == 0);
         return 0;
@@ -15985,8 +16180,10 @@ static void ll_stream_ut() {
         struct ll_stream  s     = {};
         struct ll_stream  r     = {};
         utlls_nr = 0;
-        /* The tail is never advanced, so the worker does not touch the nodes. */
-        NOFAIL(ll_pin(mod, UTLLS_NODES));
+        /* Nothing is parked and the tail is never advanced, so neither ll_writer() nor ll_worker() touches the nodes. */
+        for (int64_t i = first; i < first + UTLLS_NODES; i++) { /* As ll_buf_write() does. */
+                ll_lock(ll_at(ll, i));
+        }
         NOFAIL(ll_stream_init(&s, ll, first, lsn));
         utest("put");
         for (int32_t len = 0; len <= T2_LL_REC_MAX; len += 7) {
@@ -16001,10 +16198,9 @@ static void ll_stream_ut() {
         ASSERT(s.idx < first + UTLLS_NODES);
         utest("release");
         ll_stream_leave(&s);
-        for (int64_t i = first; i < first + UTLLS_NODES; i++) { /* As ll_stream_fini() does, but keep the tail. */
-                ll_release(ll, ll_at(ll, i), i);
+        for (int64_t i = first; i < first + UTLLS_NODES; i++) { /* As ll_buf_write() does, but keep the tail. */
+                unlock(ll_at(ll, i), WRITE);
         }
-        ll->pinned -= UTLLS_NODES;
         utest("read");
         NOFAIL(ll_stream_open(&r, ll, first));
         for (int32_t k = 0; k < utlls_nr; k++) {
@@ -16075,17 +16271,38 @@ static void ll_ut() {
         ASSERT(EISOK(utll_tree));
         t2_tx_close(mod, tx);
         ll_user_register(mod, &utll);
+        utll_seq = 0;
+        utest("put");
         for (int32_t i = 0; i < 1000; i++) {
                 int32_t scratch;
                 result = t2_tx_open(mod, tx);
                 ASSERT(result == 0);
-                struct utll_op op = { .delta = i * i };
-                tx->ll.user[utll.id] = BUF_VAL(op);
-                ll_tx_reserve(mod, &tx->ll, 1);
+                struct utll_op op  = { .delta = i * i };
+                struct t2_buf  rec = BUF_VAL(op);
+                t2_ll_add(mod, tx, utll.id, &rec);
+                NOFAIL(t2_ll_reserve(mod, tx, 1));
                 int result = t2_insert_ptr(t, &i, &scratch, SOF(i), &i, SOF(i), tx);
                 ASSERT(result == 0);
                 t2_tx_close(mod, tx);
         }
+        utest("execute");
+        struct ll *ll = &mod->ll;
+        t2_tx_wait(mod, tx, true); /* Closes the last log buffer, which parks its records. */
+        mutex_lock(&ll->lock);
+        while (ll->head < ll->last) {
+                NOFAIL(pthread_cond_wait(&ll->progress, &ll->lock));
+        }
+        mutex_unlock(&ll->lock);
+        utest("check");
+        int64_t sum = 0;
+        for (uint64_t k = 0; k < utll_seq; k++) { /* utll_merge() sums a log buffer's deltas into one record. */
+                struct utll_key key = { .prefix = UTLL_PREFIX, .seq = k }, scratch;
+                int64_t         val;
+                result = t2_lookup_ptr(utll_tree, &key, &scratch, SOF(key), &val, SOF(val));
+                ASSERT(result == 0);
+                sum += val;
+        }
+        ASSERT(utll_seq > 0 && sum == 999ll * 1000 * 1999 / 6); /* Sum of i * i. */
         utest("fini");
         t2_tx_done(mod, tx);
         t2_tree_close(utll_tree);
