@@ -10353,12 +10353,16 @@ static void wal_buf_end_locked(struct wal_te *en) {
         ASSERT(en->lsn == buf->lsn);
         mutex_lock(&buf->lock);
         while (buf->pinned != 0) {
+                /*
+                 * Sleeping with ->curlock held. Safe, unless it or
+                 * the WAL lock are taken while a buffer is pinned.
+                 */
                 NOFAIL(pthread_cond_wait(&buf->signal, &buf->lock));
         }
         mutex_unlock(&buf->lock);
         ll_buf_end(en->mod, &buf->ll, buf->lsn);
         cds_list_add(&buf->link, &en->full);
-        en->lsn++;
+        WRITE_ONCE(en->lsn, en->lsn + 1);
         ++en->full_nr;
         en->cur = NULL;
         NOFAIL(pthread_cond_signal(&en->bufwrite));
@@ -10998,7 +11002,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                         lsn = hdr->lsn;
                         accum->tail = hdr->ll;
                         /* For pageout(): a node replayed again while written must have lsn_hi >= req->lsn. */
-                        WITH_LOCK_VOID(en->lsn = max_64(en->lsn, lsn), &en->curlock);
+                        WRITE_ONCE(en->lsn, max_64(en->lsn, lsn));
                 } else if (rtype == FOOTER) {
                         if (lsn == -1) {
                                 LOG("Footer without header: %"PRIx64, lsn);
@@ -11069,7 +11073,8 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
 static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end) {
         wal_lock(en);
         en->replaying = false;
-        en->lsn = en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
+        en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
+        WRITE_ONCE(en->lsn, end);
         en->start_persistent = en->start = en->start_synced = en->start_written = en->max_paged = start;
         wal_snapshot(en);
         wal_snapshot(en);
@@ -11401,9 +11406,9 @@ static void wal_maxpaged(struct t2_te *te, lsn_t min) {
         wal_unlock(en);
 }
 
-static lsn_t wal_lsn(struct t2_te *engine) {
+static lsn_t wal_lsn(struct t2_te *engine) { /* en->lsn changes under both ->lock and ->curlock, or in the replay. */
         struct wal_te *en = COF(engine, struct wal_te, base);
-        return WITH_LOCK(en->lsn, &en->curlock);
+        return READ_ONCE(en->lsn);
 }
 
 static void wal_print(struct t2_te *engine) {
