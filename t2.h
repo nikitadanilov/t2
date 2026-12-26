@@ -100,7 +100,8 @@ struct t2_buf {
 };
 
 enum {
-        T2_LL_USER_NR = 8
+        T2_LL_USER_NR =   8,
+        T2_LL_REC_MAX = 128
 };
 
 struct t2_ll_tx {
@@ -120,6 +121,7 @@ struct t2_ll_user {
         void      (*prep )(struct t2_ll_accum *src,       struct t2_buf *payload);
         void      (*clean)(struct t2_ll_accum *dst);
         void      (*fini) (struct t2_ll_accum *dst);
+        int       (*exec) (struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload);
 };
 
 struct t2_tx { /* Transaction. */
