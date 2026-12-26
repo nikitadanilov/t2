@@ -601,18 +601,14 @@ struct seg {
 
 struct ll_rec;
 
-struct ll_node {
-        uint32_t flags;
-        struct node *node;
-};
-
 struct ll {
         pthread_mutex_t     lock;
         pthread_cond_t      wake;
         pthread_cond_t      progress;
         taddr_t             start;
         uint8_t             shift;
-        struct ll_node     *nodes;
+        struct node       **nodes;
+        uint8_t            *flags;
         int64_t             head;
         int64_t             tail;
         int64_t             last;
@@ -6122,12 +6118,16 @@ static struct node *ll_get(struct t2 *mod, struct ll *ll, int32_t idx) {
         return get(mod, ll_addr(ll, idx));
 }
 
-static struct ll_node *ll_node(const struct ll *ll, int32_t idx) {
+static uint8_t *ll_flag(const struct ll *ll, int32_t idx) {
+        return &ll->flags[ll_idx(ll, idx)];
+}
+
+static struct node **ll_apt(const struct ll *ll, int32_t idx) {
         return &ll->nodes[ll_idx(ll, idx)];
 }
 
 static struct node *ll_at(const struct ll *ll, int32_t idx) {
-        return ll_node(ll, idx)->node;
+        return *ll_apt(ll, idx);
 }
 
 static struct ll_header *ll_header(const struct node *n) {
@@ -6351,14 +6351,14 @@ static void ll_release(struct ll *ll, struct node *n, int32_t idx) {
         ASSERT(ll_at(ll, idx) == n);
         unlock(n, WRITE);
         put(n);
-        ll_node(ll, idx)->node = NULL;
+        *ll_apt(ll, idx) = NULL;
 }
 
 static void ll_release_all(struct t2 *mod) {
         struct ll *ll = &mod->ll;
         for (int32_t i = 0; i < ll_nr(ll); ++i) {
-                if (ll->nodes[i].node != NULL) {
-                        ll_release(ll, ll->nodes[i].node, i);
+                if (ll->nodes[i] != NULL) {
+                        ll_release(ll, ll->nodes[i], i);
                 }
         }
         ll->pinned = 0;
@@ -6443,9 +6443,10 @@ static int ll_pin(struct t2 *mod, int32_t need) {
         for (; ll->pinned < need; ll->pinned++) {
                 int32_t idx = ll_idx(ll, ll->last + ll->pinned);
                 ASSERT(ll_at(ll, idx) == NULL);
-                n = ll_node(ll, idx)->node = ll_get(mod, ll, idx);
-                if (EISERR(n)) {
-                        ll_node(ll, idx)->node = NULL;
+                n = ll_get(mod, ll, idx);
+                if (!EISERR(n)) {
+                        *ll_apt(ll, idx) = n;
+                } else {
                         return ERRCODE(n);
                 }
                 NOFAIL(lock(n, WRITE));
@@ -6465,7 +6466,7 @@ static void ll_unpin(struct t2 *mod, int32_t need) {
                 ASSERT(n != NULL);
                 unlock(n, WRITE);
                 put(n);
-                ll_node(ll, idx)->node = NULL;
+                *ll_apt(ll, idx) = NULL;
         }
         ASSERT(ll_invariant(ll));
 }
@@ -6519,7 +6520,7 @@ static void ll_buf_fini(struct t2 *mod, struct t2_ll_buf *lb) {
 static void ll_buf_end(struct t2 *mod, struct t2_ll_buf *lb, lsn_t lsn) {
         struct ll *ll = &mod->ll;
         ASSERT(ll_invariant(ll));
-        ll_node(ll, ll->last)->flags |= NF_FILLING;
+        *ll_flag(ll, ll->last) |= NF_FILLING;
         lb->tail = ll->last;
         ll->last += lb->nodes;
         ll->pinned -= lb->nodes;
@@ -6572,8 +6573,7 @@ static int ll_stream_init(struct ll_stream *s, struct ll *ll, int64_t idx, lsn_t
 static void ll_tail_advance(struct ll *ll) {
         bool moved = false;
         mutex_lock(&ll->lock);
-        for (struct ll_node *ln = ll_node(ll, ll->tail);
-             !(ln->flags & NF_FILLING) && ll->tail < ll->last; ln = ll_node(ll, ++ll->tail)) {
+        for (; !(ll->flags[ll_idx(ll, ll->tail)] & NF_FILLING) && ll->tail < ll->last; ll->tail++) {
                 moved = true;
         }
         if (moved) {
@@ -6591,8 +6591,7 @@ static void ll_stream_leave(struct ll_stream *s) {
 
 static void ll_stream_fini(struct ll_stream *s, struct ll *ll, int64_t idx0, int32_t nr) {
         int64_t         end = s->offset > SOF(struct ll_header) ? s->idx + 1 : s->idx;
-        struct ll_node *ln  = ll_node(ll, idx0);
-        ASSERT(ln->flags & NF_FILLING);
+        ASSERT(ll->flags[ll_idx(ll, idx0)] & NF_FILLING);
         ASSERT(idx0 <= end && end <= idx0 + nr);
         for (int64_t i = idx0; i < idx0 + nr; i++) {
                 if (i < end) {
@@ -6600,7 +6599,7 @@ static void ll_stream_fini(struct ll_stream *s, struct ll *ll, int64_t idx0, int
                 } /* Otherwise, a failure left the node unwritten: release it as is. */
                 ll_release(ll, ll_at(ll, i), i);
         }
-        ln->flags &= ~NF_FILLING;
+        ll->flags[ll_idx(ll, idx0)] &= ~NF_FILLING;
         ll_tail_advance(ll);
         ll_stream_leave(s);
 }
