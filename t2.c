@@ -7,7 +7,6 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include <stdlib.h>
-#include <stdarg.h>
 #include <errno.h>
 #include <string.h>
 #include <stdio.h>
@@ -124,7 +123,7 @@ enum { NODE_LOGGING = false };
         ((unsigned long)(idx)) < ARRAY_SIZE(array);     \
 })
 #define COF(ptr, type, member) ((type *)((char *)(ptr) - __builtin_offsetof(type, member)))
-#define LOG(fmt, ...) llog(MSG_PREP(fmt) , ## __VA_ARGS__)
+#define LOG(mod, fmt, ...) llog(MSG_PREP(fmt), mod , ## __VA_ARGS__)
 #define ERROR_INFO(errcode, fmt, a0, a1)                \
 ({                                                      \
         typeof(errcode) __errc = (int)(errcode);        \
@@ -658,6 +657,7 @@ struct t2 {
         struct ll                            ll;
         void                               (*thread_init)(struct t2 *mod, const char *name);
         void                               (*thread_fini)(struct t2 *mod);
+        void                               (*log)(struct t2 *mod, const char *fmt, va_list args);
 };
 
 SASSERT(MAX_TREE_HEIGHT <= 255); /* Level is 8 bit. */
@@ -1228,10 +1228,10 @@ static bool queue_is_empty(struct queue *q);
 static void queue_steal(struct queue *q);
 static int cacheline_size();
 static uint64_t threadid(void);
-static void llog(const struct msg_ctx *ctx, ...);
+static void llog(const struct msg_ctx *ctx, struct t2 *mod, ...);
 static void edescr(const struct msg_ctx *ctx, int err, uint64_t a0, uint64_t a1);
 static void eclear();
-static void eprint();
+static void eprint(struct t2 *mod);
 static void put(struct node *n);
 static void put_locked(struct node *n);
 static void ref(struct node *n);
@@ -1359,7 +1359,7 @@ static void cap_print(const struct cap *cap);
 static void cap_init(struct cap *cap, uint32_t size);
 static void cap_normalise(struct cap *cap, uint32_t size);
 static void page_cap_init(struct page *g, struct t2_tx *tx);
-static void counters_check();
+static void counters_check(struct t2 *mod);
 static void counters_print(uint64_t flags);
 static void counters_clear();
 static void counters_fold();
@@ -1480,8 +1480,8 @@ static bool next_stage(struct t2 *mod, bool success, enum t2_initialisation_stag
 ({                                                                                        \
         typeof(result) __result = (result);                                               \
         if (__result != 0) {                                                              \
-                LOG("Initialisation failed at stage %i with %lli.", stage, (long long)__result); \
-                eprint();                                                                 \
+                LOG(mod, "Initialisation failed at stage %i with %lli.", stage, (long long)__result); \
+                eprint(mod);                                                              \
         }                                                                                 \
         if (next_stage((mod), __result == 0, (stage))) {                                  \
                 return EPTR(__result);                                                    \
@@ -1635,7 +1635,7 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
         SWITCH(DEFAULT_TE);
         mod = t2_init(&param->conf);
         if (EISERR(mod) && (flags & T2_INIT_VERBOSE)) {
-                t2_error_print();
+                t2_error_print(NULL);
                 printf("t2_init() failed: (%s) %d.", strerror(-ERRCODE(mod)), -ERRCODE(mod));
         }
         return mod;
@@ -1674,6 +1674,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         mod->stage = ALLOCATED;
         mod->thread_init = conf->thread_init;
         mod->thread_fini = conf->thread_fini;
+        mod->log         = conf->log;
         t2_thread_register(mod, NULL);
         eclear();
         next_stage(mod, true, THREAD_REGISTER);
@@ -1971,8 +1972,8 @@ int t2_error(int idx, char *buf, int nob, int *err) {
         }
 }
 
-void t2_error_print() {
-        eprint();
+void t2_error_print(struct t2 *mod) {
+        eprint(mod);
 }
 
 bool t2_is_err(void *ptr) {
@@ -4492,7 +4493,7 @@ static int cookie_try(struct path *p) {
 static int traverse_result(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx, enum optype opt) {
         int         result;
         struct path p = {};
-        counters_check();
+        counters_check(t->ttype->mod);
         path_init(&p, t, r, tx, opt);
         result = -ESTALE; /* cookie_try(&p); --- cookies are not efficient, until right delimiting key is known. */
         if (result == -ESTALE) {
@@ -4503,7 +4504,7 @@ static int traverse_result(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx
         }
         cache_sync(t->ttype->mod);
         path_fini(&p, false);
-        counters_check();
+        counters_check(t->ttype->mod);
         return result;
 }
 
@@ -5026,7 +5027,7 @@ static void pageout_done(struct pageout_ctx *ctx, struct pageout_req *req, int32
                 node_unlock(n);
                 put(n);
         } else {
-                LOG("Pageout failure: %"PRIx64": %i.", req->node->addr, nob);
+                LOG(n->mod, "Pageout failure: %"PRIx64": %i.", req->node->addr, nob);
         }
         ASSERT(pageout_ctx_invariant(ctx));
 }
@@ -5036,7 +5037,7 @@ static void pageout_complete_req(struct pageout_ctx *ctx, struct pageout_req *re
                 pageout_done(ctx, req, nob);
                 ASSERT(ctx->used >= 0);
         } else {
-                LOG("Error waiting for io completion: %i.", ERRCODE(req));
+                LOG(ctx->mod, "Error waiting for io completion: %i.", ERRCODE(req));
         }
 }
 
@@ -5105,7 +5106,7 @@ static int pageout(struct node *n, struct pageout_ctx *ctx) {
                 result = 0;
         }
         if (UNLIKELY(result != 0)) {
-                LOG("Cannot submit pageout: %"PRIx64": %i.", n->addr, result);
+                LOG(mod, "Cannot submit pageout: %"PRIx64": %i.", n->addr, result);
                 --ctx->used;
                 ++ctx->avail;
                 cds_list_del_init(&n->free);
@@ -6307,7 +6308,7 @@ static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
                         result = ll_rec_exec(mod, tx, head, ll->head);
                 }
                 if (result < 0) {
-                        LOG("Loglog: failure %i.", result);
+                        LOG(mod, "Loglog: failure %i.", result);
                 }
                 mutex_lock(&ll->lock);
                 if (LIKELY(result == 0)) {
@@ -6943,7 +6944,7 @@ static int ll_rec_exec(struct t2 *mod, struct t2_tx *tx, struct node *head, int6
                 return result;
         }
         if (!IS_IN(rec.user, ll->user) || ll->user[rec.user] == NULL) {
-                LOG("Loglog: malformed record: %i", rec.user);
+                LOG(mod, "Loglog: malformed record: %i", rec.user);
                 return -EIO;
         }
         user = ll->user[rec.user];
@@ -7055,7 +7056,7 @@ __attribute__((noreturn)) static void immanentise(const struct msg_ctx *ctx, ...
         dprintf(2, "pid: %lu tid: %lu pthread: %"PRIx64" errno: %i\n",
                 (unsigned long)getpid(), (unsigned long)threadid(), (uint64_t)pthread_self(), errno);
         t2_conf_print(2);
-        eprint();
+        eprint(NULL);
         debugger_attach();
         abort();
 }
@@ -7113,13 +7114,19 @@ static struct timespec *deadline(uint64_t sec, uint64_t nsec, struct timespec *o
         return out;
 }
 
-static void llog(const struct msg_ctx *ctx, ...) {
+static void llog(const struct msg_ctx *ctx, struct t2 *mod, ...) {
         va_list args;
         fprintf(stderr, "%s (%s/%i): ", ctx->func, ctx->file, ctx->lineno);
-        va_start(args, ctx);
+        va_start(args, mod);
         vfprintf(stderr, ctx->fmt, args);
         va_end(args);
-        puts("");
+        fputc('\n', stderr);
+        if (mod != NULL && mod->log != NULL) {
+                va_list copy;
+                va_start(copy, mod);
+                mod->log(mod, ctx->fmt, copy);
+                va_end(copy);
+        }
 }
 
 static int16_t min_16(int16_t a, int16_t b) { /* Hacker's Delight. */
@@ -7252,27 +7259,27 @@ static void eclear() {
         edepth = 0;
 }
 
-static void eprint() {
+static void eprint(struct t2 *mod) {
         for (int i = 0; i < edepth; ++i) {
                 struct error_descr *ed = &estack[i];
                 printf("[%s] (%i): ", strerror(-ed->err), ed->err);
-                llog(ed->ctx, ed->v0, ed->v1);
+                llog(ed->ctx, mod, ed->v0, ed->v1);
         }
 }
 
 #if COUNTERS
 
-static void counters_check() {
+static void counters_check(struct t2 *mod) {
         if (CVAL(rlock) != 0) {
-                LOG("Leaked rlock: %i.", CVAL(rlock));
+                LOG(mod, "Leaked rlock: %i.", CVAL(rlock));
                 CADD(rlock, -CVAL(rlock));
         }
         if (CVAL(wlock) != 0) {
-                LOG("Leaked wlock: %i.", CVAL(wlock));
+                LOG(mod, "Leaked wlock: %i.", CVAL(wlock));
                 CADD(wlock, -CVAL(wlock));
         }
         if (CVAL(rcu) != 0) {
-                LOG("Leaked rcu: %i.", CVAL(rcu));
+                LOG(mod, "Leaked rcu: %i.", CVAL(rcu));
                 CADD(rcu, -CVAL(rcu));
         }
 }
@@ -7549,16 +7556,16 @@ static void counters_fold() {
 
 #else /* COUNTERS */
 
-static void counters_check() {
+static void counters_check(struct t2 *mod) {
 }
 
 static void counters_print(uint64_t flags) {
 }
 
-static void counters_clear() {
+static void counters_clear(void) {
 }
 
-static void counters_fold() {
+static void counters_fold(void) {
 }
 
 #endif /* COUNTERS */
@@ -10526,7 +10533,7 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                                    wal_writer_ctx.buf + SOF(*header), wal_writer_ctx.buf_len - SOF(*header),
                                    data + SOF(*header), nob - SOF(*header), wal_writer_ctx.level);
                 if (UNLIKELY(ZSTD_isError(nob))) {
-                        LOG("Compression error: %"PRIx64" '%s' (%i)", buf->lsn, ZSTD_getErrorName(nob), nob);
+                        LOG(en->mod, "Compression error: %"PRIx64" '%s' (%i)", buf->lsn, ZSTD_getErrorName(nob), nob);
                         wal_lock(en); /* TODO: put the buffer on some list. */
                         return ERROR(-EIO);
                 }
@@ -10585,7 +10592,7 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                 }
                 NOFAIL(pthread_cond_broadcast(&en->bufwait));
         } else { /* TODO: Handle list linkage. */
-                LOG("Log write failure %s+%"PRId64"+%"PRId64": %i/%i.", en->logname, buf->lsn, nob, result, errno);
+                LOG(en->mod, "Log write failure %s+%"PRId64"+%"PRId64": %i/%i.", en->logname, buf->lsn, nob, result, errno);
                 result = ERROR(result < 0 ? -errno : -EIO);
                 wal_lock(en);
         }
@@ -10839,7 +10846,7 @@ static void wal_log_sync(struct wal_te *en) {
                 wal_log_sync_at(en, prec->start, prec->end, max_written, start_synced);
                 wal_broadcast(en);
         } else {
-                LOG("Cannot sync log: %i.", errno);
+                LOG(en->mod, "Cannot sync log: %i.", errno);
                 wal_print(&en->base);
         }
         en->log_syncing = false;
@@ -10859,7 +10866,7 @@ static void wal_page_sync(struct wal_te *en) {
                 en->start = max_64(en->start, max_paged);
                 wal_broadcast(en);
         } else {
-                LOG("Cannot sync pages: %i.", errno);
+                LOG(en->mod, "Cannot sync pages: %i.", errno);
                 wal_print(&en->base);
         }
         en->page_syncing = false;
@@ -10893,7 +10900,7 @@ static void wal_snapshot(struct wal_te *en) {
                 en->start_synced = en->start_written;
                 wal_broadcast(en);
         } else {
-                LOG("Snapshot failure %s: %i/%i/%i.", en->logname, rc1, rc2, errno);
+                LOG(en->mod, "Snapshot failure %s: %i/%i/%i.", en->logname, rc1, rc2, errno);
                 wal_print(&en->base);
                 wal_lock(en);
         }
@@ -11220,13 +11227,13 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
         ASSERT((en->flags & (FORCE|STEAL)) == 0); /* Redo-Noundo */
         if (wal_rtype(&h->h) == COMPRS) {
                 if (len != en->buf_size) {
-                        LOG("Compressed buffer too short: %i", len);
+                        LOG(en->mod, "Compressed buffer too short: %i", len);
                         return ERROR(-EIO);
                 }
                 len = wal_decompress(scratch + SOF(*h), en->buf_size - SOF(*h),
                                      space   + SOF(*h), h->data.nob  - SOF(*h));
                 if (UNLIKELY(ZSTD_isError(len))) {
-                        LOG("Decompression error: %"PRIx64" '%s' (%i)", h->h.lsn, ZSTD_getErrorName(len), len);
+                        LOG(en->mod, "Decompression error: %"PRIx64" '%s' (%i)", h->h.lsn, ZSTD_getErrorName(len), len);
                         return ERROR(-EIO);
                 }
                 *(struct wal_header *)scratch = *h;
@@ -11236,7 +11243,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                 len = h->data.nob;
         }
         if (UNLIKELY(en->crc && h->data.crc != crc32(crc32(0L, Z_NULL, 0), space + SOF(struct wal_header), len - SOF(struct wal_header)))) {
-                LOG("CRC32 mismatch.");
+                LOG(en->mod, "CRC32 mismatch.");
                 return ERROR(-EIO);
         }
         EXPENSIVE_ASSERT(wal_buf_invariant(en, space));
@@ -11253,7 +11260,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                         off = upd->off;
                 } else if (rtype == CONT) {
                         if (upd == NULL) {
-                                LOG("Continuation without update: %"PRIx64, lsn);
+                                LOG(en->mod, "Continuation without update: %"PRIx64, lsn);
                                 result = ERROR(-EIO);
                                 break;
                         }
@@ -11268,17 +11275,17 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                         WRITE_ONCE(en->lsn, max_64(en->lsn, lsn));
                 } else if (rtype == FOOTER) {
                         if (lsn == -1) {
-                                LOG("Footer without header: %"PRIx64, lsn);
+                                LOG(en->mod, "Footer without header: %"PRIx64, lsn);
                                 return ERROR(-EIO);
                         }
                         if (hdr->lsn != lsn) {
-                                LOG("Mismatch: header: %"PRIx64" footer: %"PRIx64, lsn, hdr->lsn);
+                                LOG(en->mod, "Mismatch: header: %"PRIx64" footer: %"PRIx64, lsn, hdr->lsn);
                                 return ERROR(-EIO);
                         }
                         break;
                 } else if (upd != NULL && wal_rtype(upd) == REDO) {
                         if (lsn == -1) {
-                                LOG("Redo without header: %"PRIx64, lsn);
+                                LOG(en->mod, "Redo without header: %"PRIx64, lsn);
                                 return ERROR(-EIO);
                         }
                         if (off == T2_TXR_ALLOC || off == T2_TXR_DEALLOC) {
@@ -11313,7 +11320,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                 } else if (rtype == LOGLOG) {
                         int16_t user = ((struct wal_rec_ll *)rec)->user;
                         if (user < 0 || user >= T2_LL_USER_NR || en->mod->ll.user[user] == NULL) {
-                                LOG("Loglog record of an unknown user: %"PRIx64" %i.", lsn, user);
+                                LOG(en->mod, "Loglog record of an unknown user: %"PRIx64" %i.", lsn, user);
                                 result = ERROR(-EPROTO);
                         } else {
                                 struct t2_ll_tx ltx = { . reserved = INT32_MAX };
@@ -11324,7 +11331,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
         }
         if (result == 0) {
                 if (wal_next(rec) != space + en->buf_size) {
-                        LOG("Malformed buffer: %"PRIx64" size: %"PRIx64, lsn, wal_next(rec) - space);
+                        LOG(en->mod, "Malformed buffer: %"PRIx64" size: %"PRIx64, lsn, wal_next(rec) - space);
                         result = ERROR(-EIO);
                 } else {
                         accum->lsn = lsn;
@@ -11364,7 +11371,7 @@ static int rbuf_cmp(const void *a0, const void *a1) {
                         return 0; /* bsearch() key has offset of INT64_MAX. */
                 }
                 if (r0->lsn != 0) {
-                        LOG("Duplicate lsn-s %8"PRId64" in the logs %04x+%"PRId64" and %04x+%"PRId64".",
+                        LOG(NULL, "Duplicate lsn-s %8"PRId64" in the logs %04x+%"PRId64" and %04x+%"PRId64".",
                             r0->lsn, r0->idx, r0->off, r1->idx, r1->off);
                 }
                 return r0->end - r1->end;
@@ -11385,7 +11392,7 @@ static int wal_index_replay(struct wal_te *en, int nr, struct rbuf *index, lsn_t
                         struct t2_ll_buf accum  = {};
                         result = pread(en->fd[r->idx], buf0, en->buf_size, r->off);
                         if (result < SOF(struct wal_header)) {
-                                LOG("Cannot read log buffer %04x+%"PRId64": %i/%i.", r->idx, r->off, result, errno);
+                                LOG(en->mod, "Cannot read log buffer %04x+%"PRId64": %i/%i.", r->idx, r->off, result, errno);
                                 return ERROR(result < 0 ? -errno : -EIO);
                         }
                         ll_buf_init(&accum);
@@ -11417,14 +11424,14 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
                                 continue;
                         }
                         if (result != sizeof hdr) {
-                                LOG("Cannot read log record %04x+%"PRId64": %i/%i.", i, off, result, errno);
+                                LOG(en->mod, "Cannot read log record %04x+%"PRId64": %i/%i.", i, off, result, errno);
                                 return ERROR(result < 0 ? -errno : -EIO);
                         }
                         if (IS0(&hdr)) {
                                 continue; /* Skip hole due to a snapshot at the end of the log. */
                         }
                         if (hdr.h.magix != REC_MAGIX || !wal_is_header(&hdr.h)) {
-                                LOG("Wrong record in log %04x+%"PRId64": %016"PRIx64" != %016"PRIx64
+                                LOG(en->mod, "Wrong record in log %04x+%"PRId64": %016"PRIx64" != %016"PRIx64
                                     " or %016"PRIx32" != %016"PRIx32" and %016"PRIx32" != %016"PRIx32".",
                                     i, off, hdr.h.magix, REC_MAGIX, wal_rtype(&hdr.h), (int32_t)HEADER, wal_rtype(&hdr.h), (int32_t)COMPRS);
                                 return ERROR(-EIO);
@@ -11456,21 +11463,21 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
         key.lsn = out->start;
         start = bsearch(&key, index, pos, sizeof(struct rbuf), &rbuf_cmp);
         if (start == NULL || start->lsn != out->start) {
-                LOG("Start record is missing.");
+                LOG(en->mod, "Start record is missing.");
                 rbuf_print(out);
                 return ERROR(-EIO);
         }
         key.lsn = out->end - 1;
         end = bsearch(&key, index, pos, sizeof(struct rbuf), &rbuf_cmp);
         if (end == NULL || end->lsn != out->end - 1) {
-                LOG("End record is missing.");
+                LOG(en->mod, "End record is missing.");
                 rbuf_print(out);
                 return ERROR(-EIO);
         }
         for (struct rbuf *scan = start; scan < end; ++scan) {
                 struct rbuf *next = scan + 1;
                 if (next->lsn != scan->lsn + 1 || next->start < scan->start || next->end < scan->end) {
-                        LOG("Non-sequential records.");
+                        LOG(en->mod, "Non-sequential records.");
                         rbuf_print(scan);
                         rbuf_print(next);
                         return ERROR(-EIO);
@@ -11488,7 +11495,7 @@ static int wal_recovery_clean(struct wal_te *en, struct rbuf *index, int nr, lsn
                 if (r->lsn >= end) {
                         int result = pwrite(en->fd[r->idx], &zero, sizeof zero, r->off);
                         if (result != sizeof zero) {
-                                LOG("Cannot zero buffer.");
+                                LOG(en->mod, "Cannot zero buffer.");
                                 rbuf_print(r);
                                 return ERROR(result < 0 ? -errno : -EIO);
                         }
@@ -11511,7 +11518,7 @@ static int wal_recover_log(struct wal_te *en) {
                 struct stat st;
                 result = fstat(en->fd[i], &st);
                 if (result != 0) {
-                        LOG("Cannot stat log %04x.", i);
+                        LOG(en->mod, "Cannot stat log %04x.", i);
                         return ERROR(result);
                 }
                 size[i] = st.st_size;
@@ -14817,7 +14824,6 @@ static void cookie_ut() {
         signal_fini();
 #endif
         utest("stacktrace");
-        LOG("Testing stacktrace.");
         stacktrace(); /* Test it here. */
         utestdone();
 }
@@ -14832,19 +14838,19 @@ static void error_ut() {
         int e3 = ERROR_INFO(e2, "at: %s (%p)", "fowl", &error_ut);
         char buf[256];
         (void)e1;
-        eprint();
+        eprint(NULL);
         for (int i = -1; i < 5; ++i) {
                 int err = 0;
                 int result = t2_error(i, buf, sizeof buf, &err);
                 printf("%i: %i %i %s\n", i, result, err, buf);
         }
-        t2_error_print();
+        t2_error_print(NULL);
         eclear();
-        eprint();
+        eprint(NULL);
         for (int i = 0; i < 100; ++i) {
                 e3 = ERROR_INFO(e3, "More! %i", i, 0);
         }
-        eprint();
+        eprint(NULL);
         utestdone();
 }
 

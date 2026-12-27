@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdarg.h>
 
 struct timespec;
 struct iovec;
@@ -46,6 +47,7 @@ struct t2_conf {
         bool                  make;
         void                (*thread_init)(struct t2 *mod, const char *name);
         void                (*thread_fini)(struct t2 *mod);
+        void                (*log)(struct t2 *mod, const char *fmt, va_list args);
         struct t2_tree_type **ttypes;
         struct t2_node_type **ntypes;
         struct t2_ll_user   **llusers;
@@ -315,7 +317,7 @@ taddr_t t2_addr   (const struct t2_node *n);
 struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr);
 
 int   t2_error(int idx, char *buf, int nob, int *err);
-void  t2_error_print(void);
+void  t2_error_print(struct t2 *mod);
 bool  t2_is_err (void *ptr);
 int   t2_errcode(void *ptr);
 void *t2_errptr (int errcode);
