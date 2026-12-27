@@ -80,7 +80,9 @@ enum {
 #endif
 
 #define EXPENSIVE_ASSERTS_ON (0)
-#define SHADOW_CHECK_ON (0)
+#if !defined(SHADOW_CHECK_ON)
+#define SHADOW_CHECK_ON (0) /* Check that every change of a node is captured, see page_unlock(). */
+#endif
 #define REF_DEBUG (0)
 #define NREC_ENABLED (0)
 enum { NODE_LOGGING = false };
@@ -749,6 +751,9 @@ struct node {
 #if COUNTERS
         uint16_t                   dirty_nr;
 #endif
+#if SHADOW_CHECK_ON
+        void                      *shadow; /* A copy taken by page_lock(WRITE), see page_unlock(). */
+#endif
 #if NREC_ENABLED
         _Atomic(uint32_t)          hand;
         struct nrec {
@@ -803,9 +808,6 @@ struct page {
         enum lock_mode  lm;
         enum lock_mode  taken;
         struct cap      cap;
-#if SHADOW_CHECK_ON
-        void           *shadow;
-#endif
 };
 
 enum rung_flags {
@@ -3384,9 +3386,10 @@ static int page_lock(struct page *g) {
                         g->taken = g->lm;
 #if SHADOW_CHECK_ON
                         if (g->lm == WRITE) {
-                                g->shadow = mem_alloc(nsize(n));
-                                if (LIKELY(g->shadow != NULL)) {
-                                        memcpy(g->shadow, n->data, nsize(n));
+                                ASSERT(n->shadow == NULL);
+                                n->shadow = mem_alloc(nsize(n));
+                                if (LIKELY(n->shadow != NULL)) {
+                                        memcpy(n->shadow, n->data, nsize(n));
                                 }
                         }
 #endif
@@ -3397,22 +3400,23 @@ static int page_lock(struct page *g) {
 
 static void page_unlock(struct page *g) {
 #if SHADOW_CHECK_ON
-        if (g->shadow != NULL) {
+        void *shadow = g->node != NULL && g->taken == WRITE ? g->node->shadow : NULL;
+        if (shadow != NULL) {
                 for (int i = 0; i < ARRAY_SIZE(g->cap.ext); ++i) {
                         int32_t start = g->cap.ext[i].start;
                         int32_t end   = g->cap.ext[i].end;
                         if (end > start) {
-                                memcpy(g->shadow + start, g->node->data + start, end - start);
+                                memcpy(shadow + start, g->node->data + start, end - start);
                         }
                 }
-                if (memcmp(g->shadow + sizeof(struct ewma), /* Skip temperature, it's not captured. */
+                if (memcmp(shadow + sizeof(struct ewma), /* Skip temperature, it's not captured. */
                            g->node->data + sizeof(struct ewma),
                            nsize(g->node) - sizeof(struct ewma)) != 0) {
                         nprint(g->node);
                         IMMANENTISE("Shadow copy does not match.");
                 }
-                mem_free(g->shadow);
-                g->shadow = NULL;
+                mem_free(shadow);
+                g->node->shadow = NULL;
         }
 #endif
         touch(g->node);
@@ -9434,6 +9438,14 @@ static void oholes_drop(struct node *n) {
         ohole_top_set(n, 0);
 }
 
+static void shadow_update(struct node *n, int32_t off, int32_t len) { /* Not captured: holes do not survive odir_load(). */
+#if SHADOW_CHECK_ON
+        if (n->shadow != NULL) {
+                memcpy(n->shadow + off, n->data + off, len);
+        }
+#endif
+}
+
 static void ohole_push(struct node *n, int32_t off, int32_t len) {
         if (len < OSSIZE) {
                 NINC(n, hole_lost);
@@ -9441,6 +9453,7 @@ static void ohole_push(struct node *n, int32_t off, int32_t len) {
                 NINC(n, hole_push);
                 NMOD(n, hole_len, len); /* A smaller hole is left to the next compaction. */
                 *ohole(n, off) = (struct ohole){ .next = ohole_top(n), .len = len };
+                shadow_update(n, off, OSSIZE);
                 ohole_top_set(n, off);
         }
 }
@@ -9455,6 +9468,7 @@ static int32_t ohole_take(struct node *n, int32_t len) { /* First fit. */
                         int32_t next = h.next;
                         if (h.len - len >= OSSIZE) {
                                 *ohole(n, off + len) = (struct ohole){ .next = h.next, .len = h.len - len };
+                                shadow_update(n, off + len, OSSIZE);
                                 next = off + len;
                         } else if (h.len > len) {
                                 NINC(n, hole_lost);
@@ -9463,6 +9477,7 @@ static int32_t ohole_take(struct node *n, int32_t len) { /* First fit. */
                                 ohole_top_set(n, next);
                         } else {
                                 ohole(n, prev)->next = next;
+                                shadow_update(n, prev, OSSIZE);
                         }
                         NMOD(n, hole_depth, depth);
                         return off;
