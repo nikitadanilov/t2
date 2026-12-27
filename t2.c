@@ -817,7 +817,7 @@ enum rung_flags {
         MUSTPL = 1ull << 5,
         UNROOT = 1ull << 6,
         DELEMP = 1ull << 7,
-        LEAFSEP = 1ull << 8
+        LEFSEP = 1ull << 8
 };
 
 enum policy_id {
@@ -2971,7 +2971,7 @@ static struct page *brother(struct rung *r, enum dir d) {
  *     DELDEX: the rung's right brother is empty: remove it from its parent;
  *     SEPCHG: the separator of the rung's right brother changed to r->keyout;
  *     ALUSED: the rung's node was split: insert r->keyout and r->valout in the parent;
- *     LEAFSEP: with DELDEX or SEPCHG: the change started with a merge of leaves and no internal nodes were merged, so
+ *     LEFSEP: with DELDEX or SEPCHG: the change started with a merge of leaves and no internal nodes were merged, so
  *              the last key of the path's leaf is the largest key left of the new separator.
  *
  * An empty node is removed from its parent, which can become empty in turn. The removal does not change the
@@ -2987,7 +2987,7 @@ static struct page *brother(struct rung *r, enum dir d) {
  *
  * When internal nodes are merged, the first record of the right node gets the separator as its key.
  *
- * A new separator that follows from a merge of leaves (LEAFSEP) is shortened against the last key of the merged leaf
+ * A new separator that follows from a merge of leaves (LEFSEP) is shortened against the last key of the merged leaf
  * (delete_prefix()), as leaf splits shorten theirs (split_right_exec_insert()).
  *
  * delete_prep() locks the nodes and pre-allocates the nodes for the splits (delete_plan_insert()), so that execution
@@ -3079,7 +3079,7 @@ static struct t2_buf *scratch_copy(struct rung *r, const struct t2_buf *key) {
         return &r->scratch;
 }
 
-static void delete_prefix(struct path *p, int idx, struct t2_buf *sep) { /* See LEAFSEP. */
+static void delete_prefix(struct path *p, int idx, struct t2_buf *sep) { /* See LEFSEP. */
         struct node *leaf = p->rung[p->used].page.node;
         int32_t      len  = buf_len(sep);
         SLOT_DEFINE(s, leaf);
@@ -3134,7 +3134,7 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 rec_delete(n, r->pos + 1, &r->page.cap);
                                 if (c->flags & SEPCHG) { /* Insert the new separator. */
                                         ptr_buf(nephew->node, &c->valout);
-                                        if (c->flags & LEAFSEP) {
+                                        if (c->flags & LEFSEP) {
                                                 delete_prefix(p, idx, &c->keyout);
                                         }
                                         insert = true;
@@ -3146,17 +3146,17 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 if (c->flags & DELDEX) {
                                         rec_delete(right->node, 0, &right->cap);
                                         if (nr(right->node) == 0) {
-                                                r->flags |= DELDEX | (c->flags & LEAFSEP);
+                                                r->flags |= DELDEX | (c->flags & LEFSEP);
                                         } else {
                                                 SLOT_DEFINE(s, right->node);
                                                 rec_get(&s, 0);
                                                 key_save(r, s.rec.key);
                                                 key0_clear(right->node, &right->cap);
-                                                r->flags |= SEPCHG | (c->flags & LEAFSEP);
+                                                r->flags |= SEPCHG | (c->flags & LEFSEP);
                                         }
                                 } else {
                                         r->keyout = c->keyout;
-                                        r->flags |= SEPCHG | (c->flags & LEAFSEP);
+                                        r->flags |= SEPCHG | (c->flags & LEFSEP);
                                 }
                         }
                 } else if (c->flags & ALUSED) {
@@ -3187,8 +3187,8 @@ static int split_right_exec_delete(struct path *p, int idx) {
                                 CINC(delete_cousin);
                         }
                         delete_merge(&r->page, right, sep);
-                        r->flags &= ~(SEPCHG | LEAFSEP);
-                        r->flags |= DELDEX | (is_leaf(n) ? LEAFSEP : 0);
+                        r->flags &= ~(SEPCHG | LEFSEP);
+                        r->flags |= DELDEX | (is_leaf(n) ? LEFSEP : 0);
                 }
         }
         return !!(r->flags & (DELEMP | DELDEX | SEPCHG | ALUSED));
