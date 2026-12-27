@@ -10379,7 +10379,8 @@ enum {
         FILL  = 1 << 4  /* Pre-fill the journal. */
 };
 
-struct wal_prec {
+struct wal_prec { /* The boundaries recorded in buffer lsn, see wal_log_sync(). */
+        lsn_t lsn;
         lsn_t start;
         lsn_t end;
 };
@@ -10869,6 +10870,8 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                 cds_list_move(&buf->link, &en->ready);
                 --en->inflight_nr;
                 ++en->ready_nr;
+                /* On every completion: an earlier buffer can complete later, and advance the prefix past this one. */
+                en->persisted[buf->lsn & MASK(en->persisted_shift)] = (struct wal_prec) { .lsn = buf->lsn, .start = bstart, .end = bend };
                 lsn = cds_list_empty(&en->full) ? en->lsn : COF(en->full.prev, struct wal_buf, link)->lsn;
                 cds_list_for_each_entry(scan, &en->inflight, link) {
                         lsn = min_64(lsn, scan->lsn);
@@ -10877,7 +10880,6 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                 if (lsn > en->max_written) {
                         en->max_written = lsn;
                         en->start_written = max_64(en->start_written, bstart);
-                        en->persisted[buf->lsn & MASK(en->persisted_shift)] = (struct wal_prec) { .start = bstart, .end = bend };
                         if (en->directio) {
                                 wal_log_sync_at(en, bstart, bend, max_written, start_synced);
                         }
@@ -11122,7 +11124,10 @@ static void wal_log_sync(struct wal_te *en) {
         int   result          = 0;
         lsn_t max_written     = en->max_written;
         lsn_t start_synced    = en->start_synced;
-        struct wal_prec *prec = &en->persisted[(en->max_written - 1) & MASK(en->persisted_shift)];
+        struct wal_prec prec  = en->persisted[(max_written - 1) & MASK(en->persisted_shift)]; /* A copy: unlocked below. */
+        if (UNLIKELY(prec.lsn != max_written - 1)) { /* Not recorded: max_64() in wal_log_sync_at() ignores zeros. */
+                prec = (struct wal_prec) {};
+        }
         en->last_log_sync = READ_ONCE(en->mod->tick);
         en->log_syncing = true;
         if (!en->directio) {
@@ -11136,7 +11141,7 @@ static void wal_log_sync(struct wal_te *en) {
                 wal_lock(en);
         }
         if (LIKELY(result == 0)) {
-                wal_log_sync_at(en, prec->start, prec->end, max_written, start_synced);
+                wal_log_sync_at(en, prec.start, prec.end, max_written, start_synced);
                 wal_broadcast(en);
         } else {
                 LOG(en->mod, "Cannot sync log: %i.", errno);
