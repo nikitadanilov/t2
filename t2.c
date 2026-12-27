@@ -12052,6 +12052,10 @@ static void wal_writer_ctx_init(struct wal_te *en) {
         wal_writer_ctx.level   = en->compression;
         wal_writer_ctx.buf_len = ZSTD_compressBound(en->buf_size - sizeof (struct wal_header)) + sizeof (struct wal_header);
         wal_writer_ctx.buf     = en->directio ? mem_alloc_align(wal_writer_ctx.buf_len, DIRECTIO_ALIGNMENT) : mem_alloc(wal_writer_ctx.buf_len);
+        if (UNLIKELY(wal_writer_ctx.cctx != NULL && wal_writer_ctx.buf == NULL)) { /* wal_write() compresses only with both. */
+                ZSTD_freeCCtx(wal_writer_ctx.cctx);
+                wal_writer_ctx.cctx = NULL;
+        }
         ASSERT(en->directio ? (en->buf_size & (DIRECTIO_ALIGNMENT - 1)) == 0 : true);
 }
 
