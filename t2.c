@@ -7265,12 +7265,15 @@ static void eprint() {
 static void counters_check() {
         if (CVAL(rlock) != 0) {
                 LOG("Leaked rlock: %i.", CVAL(rlock));
+                CADD(rlock, -CVAL(rlock));
         }
         if (CVAL(wlock) != 0) {
                 LOG("Leaked wlock: %i.", CVAL(wlock));
+                CADD(wlock, -CVAL(wlock));
         }
         if (CVAL(rcu) != 0) {
                 LOG("Leaked rcu: %i.", CVAL(rcu));
+                CADD(rcu, -CVAL(rcu));
         }
 }
 
