@@ -6434,6 +6434,15 @@ static int ll_scan(struct t2 *mod) {
 static int ll_rec_exec(struct t2 *mod, struct t2_tx *tx, struct node *head, int64_t idx);
 static lsn_t ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t dirty);
 
+/*
+ * Under ll->lock. The head node is read only once published (tail > head): until then ll_writer() can still write it,
+ * and COW it. Afterwards only ll_worker() locks it, so its data cannot move.
+ */
+static bool ll_head_ready(const struct ll *ll) {
+        return ll->tail >= ll->head + 2 ||
+                (ll->tail == ll->head + 1 && !(ll_header(ll_at(ll, ll->head))->flags & LL_NODE_OVERFLOW));
+}
+
 static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
         struct t2    *mod = arg;
         struct ll    *ll  = &mod->ll;
@@ -6449,14 +6458,14 @@ static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
                                                         deadline(0, min_64(1ull << min_32(err >> 2, 30), BILLION), &slowdown));
                         ASSERT(rc == 0 || rc == ETIMEDOUT);
                 }
-                struct node      *head = ll_at(ll, ll->head);
-                struct ll_header *h    = ll_header(head);
-                while (LIKELY(!ll->shutdown) && ll->tail < ll->head + 1 + !!(h->flags & LL_NODE_OVERFLOW)) {
+                while (LIKELY(!ll->shutdown) && !ll_head_ready(ll)) {
                         NOFAIL(pthread_cond_wait(&ll->wake, &ll->lock));
                 }
                 if (UNLIKELY(ll->shutdown)) {
                         break;
                 }
+                struct node      *head = ll_at(ll, ll->head);
+                struct ll_header *h;
                 mutex_unlock(&ll->lock);
                 int result = 0;
                 while (result == 0) {
