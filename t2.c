@@ -886,6 +886,7 @@ struct path {
         int             reset;
         int32_t         round;  /* Discarded rounds of cursor call-backs, see next_nolock(). */
         bool            locked; /* Iterate with locks, see traverse(). */
+        int32_t         vcap;   /* LOOKUP: the caller's value buffer size, restored by path_reset(). */
 };
 
 struct policy {
@@ -3575,6 +3576,9 @@ static void path_reset(struct path *p) {
         ++p->reset;
         memcpy(p->rec->key->addr, p->rec->scr->addr, buf_len(p->rec->scr));
         p->rec->key->len = buf_len(p->rec->scr);
+        if (p->opt == LOOKUP && p->rec->val != NULL) { /* val_copy() of a discarded attempt overwrote the size. */
+                p->rec->val->len = p->vcap;
+        }
 }
 
 static void path_pin(struct path *p) {
@@ -4402,6 +4406,9 @@ static int traverse(struct path *p) {
         ASSERT(p->opt == LOOKUP || p->opt == INSERT || p->opt == DELETE || p->opt == NEXT);
         CINC(traverse);
         p->next = p->tree->root;
+        if (p->opt == LOOKUP && p->rec->val != NULL) {
+                p->vcap = p->rec->val->len;
+        }
         rcu_lock();
         while (true) {
                 struct node *n;

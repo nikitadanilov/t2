@@ -240,6 +240,10 @@ struct t2_cookie {
         uint64_t lo;
 };
 
+/*
+ * A lookup can call kcb and vcb more than once, with the record of an attempt that is then discarded: only the last
+ * call before a successful return counts.
+ */
 struct t2_rec {
         struct t2_buf   *val;
         void           (*vcb)(struct t2_buf *buf, void *arg);
