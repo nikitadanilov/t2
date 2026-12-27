@@ -720,7 +720,8 @@ enum node_flags {
         HEARD_BANSHEE = 1u << 0,
         NOCACHE       = 1u << 1,
         DIRTY         = 1u << 2,
-        PAGING        = 1u << 3
+        PAGING        = 1u << 3,
+        REPLAYED      = 1u << 4  /* Not validated after the replay yet, see cache_load(). */
 };
 
 enum ext_id {
@@ -2400,13 +2401,14 @@ static bool ncheck(struct node *n) {
                 0 <= h->level && h->level < MAX_TREE_HEIGHT;
 }
 
-static int readdata(struct node *n) {
+static int readdata(struct node *n, bool *cached) { /* With cached == NULL, bypasses the iocache. */
         struct iovec io = { .iov_base = n->data, .iov_len = taddr_ssize(n->addr) };
-        if (n->addr == 0 || iocache_get(&n->mod->ioc, n)) {
+        if (cached != NULL && n->addr != 0 && iocache_get(&n->mod->ioc, n) == 0) {
+                *cached = true;
+                return 0;
+        } else {
                 node_state_print(n, 'R');
                 return SCALL(n->mod, read, n->addr, 1, &io);
-        } else {
-                return 0;
         }
 }
 
@@ -2416,7 +2418,7 @@ static struct node *take(struct t2 *mod, taddr_t addr, struct t2_node_type *ntyp
         if (n == NULL) {
                 n = ninit(mod, addr);
                 if (EISOK(n)) {
-                        int result = readdata(n);
+                        int result = readdata(n, &(bool){ false });
                         if (result == 0) {
                                 n->ntype = ntype;
                         } else {
@@ -2424,8 +2426,28 @@ static struct node *take(struct t2 *mod, taddr_t addr, struct t2_node_type *ntyp
                         }
                 }
         }
-        ASSERT(EISOK(n) ? n->ntype == ntype : true);
+        if (UNLIKELY(EISOK(n) && n->ntype != ntype)) { /* Cached with another type: a corrupt log, see t2_apply(). */
+                put(n);
+                n = EPTR(ERROR(-EIO));
+        }
         return n;
+}
+
+static int nread(struct t2 *mod, struct node *n, taddr_t addr, bool *cached) {
+        int result = readdata(n, cached);
+        if (LIKELY(result == 0)) {
+                if (LIKELY(ncheck(n) && addr != 0)) {
+                        struct header *h = nheader(n);
+                        if (mod->ntypes[h->ntype]->ops->load != NULL) {
+                                result = mod->ntypes[h->ntype]->ops->load(n, mod->ntypes[h->ntype]);
+                        }
+                } else {
+                        result = ERROR(-ESTALE);
+                }
+                CINC(read);
+                CADD(read_bytes, taddr_ssize(n->addr));
+        }
+        return result;
 }
 
 static struct node *get(struct t2 *mod, taddr_t addr) {
@@ -2435,22 +2457,22 @@ static struct node *get(struct t2 *mod, taddr_t addr) {
                 int result = lock(n, WRITE);
                 if (LIKELY(result) == 0) {
                         if (LIKELY(n->ntype == NULL)) {
-                                result = readdata(n);
+                                bool cached = false;
+                                result = nread(mod, n, addr, &cached);
+                                /*
+                                 * A bad cached image is dropped, the storage then tells a stale address (-ESTALE,
+                                 * retried by traverse()) from a corrupt node (-EIO).
+                                 */
+                                if (UNLIKELY(result != 0 && cached)) {
+                                        iocache_del(&mod->ioc, addr);
+                                        result = nread(mod, n, addr, NULL);
+                                }
+                                if (UNLIKELY(result == -EBADMSG)) {
+                                        result = ERROR(-EIO);
+                                }
                                 if (LIKELY(result == 0)) {
-                                        if (LIKELY(ncheck(n) && addr != 0)) {
-                                                struct header *h = nheader(n);
-                                                if (mod->ntypes[h->ntype]->ops->load != NULL) {
-                                                        result = mod->ntypes[h->ntype]->ops->load(n, mod->ntypes[h->ntype]);
-                                                }
-                                                if (LIKELY(result == 0)) {
-                                                        rcu_assign_pointer(n->ntype, mod->ntypes[h->ntype]);
-                                                        EXPENSIVE_ASSERT(is_sorted(n));
-                                                }
-                                        } else {
-                                                result = ERROR(-ESTALE);
-                                        }
-                                        CINC(read);
-                                        CADD(read_bytes, taddr_ssize(n->addr));
+                                        rcu_assign_pointer(n->ntype, mod->ntypes[nheader(n)->ntype]);
+                                        EXPENSIVE_ASSERT(is_sorted(n));
                                 }
                         }
                         unlock_unsafe(n, result != 0);
@@ -5662,13 +5684,20 @@ static int cache_load(struct t2 *mod) {
                 struct cds_hlist_head *head = ht_head(&mod->ht, scan);
                 struct node           *n;
                 cds_hlist_for_each_entry_2(n, head, hash) {
-                        EXPENSIVE_ASSERT(is_sorted(n));
-                        if (n->flags & DIRTY) {
-                                if (!NCALLD(n, check(n))) {
-                                        return ERROR(-EIO);
+                        /* Not DIRTY: write-back can clean a replayed node before it is reached here. */
+                        if (READ_ONCE(n->flags) & REPLAYED) {
+                                int result = 0;
+                                node_lock(n);
+                                if ((n->flags & (REPLAYED|HEARD_BANSHEE)) == REPLAYED) { /* Not dying or recycled. */
+                                        n->flags &= ~REPLAYED;
+                                        result = NCALLD(n, check(n)) ? NCALLD(n, load(n, n->ntype)) : ERROR(-EIO);
                                 }
-                                NCALLD(n, load(n, n->ntype)); /* TODO: Check for errors. */
+                                node_unlock(n);
+                                if (UNLIKELY(result != 0)) {
+                                        return ERROR(result);
+                                }
                         }
+                        EXPENSIVE_ASSERT(is_sorted(n)); /* After load(): is_sorted() trusts the directory. */
                         ASSERT(ncheck(n));
                 }
         }
@@ -6008,14 +6037,14 @@ static int iocache_get(struct iocache *ioc, struct node *n) {
                          * cannot appear meanwhile: n is not loaded yet, and a write-back of an earlier incarnation
                          * of n->addr completes before that is evicted.
                          */
-                        if (UNLIKELY(ZSTD_isError(size)) || !atomic_compare_exchange_strong(slot, &empty, have)) {
+                        if (UNLIKELY(ZSTD_isError(size) || (int32_t)size != nsize) ||
+                            !atomic_compare_exchange_strong(slot, &empty, have)) {
                                 mem_free(have.data);
                         }
                         CINC(ioc_hit);
-                        if (LIKELY(!ZSTD_isError(size))) {
-                                ASSERT((int32_t)size == nsize);
+                        if (LIKELY(!ZSTD_isError(size) && (int32_t)size == nsize)) {
                                 return 0;
-                        } else {
+                        } else { /* readdata() falls back to the storage. */
                                 return ERROR_INFO(-EINVAL, "ZSTD_decompress() fails with %s (%lu)", ZSTD_getErrorName(size), (long unsigned)size);
                         }
                 } else {
@@ -10001,9 +10030,33 @@ static void odir_get_nolock(struct slot *s) { /* For racing readers, as at the e
         buf_clip(s->rec.val, mask, n->data);
 }
 
+/*
+ * Catches a corrupt image before odir_compact() and odir_insert() move memory by its offsets: ASSERTs are off in
+ * production. Overlapping records are not detected, but the bound on used keeps odir_compact() within the node.
+ * -EBADMSG, not -ESTALE: traverse() retries the latter indefinitely.
+ */
 static int odir_load(struct node *n, const struct t2_node_type *nt) {
+        struct oheader *oh   = n->data;
+        int32_t         size = 1 << nt->shift; /* n->ntype is not set yet: no nsize() or oat(). */
+        int32_t         used = OHSIZE;
         oholes_drop(n);
-        return 0;
+        if (UNLIKELY(oh->nr < 0 || oh->nr > (size - OHSIZE) / ORSIZE || oh->end < OHSIZE || oh->end > size - oh->nr * ORSIZE)) {
+                return ERROR_INFO(-EBADMSG, "Corrupt odir header: nr: %i, end: %i.", oh->nr, oh->end);
+        }
+        for (int32_t i = 0; i < oh->nr; ++i) {
+                int32_t       off = oat_with(n->data + size, i)->off;
+                struct oitem *it;
+                if (UNLIKELY(off < OHSIZE || off + OISIZE > oh->end)) {
+                        return ERROR_INFO(-EBADMSG, "Corrupt odir record %i at %i.", i, off);
+                }
+                it = n->data + off;
+                if (UNLIKELY(it->klen < 0 || it->vlen < 0 || off + olen(it) > oh->end)) {
+                        return ERROR_INFO(-EBADMSG, "Corrupt odir record %i at %i.", i, off);
+                }
+                used += olen(it) + ORSIZE;
+        }
+        return LIKELY(used == oh->used && used - oh->nr * ORSIZE <= oh->end) ? 0 :
+                ERROR_INFO(-EBADMSG, "Corrupt odir used: %i (%i).", oh->used, used);
 }
 
 static bool odir_check(struct node *n) {
@@ -10265,8 +10318,12 @@ taddr_t t2_addr(const struct t2_node *node) {
         return n->addr;
 }
 
-struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) {
-        if (IS_IN(txr->ntype, mod->ntypes) && mod->ntypes[txr->ntype] != NULL) {
+struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) { /* Replay: txr comes from the log. */
+        if (UNLIKELY(!taddr_is_valid(txr->addr) || txr->off < 0 || txr->part.len < 0 ||
+                     txr->off > taddr_ssize(txr->addr) - txr->part.len)) {
+                return EPTR(ERROR_INFO(-EIO, "Update out of the node: %"PRIx64" %i.", txr->addr, txr->off));
+        } else if (LIKELY(IS_IN(txr->ntype, mod->ntypes) && mod->ntypes[txr->ntype] != NULL &&
+                          mod->ntypes[txr->ntype]->shift == taddr_sshift(txr->addr))) {
                 struct node *n = take(mod, txr->addr, mod->ntypes[txr->ntype]);
                 if (EISOK(n)) {
                         int result = lock(n, WRITE);
@@ -11451,10 +11508,11 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
         int                    result = 0;
         lsn_t                  lsn    = -1;
         struct wal_rec_update *upd    = NULL; /* The node of a CONT. */
+        bool                   footer = false;
         ASSERT((en->flags & (FORCE|STEAL)) == 0); /* Redo-Noundo */
         if (wal_rtype(&h->h) == COMPRS) {
-                if (len != en->buf_size) {
-                        LOG(en->mod, "Compressed buffer too short: %i", len);
+                if (len != en->buf_size || h->data.nob < SOF(*h) || h->data.nob > en->buf_size) {
+                        LOG(en->mod, "Wrong compressed buffer: %i %i", len, h->data.nob);
                         return ERROR(-EIO);
                 }
                 len = wal_decompress(scratch + SOF(*h), en->buf_size - SOF(*h),
@@ -11466,8 +11524,15 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                 *(struct wal_header *)scratch = *h;
                 space = scratch;
                 len += SOF(*h);
-        } else {
+        } else if (LIKELY(h->data.nob <= len)) {
                 len = h->data.nob;
+        } else {
+                LOG(en->mod, "Short log buffer: %"PRIx64" %i < %i.", h->h.lsn, len, h->data.nob);
+                return ERROR(-EIO);
+        }
+        if (UNLIKELY(len < SOF(*h) || len > en->buf_size)) {
+                LOG(en->mod, "Wrong buffer length: %"PRIx64" %i.", h->h.lsn, len);
+                return ERROR(-EIO);
         }
         if (UNLIKELY(en->crc && h->data.crc != crc32(crc32(0L, Z_NULL, 0), space + SOF(struct wal_header), len - SOF(struct wal_header)))) {
                 LOG(en->mod, "CRC32 mismatch.");
@@ -11476,12 +11541,17 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
         EXPENSIVE_ASSERT(wal_buf_invariant(en, space));
         for (rec = space; result == 0 && rec < space + len; rec = wal_next(rec)) {
                 const struct wal_rec_header *hdr   = rec;
-                int                          rtype = wal_rtype(rec);
+                int                          rtype;
                 int32_t                      off   = 0;
-                if (!wal_rec_invariant(rec)) {
+                /* Bounds first. Records lie within the data, the footer's header ends it, see wal_write(). */
+                if (UNLIKELY(rec + SOF(uint32_t) > space + len || wal_rec_data(rec) > space + len ||
+                             (wal_rtype(rec) == FOOTER ? wal_rec_data(rec) != space + len || wal_next(rec) != space + en->buf_size :
+                                                         wal_next(rec) > space + len) ||
+                             !wal_rec_invariant(rec))) {
                         result = ERROR(-EIO);
                         break;
                 }
+                rtype = wal_rtype(rec);
                 if (rtype == UNDO || rtype == REDO) {
                         upd = rec;
                         off = upd->off;
@@ -11509,6 +11579,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                                 LOG(en->mod, "Mismatch: header: %"PRIx64" footer: %"PRIx64, lsn, hdr->lsn);
                                 return ERROR(-EIO);
                         }
+                        footer = true;
                         break;
                 } else if (upd != NULL && wal_rtype(upd) == REDO) {
                         if (lsn == -1) {
@@ -11530,6 +11601,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                                 struct node *n = (void *)t2_apply(en->mod, &txr);
                                 if (EISOK(n)) {
                                         t2_lsnset((void *)n, lsn);
+                                        n->flags |= REPLAYED;
                                         if (!(n->flags & DIRTY)) {
                                                 n->flags |= DIRTY;
                                                 /*
@@ -11557,8 +11629,8 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
                 }
         }
         if (result == 0) {
-                if (wal_next(rec) != space + en->buf_size) {
-                        LOG(en->mod, "Malformed buffer: %"PRIx64" size: %"PRIx64, lsn, wal_next(rec) - space);
+                if (UNLIKELY(!footer)) {
+                        LOG(en->mod, "Malformed buffer: %"PRIx64": no footer.", lsn);
                         result = ERROR(-EIO);
                 } else {
                         accum->lsn = lsn;
