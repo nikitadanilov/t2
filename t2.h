@@ -138,9 +138,16 @@ struct t2_tx { /* Transaction. */
 };
 
 typedef int64_t lsn_t;
+
+struct t2_tx_updates {
+        int32_t          nob;
+        int32_t          nr;
+        struct t2_txrec *txr;
+};
+
 struct t2_te { /* Transaction engine. */
-        int           (*post)    (struct t2_te *te, struct t2_tx *tx, int32_t nob, int nr, struct t2_txrec *txr);
-        int           (*ante)    (struct t2_te *te, struct t2_tx *tx, int32_t nob, int nr, struct t2_txrec *txr);
+        int           (*post)    (struct t2_te *te, struct t2_tx *tx, int nr, struct t2_tx_updates *u);
+        int           (*ante)    (struct t2_te *te, struct t2_tx *tx, int nr, struct t2_tx_updates *u);
         int           (*init)    (struct t2_te *te, struct t2 *mod);
         int           (*recover) (struct t2_te *te);
         void          (*fini)    (struct t2_te *te);

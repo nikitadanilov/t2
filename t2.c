@@ -1334,9 +1334,9 @@ static int  wal_recover (struct t2_te *engine);
 static void wal_quiesce (struct t2_te *engine);
 static void wal_fini    (struct t2_te *engine);
 static void wal_destroy (struct t2_te *engine);
-static int  wal_diff    (struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr, int32_t rtype);
-static int  wal_ante    (struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr);
-static int  wal_post    (struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr);
+static int  wal_diff    (struct t2_te *engine, struct t2_tx *trax, int nr, struct t2_tx_updates *u, int32_t rtype);
+static int  wal_ante    (struct t2_te *engine, struct t2_tx *trax, int nr, struct t2_tx_updates *u);
+static int  wal_post    (struct t2_te *engine, struct t2_tx *trax, int nr, struct t2_tx_updates *u);
 static int  wal_open    (struct t2_te *engine, struct t2_tx *trax);
 static void wal_close   (struct t2_te *engine, struct t2_tx *trax);
 static int  wal_wait    (struct t2_te *engine, struct t2_tx *trax, bool force);
@@ -2076,13 +2076,13 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
                         t->id = seg_root_add(&mod->seg, root->addr, &gsb.cap);
                         if (EISOK(t->id)) {
                                 if (TRANSACTIONS && tx != NULL) {
-                                        struct t2_txrec txr[2 * M_NR + 1];
-                                        int32_t         nob = 0;
+                                        struct t2_txrec      txr[2 * M_NR + 1];
+                                        struct t2_tx_updates u = { .txr = txr };
                                         struct t2_te   *te  = mod->te;
-                                        int             nr  = txadd_code(root, txr, 0, T2_TXR_ALLOC, &nob);
-                                        nr += txadd(&groot, txr, nr, &nob);
-                                        nr += txadd(&gsb,   txr, nr, &nob);
-                                        TXCALL(te, post(te, tx, nob, nr, txr));
+                                        u.nr  = txadd_code(root, txr, 0, T2_TXR_ALLOC, &u.nob);
+                                        u.nr += txadd(&groot, txr, u.nr, &u.nob);
+                                        u.nr += txadd(&gsb,   txr, u.nr, &u.nob);
+                                        TXCALL(te, post(te, tx, 1, &u));
                                 }
                                 t->root = root->addr;
                                 dirty(&groot, true);
@@ -3627,36 +3627,35 @@ static int path_txr_nr(const struct path *p) {
 
 static void path_txadd(struct path *p) {
         if (TRANSACTIONS && p->tx != NULL) {
-                struct t2_txrec txr[path_txr_nr(p)]; /* VLA. */
+                struct t2_txrec      txr[path_txr_nr(p)]; /* VLA. */
+                struct t2_tx_updates u = { .txr = txr };
                 struct t2_te   *te  = p->tree->ttype->mod->te;
-                int             pos = 0;
-                int32_t         nob = 0;
                 for (int i = 0; i <= p->used; ++i) {
                         struct rung *r = &p->rung[i];
                         struct node *a = r->allocated.node;
                         if (r->flags & ALUSED) { /* An unused allocation is not logged: post() would dirty it. */
-                                pos += txadd_code(a, txr, pos, T2_TXR_ALLOC, &nob);
+                                u.nr += txadd_code(a, txr, u.nr, T2_TXR_ALLOC, &u.nob);
                         }
                         if (UNLIKELY(r->flags & DELEMP)) {
-                                pos += txadd_code(r->page.node, txr, pos, T2_TXR_DEALLOC, &nob);
+                                u.nr += txadd_code(r->page.node, txr, u.nr, T2_TXR_DEALLOC, &u.nob);
                         }
                         if (r->flags & DELDEX) {
-                                pos += txadd_code(brother(r, RIGHT)->node, txr, pos, T2_TXR_DEALLOC, &nob);
+                                u.nr += txadd_code(brother(r, RIGHT)->node, txr, u.nr, T2_TXR_DEALLOC, &u.nob);
                         }
-                        pos += txadd(brother(r, LEFT),  txr, pos, &nob);
-                        pos += txadd(&r->page,          txr, pos, &nob);
-                        pos += txadd(brother(r, RIGHT), txr, pos, &nob);
+                        u.nr += txadd(brother(r, LEFT),  txr, u.nr, &u.nob);
+                        u.nr += txadd(&r->page,          txr, u.nr, &u.nob);
+                        u.nr += txadd(brother(r, RIGHT), txr, u.nr, &u.nob);
                         if (r->flags & ALUSED) {
-                                pos += txadd(&r->allocated, txr, pos, &nob);
+                                u.nr += txadd(&r->allocated, txr, u.nr, &u.nob);
                         }
                 }
                 if (!(p->rung[0].flags & UNROOT)) {
-                        pos += txadd_code(p->newroot.node, txr, pos, T2_TXR_ALLOC, &nob);
-                        pos += txadd(&p->newroot,          txr, pos, &nob);
+                        u.nr += txadd_code(p->newroot.node, txr, u.nr, T2_TXR_ALLOC, &u.nob);
+                        u.nr += txadd(&p->newroot,          txr, u.nr, &u.nob);
                 }
-                pos += txadd(&p->sb, txr, pos, &nob);
-                ASSERT(pos <= path_txr_nr(p));
-                TXCALL(te, post(te, p->tx, nob, pos, txr));
+                u.nr += txadd(&p->sb, txr, u.nr, &u.nob);
+                ASSERT(u.nr <= path_txr_nr(p));
+                TXCALL(te, post(te, p->tx, 1, &u));
         }
 }
 
@@ -6030,14 +6029,14 @@ static int seg_make_node(struct t2 *mod, uint32_t tree_id, int8_t level, struct 
                 if (EISOK(n)) {
                         if (TRANSACTIONS) {
                                 g.node = n;
-                                struct t2_txrec txr; /* Only 1 record is needed. */
-                                int32_t         nob = 0;
-                                int             nr  = txadd(&g, &txr, 0, &nob);
-                                ASSERT(nr == 1);
+                                struct t2_txrec      txr; /* Only 1 record is needed. */
+                                struct t2_tx_updates u = { .txr = &txr };
+                                u.nr = txadd(&g, &txr, 0, &u.nob);
+                                ASSERT(u.nr == 1);
                                 result = t2_tx_open(mod, tx);
                                 lock(n, WRITE);
                                 if (result == 0) {
-                                        TXCALL(mod->te, post(mod->te, tx, nob, nr, &txr));
+                                        TXCALL(mod->te, post(mod->te, tx, 1, &u));
                                         t2_tx_close(mod, tx);
                                 }
                                 dirty(&g, mod->te != NULL); /* Without an engine, ->post() does not dirty it. */
@@ -10069,15 +10068,11 @@ struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) {
 }
 
 struct wal_tx {
-        struct t2_tx       base;
-        lsn_t              id;
-        lsn_t              reserved;
-        struct t2_ll_tx    ll;
-        struct wal_tx_attach {
-                int32_t          nob;
-                int32_t          nr;
-                struct t2_txrec *txr;
-        } attach;
+        struct t2_tx        base;
+        lsn_t               id;
+        lsn_t               reserved;
+        struct t2_ll_tx     ll;
+        struct t2_tx_updates attach;
 };
 
 struct wal_buf {
@@ -10747,7 +10742,7 @@ static int wal_node_put(struct wal_te *en, struct node *n, struct node *prev, in
         return added;
 }
 
-static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr, int32_t rtype) {
+static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int nr_updates, struct t2_tx_updates *u, int32_t rtype) {
         struct wal_te  *en = COF(engine, struct wal_te, base);
         struct wal_tx  *tx = COF(trax, struct wal_tx, base);
         void           *rec;
@@ -10755,16 +10750,21 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
         struct node    *n;
         struct node    *prev = NULL;
         void           *space;
+        bool            slow;
         int             ll_nr  = 0;
         int32_t         ll_nob = ll_space(&tx->ll, &ll_nr);
-        int32_t         size   = nob + ll_nob + tx->attach.nob + ll_nr * SOF(struct wal_rec_ll);
-        bool            slow;
-        struct node    *add[nr + tx->attach.nr]; /* VLA */
-        int             added = 0;
+        int             added  = 0;
+        int32_t         size   = ll_nob + ll_nr * SOF(struct wal_rec_ll);
+        int32_t         nr     = 0;
+        for (int32_t i = 0; i < nr_updates; i++) {
+                size += u[i].nob;
+                nr   += u[i].nr;
+        }
+        struct node    *add[nr]; /* VLA */
         ASSERT(en->recovered);
         CINC(wal_space);
         CMOD(wal_space_nr, nr);
-        CMOD(wal_space_nob, nob);
+        CMOD(wal_space_nob, size);
         mutex_lock(&en->curlock);
         slow = UNLIKELY(en->cur == NULL || !wal_fits(en, en->cur, size));
         if (slow) {
@@ -10788,11 +10788,10 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
         if (slow) {
                 wal_unlock(en);
         }
-        for (int i = 0; i < nr; ++i) {
-                rec = wal_txr_put(rec, &txr[i], rtype, space + size);
-        }
-        for (int i = 0; i < tx->attach.nr; ++i) {
-                rec = wal_txr_put(rec, &tx->attach.txr[i], rtype, space + size);
+        for (int i = 0; i < nr_updates; ++i) {
+                for (int j = 0; j < u[i].nr; ++j) {
+                        rec = wal_txr_put(rec, &u[i].txr[j], rtype, space + size);
+                }
         }
         for (int i = 0; i < ARRAY_SIZE(tx->ll.user); ++i) {
                 int32_t len = tx->ll.user[i].len;
@@ -10808,19 +10807,13 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
                 }
         }
         ASSERT(rec == space + size);
-        for (int i = 0; i < nr; ++i, prev = n) {
-                n = (void *)txr[i].node;
-                added = wal_node_put(en, n, prev, added, add);
-        }
-        for (int i = 0; i < tx->attach.nr; ++i, prev = n) {
-                n = (void *)tx->attach.txr[i].node;
-                added = wal_node_put(en, n, prev, added, add);
-        }
-        for (int i = 0; i < nr; ++i) {
-                t2_lsnset(txr[i].node, tx->id);
-        }
-        for (int i = 0; i < tx->attach.nr; ++i) {
-                t2_lsnset(tx->attach.txr[i].node, tx->id);
+        for (int i = 0; i < nr_updates; ++i) {
+                for (int j = 0; j < u[i].nr; ++j) {
+                        n = (void *)u[i].txr[j].node;
+                        added = wal_node_put(en, n, prev, added, add);
+                        t2_lsnset((void *)n, tx->id);
+                        prev = n;
+                }
         }
         sh_add(en->mod, add, added);
         if (ll_nr > 0) {
@@ -10832,12 +10825,14 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int n
         return 0;
 }
 
-static int wal_ante(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr) {
-        return wal_diff(engine, trax, nob, nr, txr, UNDO);
+static int wal_ante(struct t2_te *engine, struct t2_tx *trax, int nr, struct t2_tx_updates *u) {
+        return wal_diff(engine, trax, nr, u, UNDO);
 }
 
-static int wal_post(struct t2_te *engine, struct t2_tx *trax, int32_t nob, int nr, struct t2_txrec *txr) {
-        return wal_diff(engine, trax, nob, nr, txr, REDO);
+static int wal_post(struct t2_te *engine, struct t2_tx *trax, int nr, struct t2_tx_updates *u) {
+        struct wal_tx *tx = COF(trax, struct wal_tx, base);
+        struct t2_tx_updates uu[2] = { *u, tx->attach };
+        return wal_diff(engine, trax, ARRAY_SIZE(uu), uu, REDO);
 }
 
 static void wal_log_sync(struct wal_te *en) {
@@ -11659,7 +11654,7 @@ static void wal_ll_add(struct t2_te *engine, struct t2_tx *trax, int16_t user, c
 static void wal_tx_attach(struct t2 *mod, struct t2_tx *trax, int32_t nob, struct t2_txrec *txr, int32_t nr)
 {
         struct wal_tx *tx = COF(trax, struct wal_tx, base);
-        tx->attach = (struct wal_tx_attach) { .nob = nob, .nr = nr, .txr = txr };
+        tx->attach = (struct t2_tx_updates) { .nob = nob, .nr = nr, .txr = txr };
 }
 
 static bool wal_pinned(const struct t2_te *engine, struct t2_node *n) {
