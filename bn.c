@@ -333,9 +333,12 @@ static uint64_t brnd(uint64_t prev) {
         return (prev * 6364136223846793005ULL + 1442695040888963407ULL) >> 11;
 }
 
-static int bn_next(struct t2_cursor *c, const struct t2_rec *rec) {
+static int bn_next(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
         struct kvdata *d = COF(c, struct kvdata, u.t2.c);
-        d->ph->seq++;
+        if (round != d->u.t2.round) { /* The earlier round of this t2_cursor_next() is discarded. */
+                d->u.t2.iter  = d->u.t2.start;
+                d->u.t2.round = round;
+        }
         return --d->u.t2.iter > 0 ? +1 : 0;
 }
 
@@ -855,10 +858,12 @@ static int t_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, en
         d->u.t2.c.dir = dir;
         d->u.t2.iter = nr;
         t2_cursor_init(&d->u.t2.c, &nextkey);
-        while (t2_cursor_next(&d->u.t2.c) > 0) {
-                ;
-        }
+        do {
+                d->u.t2.start = d->u.t2.iter;
+                d->u.t2.round = 0;
+        } while (t2_cursor_next(&d->u.t2.c) > 0);
         t2_cursor_fini(&d->u.t2.c);
+        d->ph->seq += nr - d->u.t2.iter; /* Once per operation, not per record: the counter is shared. */
         return 0;
 }
 

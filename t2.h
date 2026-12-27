@@ -256,7 +256,7 @@ enum t2_dir {
 };
 
 struct t2_cursor_op {
-        int (*next)(struct t2_cursor *c, const struct t2_rec *rec);
+        int (*next)(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx);
 };
 
 enum { T2_CURSOR_CACHED = 3 };

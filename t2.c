@@ -565,6 +565,8 @@ struct node_type_ops {
         bool    (*can_fit)   (const struct node *n, const struct rec_batch *del, const struct rec_batch *add);
         int32_t (*nr)        (const struct node *n);
         int32_t (*free)      (const struct node *n);
+        int32_t (*nr_nolock) (const struct node *n); /* For racing readers: the result keeps get_nolock() in the node. */
+        void    (*get_nolock)(struct slot *);        /* For racing readers: the record is clipped to the node. */
 };
 
 enum t2_initialisation_stage {
@@ -819,7 +821,8 @@ enum rung_flags {
         MUSTPL = 1ull << 5,
         UNROOT = 1ull << 6,
         DELEMP = 1ull << 7,
-        LEFSEP = 1ull << 8
+        LEFSEP = 1ull << 8,
+        NOREFS = 1ull << 9  /* The brothers are not referenced, see neighbour(). */
 };
 
 enum policy_id {
@@ -874,6 +877,8 @@ struct path {
         struct page     newroot;
         struct page     sb;
         int             reset;
+        int32_t         round;  /* Discarded rounds of cursor call-backs, see next_nolock(). */
+        bool            locked; /* Iterate with locks, see traverse(). */
 };
 
 struct policy {
@@ -1206,7 +1211,10 @@ static void buf_clip_node(struct t2_buf *b, const struct node *n);
 static bool node_seq_is_valid(const struct node *n, uint64_t expected);
 static taddr_t internal_search(struct node *n, struct path *p, int32_t *pos);
 static taddr_t internal_get(const struct node *n, int32_t pos);
+static taddr_t internal_addr(const struct slot *s);
 static struct node *internal_child(const struct node *n, int32_t pos, bool peek);
+static struct node *internal_child_nolock(const struct node *n, int32_t pos);
+static int32_t utmost_nolock(const struct node *n, enum dir d);
 static int leaf_search(struct node *n, struct path *p, struct slot *s);
 static void immanentise(const struct msg_ctx *ctx, ...) __attribute__((noreturn));
 static void *mem_alloc(size_t size);
@@ -1271,6 +1279,8 @@ static bool rcu_enter(struct path *p, struct node *extra);
 static int simple_insert(struct slot *s, struct cap *cap);
 static void simple_delete(struct slot *s, struct cap *cap);
 static void simple_get(struct slot *s);
+static void simple_get_nolock(struct slot *s);
+static int32_t simple_nr_nolock(const struct node *n);
 static void simple_make(struct node *n, struct cap *cap);
 static int simple_load(struct node *n, const struct t2_node_type *nt);
 static bool simple_check(struct node *n);
@@ -1287,6 +1297,8 @@ static bool simple_invariant(const struct node *n);
 static int lazy_insert(struct slot *s, struct cap *cap);
 static void lazy_delete(struct slot *s, struct cap *cap);
 static void lazy_get(struct slot *s);
+static void lazy_get_nolock(struct slot *s);
+static int32_t lazy_nr_nolock(const struct node *n);
 static int lazy_load(struct node *n, const struct t2_node_type *nt);
 static bool lazy_check(struct node *n);
 static void lazy_make(struct node *n, struct cap *cap);
@@ -1303,6 +1315,8 @@ static int odir_insert(struct slot *s, struct cap *cap);
 static void odir_delete(struct slot *s, struct cap *cap);
 static int odir_replace(struct slot *s, struct cap *cap);
 static void odir_get(struct slot *s);
+static void odir_get_nolock(struct slot *s);
+static int32_t odir_nr_nolock(const struct node *n);
 static int odir_load(struct node *n, const struct t2_node_type *nt);
 static bool odir_check(struct node *n);
 static void odir_make(struct node *n, struct cap *cap);
@@ -3479,7 +3493,9 @@ static void path_fini(struct path *p, bool reset) {
                                 dealloc(right->node);
                         }
                         page_unlock(right);
-                        put(right->node);
+                        if (!(r->flags & NOREFS)) {
+                                put(right->node);
+                        }
                 }
                 ASSERT(reset || r->page.taken != WRITE || (r->flags & DELEMP ? nr(r->page.node) == 0 : nr(r->page.node) > 0 || is_leaf(r->page.node)));
                 if (UNLIKELY(r->flags & DELEMP)) {
@@ -3487,9 +3503,11 @@ static void path_fini(struct path *p, bool reset) {
                 }
                 page_unlock(&r->page);
                 if (UNLIKELY(left->node != NULL)) {
-                        ASSERT(nr(left->node) > 0);
+                        ASSERT(left->taken == NONE || nr(left->node) > 0);
                         page_unlock(left);
-                        put(left->node);
+                        if (!(r->flags & NOREFS)) {
+                                put(left->node);
+                        }
                 }
                 if (r->flags & PINNED) {
                         put(r->page.node);
@@ -3757,9 +3775,10 @@ static void neighbour_mode(struct path *p, struct page *g, enum lock_mode mode) 
 }
 
 static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mode mode, bool peekp) {
-        struct node    *down = NULL;
-        struct rung    *r    = &p->rung[idx];
-        struct page    *br   = brother(r, d);
+        struct node    *down   = NULL;
+        struct rung    *r      = &p->rung[idx];
+        struct page    *br     = brother(r, d);
+        bool            nolock = mode == NONE;
         int             i;
         if (br->node != NULL) {
                 ASSERT(br->lm == mode);
@@ -3768,7 +3787,7 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
         for (i = idx - 1; i >= 0; --i) {
                 r = &p->rung[i];
                 ASSERT(brother(r, d)->node == NULL);
-                if (r->pos != utmost(r->page.node, d)) {
+                if (r->pos != utmost_nolock(r->page.node, d)) { /* The nodes are not locked yet. */
                         break;
                 }
         }
@@ -3777,7 +3796,7 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
         }
         ASSERT(r->page.lm == NONE || r->page.lm == mode);
         neighbour_mode(p, &r->page, mode);
-        down = internal_child(r->page.node, r->pos + d, peekp);
+        down = nolock ? internal_child_nolock(r->page.node, r->pos + d) : internal_child(r->page.node, r->pos + d, peekp);
         while (down != NULL && EISOK(down)) {
                 struct page *sibling;
                 r = &p->rung[++i];
@@ -3785,6 +3804,9 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
                 neighbour_mode(p, &r->page, mode);
                 sibling = brother(r, d);
                 *sibling = (struct page) { .node = down, .lm = mode, .seq = node_seq(down) };
+                if (nolock) {
+                        r->flags |= NOREFS;
+                }
                 page_cap_init(sibling, p->tx);
                 NINC(down, sibling[d > 0]);
                 NMOD(down, sibling_free[d > 0], NCALL(down, free(down)));
@@ -3792,7 +3814,7 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
                         break;
                 }
                 SASSERT(LEFT == -RIGHT);
-                down = internal_child(down, utmost(down, -d), peekp);
+                down = nolock ? internal_child_nolock(down, utmost_nolock(down, -d)) : internal_child(down, utmost_nolock(down, -d), peekp);
         }
         return down;
 }
@@ -4100,6 +4122,48 @@ static void next_cache(struct t2_cursor *c, struct path *p, int idx) {
         }
 }
 
+static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid) {
+        struct t2_cursor *c   = (void *)p->rec->vcb;
+        enum dir          d   = (enum dir)c->dir;
+        struct node      *sib = neighbour(p, p->used, d, NONE, true);
+        SLOT_DEFINE(s, n);
+        if (EISERR(sib)) {
+                return false;
+        }
+        if (!leaf_search(n, p, &s) && d == RIGHT) {
+                s.idx++;
+        }
+        *result = +1;
+        for (int32_t lim = NCALL(n, nr_nolock(n)); 0 <= s.idx && s.idx < lim; s.idx += d) {
+                NCALL(n, get_nolock(&s));
+                *result = c->op->next(c, &s.rec, p->round, s.idx);
+                if (*result <= 0) {
+                        break;
+                }
+        }
+        if (*result > 0) {
+                int32_t snr = sib != NULL ? NCALL(sib, nr_nolock(sib)) : 0;
+                if (snr > 0) { /* Only the only leaf can be empty. */
+                        s.node = sib;
+                        s.idx  = d == LEFT ? snr - 1 : 0;
+                        NCALL(sib, get_nolock(&s));
+                } else {
+                        *result = 0;
+                }
+        }
+        if (*result >= 0 && s.node == (*result > 0 ? sib : n)) {
+                int32_t keylen = buf_len(s.rec.key);
+                if (LIKELY(keylen <= c->maxlen)) {
+                        c->curkey.len = keylen;
+                        buf_copy(&c->curkey, s.rec.key);
+                } else {
+                        *result = ERROR(-ENAMETOOLONG);
+                }
+        }
+        *valid = path_is_valid(p);
+        return true;
+}
+
 static int next_complete(struct path *p, struct node *n) {
         struct rung      *r      = &p->rung[p->used];
         struct t2_cursor *c      = (void *)p->rec->vcb;
@@ -4107,7 +4171,7 @@ static int next_complete(struct path *p, struct node *n) {
         SLOT_DEFINE(s, n);
         for (s.idx = r->pos; 0 <= s.idx && s.idx < nr(n); s.idx += c->dir) {
                 NCALL(n, get(&s));
-                result = c->op->next(c, &s.rec);
+                result = c->op->next(c, &s.rec, p->round, s.idx);
                 if (result <= 0) {
                         break;
                 }
@@ -4298,6 +4362,8 @@ static void hint_set(struct path *p, struct node *n) { /* Remember a node that t
         }
 }
 
+enum { NEXT_ROUNDS = 4 }; /* Lockless rounds of an iteration before it takes locks. */
+
 static int traverse(struct path *p) {
         struct t2 *mod   = p->tree->ttype->mod;
 #define PREPARE(p, expr) TIMED(traverse_complete(p, (expr)), mod, time_prepare)
@@ -4381,15 +4447,29 @@ static int traverse(struct path *p) {
                                 }
                         } else {
                                 /*
-                                 * Iterator always leaves RCU and pins the path. Unpinning in path_fini() is costly,
-                                 * because it has to take the lock on the root node hash bucket. To amortise this
-                                 * overhead few upper tree layers are cached in the cursor, see next_cache().
+                                 * First, the iterator works like lookup: the call-backs are called without locks and
+                                 * without leaving RCU, see next_nolock(). If the path is not valid afterwards, the
+                                 * round is discarded and the next one is called with an incremented p->round.
                                  *
-                                 * TODO: Alternatively, lockless iterator flag can be added. With this flag, iterator
-                                 * works like lookup: cursor call-back is called without node lock and without
-                                 * leaving RCU. If, after the leaf is processed, path_is_valid()---then we are done.
-                                 * Otherwise, call cursor->op->reset() and repeat.
+                                 * After NEXT_ROUNDS discarded rounds, or if the neighbour is not cached, the iterator
+                                 * leaves RCU and pins and locks the path. Unpinning in path_fini() is costly, because
+                                 * it has to take the lock on the root node hash bucket. To amortise this overhead few
+                                 * upper tree layers are cached in the cursor, see next_cache().
                                  */
+                                if (LIKELY(!p->locked)) {
+                                        bool valid;
+                                        if (next_nolock(p, n, &result, &valid)) {
+                                                if (LIKELY(valid)) {
+                                                        rcu_unlock();
+                                                        break;
+                                                }
+                                                p->locked = ++p->round >= NEXT_ROUNDS;
+                                        } else {
+                                                p->locked = true; /* Before any call-back: the round stays. */
+                                        }
+                                        path_reset(p); /* Also drops the brothers found by neighbour(). */
+                                        continue;
+                                }
                                 rcu_leave(p, NULL);
                                 result = PREPARE(p, next_prep(p));
                                 if (LIKELY(result == DONE)) {
@@ -8397,16 +8477,18 @@ static taddr_t internal_search(struct node *n, struct path *p, int32_t *pos) {
         }
         (void)NCALL(n, search(n, p, &s));
         if (s.idx < 0) {
-                rec_get(&s, 0);
+                s.idx = 0;
+                NCALL(n, get_nolock(&s));
         }
         *pos = s.idx;
         return internal_addr(&s);
 }
 
-static taddr_t internal_get(const struct node *n, int32_t pos) {
-        if (LIKELY(0 <= pos && pos < nr(n) && !is_leaf(n))) {
+static taddr_t internal_get(const struct node *n, int32_t pos) { /* Also without a lock: neighbour() runs before locking. */
+        if (LIKELY(0 <= pos && pos < NCALL(n, nr_nolock(n)) && !is_leaf(n))) {
                 SLOT_DEFINE(s, (struct node *)n);
-                rec_get(&s, pos);
+                s.idx = pos;
+                NCALL(n, get_nolock(&s));
                 return internal_addr(&s);
         } else {
                 return 0; /* Concurrent modification. */
@@ -8416,6 +8498,20 @@ static taddr_t internal_get(const struct node *n, int32_t pos) {
 static struct node *internal_child(const struct node *n, int32_t pos, bool peekp) {
         taddr_t addr = internal_get(n, pos);
         return LIKELY(addr != 0) ? (peekp ? look : tryget)(n->mod, addr) : EPTR(-ESTALE);
+}
+
+static int32_t utmost_nolock(const struct node *n, enum dir d) {
+        return d == LEFT ? 0 : NCALL(n, nr_nolock(n)) - 1;
+}
+
+static struct node *internal_child_nolock(const struct node *n, int32_t pos) { /* Under RCU, see neighbour(). */
+        taddr_t addr = internal_get(n, pos);
+        if (LIKELY(addr != 0)) { /* Not referenced: valid under RCU, see path_fini(). */
+                struct node *child = peek(n->mod, addr);
+                return child != NULL && rcu_dereference(child->ntype) != NULL ? child : EPTR(-EAGAIN);
+        } else {
+                return EPTR(-ESTALE); /* Concurrent modification. */
+        }
 }
 
 static int leaf_search(struct node *n, struct path *p, struct slot *s) {
@@ -8622,6 +8718,35 @@ static int32_t simple_nr(const struct node *n) {
         return simple_header(n)->nr;
 }
 
+static int32_t simple_dir_nolock(const struct node *n, int32_t *off) { /* Directory entries within the node. */
+        *off = READ_ONCE(simple_header(n)->dir_off) & (nsize(n) - 1);
+        return max_32((nsize(n) - *off) / (int32_t)SOF(struct dir_element) - 1, 0); /* sat(pos + 1) is read too. */
+}
+
+static int32_t simple_nr_nolock(const struct node *n) {
+        int32_t off;
+        return min_32(READ_ONCE(simple_header(n)->nr), simple_dir_nolock(n, &off));
+}
+
+static void simple_get_nolock(struct slot *s) { /* As at the end of simple_search(). */
+        struct node        *n    = s->node;
+        uint32_t            mask = nsize(n) - 1;
+        int32_t             off;
+        int32_t             max  = simple_dir_nolock(n, &off);
+        int32_t             pos  = min_32(max_32(s->idx, 0), max - 1);
+        struct dir_element *d    = n->data + off;
+        if (LIKELY(pos >= 0)) {
+                s->rec.key->addr = n->data + (d[pos].koff & mask);
+                s->rec.key->len  = d[pos + 1].koff - d[pos].koff;
+                s->rec.val->addr = n->data + (d[pos + 1].voff & mask);
+                s->rec.val->len  = d[pos].voff - d[pos + 1].voff;
+        } else {
+                *s->rec.key = *s->rec.val = (struct t2_buf) { .addr = n->data };
+        }
+        buf_clip(s->rec.key, mask, n->data);
+        buf_clip(s->rec.val, mask, n->data);
+}
+
 static void range_print(void *orig, int32_t nsize, void *start, int32_t nob) {
         static const char hexdigit[] = "0123456789abcdef";
         int32_t off = (int32_t)(start - orig);
@@ -8764,7 +8889,9 @@ static struct node_type_ops simple_ops = {
         .can_insert = &simple_can_insert,
         .can_fit    = &simple_can_fit,
         .nr         = &simple_nr,
-        .free       = &simple_free
+        .free       = &simple_free,
+        .nr_nolock  = &simple_nr_nolock,
+        .get_nolock = &simple_get_nolock
 };
 
 /* @lazy */
@@ -9125,6 +9252,28 @@ static void lazy_get(struct slot *s) {
         NINC(n, recget);
 }
 
+static int32_t lazy_nr_nolock(const struct node *n) { /* Under RCU, see lazy_search(). */
+        struct ldir *d = LDIR(n);
+        return d != NULL ? min_32(READ_ONCE(d->nr), READ_ONCE(d->cap)) : 0;
+}
+
+static void lazy_get_nolock(struct slot *s) { /* Under RCU, as at the end of lazy_search(). */
+        struct node *n    = s->node;
+        uint32_t     mask = nsize(n) - 1;
+        struct ldir *d    = LDIR(n);
+        int32_t      idx  = s->idx;
+        if (LIKELY(d != NULL && 0 <= idx && idx < min_32(READ_ONCE(d->nr), READ_ONCE(d->cap)))) {
+                s->rec.key->addr = n->data + d->key[idx].off;
+                s->rec.key->len  = d->key[idx].len;
+                s->rec.val->addr = n->data + d->val[idx].off;
+                s->rec.val->len  = d->val[idx].len;
+        } else {
+                *s->rec.key = *s->rec.val = (struct t2_buf) { .addr = n->data };
+        }
+        buf_clip(s->rec.key, mask, n->data);
+        buf_clip(s->rec.val, mask, n->data);
+}
+
 static int lazy_load(struct node *n, const struct t2_node_type *nt) {
         return LIKELY(n->typedata == NULL) ? lazy_parse(n, nt) : 0;
 }
@@ -9341,7 +9490,9 @@ static struct node_type_ops lazy_ops = {
         .can_insert = &lazy_can_insert,
         .can_fit    = &lazy_can_fit,
         .nr         = &lazy_nr,
-        .free       = &lazy_free
+        .free       = &lazy_free,
+        .nr_nolock  = &lazy_nr_nolock,
+        .get_nolock = &lazy_get_nolock
 };
 
 /* @odir */
@@ -9786,6 +9937,22 @@ static void odir_get(struct slot *s) {
         NINC(n, recget);
 }
 
+static int32_t odir_nr_nolock(const struct node *n) { /* For racing readers: keeps oat() within the node. */
+        return min_32(onr(n), (nsize(n) - OHSIZE) / ORSIZE);
+}
+
+static void odir_get_nolock(struct slot *s) { /* For racing readers, as at the end of odir_search(). */
+        struct node  *n    = s->node;
+        uint32_t      mask = nsize(n) - 1;
+        struct oitem *it   = oitem_clip(n, s->idx, mask);
+        s->rec.key->addr = it->data;
+        s->rec.key->len  = it->klen;
+        buf_clip(s->rec.key, mask, n->data);
+        s->rec.val->addr = it->data + it->klen;
+        s->rec.val->len  = it->vlen;
+        buf_clip(s->rec.val, mask, n->data);
+}
+
 static int odir_load(struct node *n, const struct t2_node_type *nt) {
         oholes_drop(n);
         return 0;
@@ -9987,7 +10154,9 @@ static struct node_type_ops odir_ops = {
         .can_insert = &odir_can_insert,
         .can_fit    = &odir_can_fit,
         .nr         = &odir_nr,
-        .free       = &odir_free
+        .free       = &odir_free,
+        .nr_nolock  = &odir_nr_nolock,
+        .get_nolock = &odir_get_nolock
 };
 
 /* @wal */
@@ -14529,9 +14698,10 @@ static struct {
         enum t2_dir dir;
 } cu;
 
-static int cu_next(struct t2_cursor *c, const struct t2_rec *rec) {
+static int cu_next(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
         uint64_t key;
         uint64_t val;
+        ASSERT(round == 0); /* Nothing modifies the tree concurrently. */
         if (buf_len(rec->key) == 0) { /* The sentinel: the smallest key. */
                 if (cu.dir != T2_LESS || cu.sentinel) {
                         IMMANENTISE("Unexpected sentinel.");
@@ -14556,7 +14726,7 @@ static int cu_next(struct t2_cursor *c, const struct t2_rec *rec) {
         return cu.fail != 0 ? cu.fail : +1;
 }
 
-static int cu_count(struct t2_cursor *c, const struct t2_rec *rec) {
+static int cu_count(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
         cu.nr++;
         return +1;
 }
@@ -14722,7 +14892,7 @@ static void cursor_ut() {
 }
 
 static long cit;
-static int cnext(struct t2_cursor *c, const struct t2_rec *rec) {
+static int cnext(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
         ++cit;
         return +1;
 }
@@ -15185,9 +15355,10 @@ static const char logname[] = "./log/l";
 static uint64_t prev_key;
 static uint64_t keys;
 
-static int wal_cnext(struct t2_cursor *c, const struct t2_rec *rec) {
+static int wal_cnext(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
         uint64_t key = be64toh(*(uint64_t *)rec->key->addr);
         uint64_t val = *(uint64_t *)rec->val->addr;
+        ASSERT(round == 0); /* Nothing modifies the tree concurrently. */
         ASSERT(rec->key->len == sizeof key);
         ASSERT(rec->val->len == sizeof val);
         ASSERT(prev_key == 0 || key == prev_key + 2);
@@ -15753,8 +15924,9 @@ static void dp_delete(uint64_t i, struct t2_tx *tx) {
         dp.present[i] = 0;
 }
 
-static int dp_scan_next(struct t2_cursor *c, const struct t2_rec *rec) {
+static int dp_scan_next(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
         uint64_t k;
+        ASSERT(round == 0); /* dp_check() runs after the workers are joined. */
         if (rec->key->len == 0) { /* The sentinel inserted by t2_tree_create(). */
                 ++dp.progress;
                 return +1;

@@ -192,6 +192,8 @@ struct kvdata {
                         struct t2_cursor_op  cop;
                         struct t2_cursor     c;
                         int                  iter;
+                        int                  start; /* iter at the start of t2_cursor_next(), see bn_next(). */
+                        int32_t              round;
                         void                *cur;
                         void                *cpy;
                         struct t2_tx        *tx;
