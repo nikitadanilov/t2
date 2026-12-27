@@ -1411,8 +1411,9 @@ static void iocache_thread_fini(void);
 static int seg_init(struct seg *s, struct t2 *mod, bool make);
 static void seg_fini(struct seg *s);
 static void seg_root_mod(struct seg *s, uint32_t id, taddr_t root, struct cap *cap);
-static uint32_t seg_root_add(struct seg *s, taddr_t root, struct cap *cap);
+static int seg_root_add(struct seg *s, taddr_t root, struct cap *cap, uint32_t *id);
 static taddr_t seg_root_get(struct seg *s, uint32_t id);
+static bool seg_root_valid(uint32_t id);
 static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool mkfs);
 static int ll_start(struct t2 *mod, bool mkfs);
 static void ll_stop(struct t2 *mod);
@@ -2097,8 +2098,8 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
                         struct t2_buf zero0     = { .len = 0, .addr = &zerodata0 };
                         lock(mod->seg.sb, WRITE);
                         lock(root, WRITE);
-                        t->id = seg_root_add(&mod->seg, root->addr, &gsb.cap);
-                        if (EISOK(t->id)) {
+                        result = seg_root_add(&mod->seg, root->addr, &gsb.cap, &t->id);
+                        if (LIKELY(result == 0)) {
                                 if (TRANSACTIONS && tx != NULL) {
                                         struct t2_txrec      txr[2 * M_NR + 1];
                                         struct t2_tx_updates u = { .txr = txr };
@@ -2111,11 +2112,12 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
                                 t->root = root->addr;
                                 dirty(&groot, true);
                                 dirty(&gsb, true);
-                        } else {
-                                result = t->id;
                         }
                         unlock(mod->seg.sb, WRITE);
                         unlock(root, WRITE);
+                        if (UNLIKELY(result != 0)) { /* The allocation was not logged: nor is its undoing. */
+                                dealloc(root);
+                        }
                         put(root);
                         if (result == 0) {
                                 t2_tx_close(mod, tx); /* TODO: Should be the same transaction. */
@@ -6258,15 +6260,20 @@ static void seg_root_mod(struct seg *s, uint32_t id, taddr_t root, struct cap *c
         cap->ext[HDR].end   = offsetof(struct sb, root[id + 1]);
 }
 
-static uint32_t seg_root_add(struct seg *s, taddr_t root, struct cap *cap) {
+static int seg_root_add(struct seg *s, taddr_t root, struct cap *cap, uint32_t *id) { /* Not through uint32_t: EISOK(). */
         struct sb *sb = seg_sb(s->sb);
-        for (uint32_t i = 0; i < ARRAY_SIZE(sb->root); ++i) {
+        for (uint32_t i = SB_TREE_ID + 1; i < ARRAY_SIZE(sb->root); ++i) {
                 if (sb->root[i] == 0) {
                         seg_root_mod(s, i, root, cap);
-                        return i;
+                        *id = i;
+                        return 0;
                 }
         }
         return ERROR(-ENOSPC);
+}
+
+static bool seg_root_valid(uint32_t id) {
+        return id != SB_TREE_ID && id < ARRAY_SIZE(((struct sb *)NULL)->root);
 }
 
 static taddr_t seg_root_get(struct seg *s, uint32_t id) {
