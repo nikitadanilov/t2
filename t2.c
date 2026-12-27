@@ -2229,10 +2229,7 @@ static int lock(struct node *n, enum lock_mode mode) {
                 ;
         } else if (mode == WRITE) {
                 NOFAIL(pthread_rwlock_wrlock(&n->lock));
-                node_seq_increase_begin(n);
-                CINC(wlock);
-                node_state_print(n, 'L');
-                if (n->flags&PAGING) { /* COW. */
+                if (n->flags&PAGING) { /* COW. Before the sequence is made odd: a failed allocation leaves it even. */
                         int32_t size = taddr_ssize(n->addr);
                         void *area = mem_alloc_align(size, size);
                         if (LIKELY(area != NULL)) {
@@ -2243,10 +2240,12 @@ static int lock(struct node *n, enum lock_mode mode) {
                                 node_state_print(n, 'K');
                         } else {
                                 NOFAIL(pthread_rwlock_unlock(&n->lock));
-                                CDEC(wlock);
-                                result = ERROR(-ENOMEM);
+                                return ERROR(-ENOMEM);
                         }
                 }
+                node_seq_increase_begin(n);
+                CINC(wlock);
+                node_state_print(n, 'L');
         } else if (mode == READ) {
                 NOFAIL(pthread_rwlock_rdlock(&n->lock));
                 CINC(rlock);
