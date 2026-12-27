@@ -11696,7 +11696,35 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
         return result;
 }
 
+/*
+ * wal_init() reopens existing log files without O_DIRECT: recovery reads and cleans them with small, unaligned
+ * buffers. Before the first snapshot, switch them, or fall back to buffered io, which syncs: with en->directio set,
+ * a completed write counts as synced.
+ */
+static void wal_directio_enable(struct wal_te *en) {
+        bool ok = true;
+        if (!en->directio) {
+                return;
+        }
+        for (int i = 0; ok && i < (1 << en->log_shift); ++i) {
+                int flags = fcntl(en->fd[i], F_GETFL);
+                ok = flags >= 0 && ((flags & O_DIRECT) != 0 || fcntl(en->fd[i], F_SETFL, flags | O_DIRECT) == 0) &&
+                        (fcntl(en->fd[i], F_GETFL) & O_DIRECT) != 0;
+        }
+        if (UNLIKELY(!ok)) { /* All buffered: an O_DIRECT descriptor needs the aligned io of the direct protocol. */
+                LOG(en->mod, "Cannot set O_DIRECT on the log (%i): buffered io.", errno);
+                for (int i = 0; i < (1 << en->log_shift); ++i) {
+                        int flags = fcntl(en->fd[i], F_GETFL);
+                        if (flags >= 0) {
+                                (void)fcntl(en->fd[i], F_SETFL, flags & ~O_DIRECT);
+                        }
+                }
+                en->directio = false;
+        }
+}
+
 static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end) {
+        wal_directio_enable(en);
         wal_lock(en);
         en->replaying = false;
         en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
