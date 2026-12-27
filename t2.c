@@ -521,9 +521,14 @@ struct cache {
         bool                                   md_shutdown;
 };
 
+struct ioc_data {
+        int32_t size;
+        uint8_t bytes[];
+};
+
 struct ioc {
-        taddr_t  addr;
-        void    *data;
+        taddr_t          addr;
+        struct ioc_data *data;
 };
 
 struct ioc_aligned {
@@ -5922,14 +5927,14 @@ static int iocache_put(struct iocache *ioc, struct node *n) {
                         ZSTD_compress(area, maxsize, n->data, nsize, ioc->level);
                 CINC(ioc_put);
                 if (LIKELY(!ZSTD_isError(size))) {
-                        void *data = mem_alloc(size + 4);
+                        struct ioc_data *data = mem_alloc(offsetof(struct ioc_data, bytes) + size);
                         if (LIKELY(data != NULL)) {
                                 struct ioc           want = { .addr = n->addr, .data = data };
                                 _Atomic(struct ioc) *slot = &ioc->entry[ht_hash(n->addr) & MASK(ioc->shift)].ioc;
                                 struct ioc           have;
-                                memcpy(data + 4, area, size);
+                                memcpy(data->bytes, area, size);
                                 iocache_area_put(area);
-                                *(int32_t *)data = (int32_t)size;
+                                data->size = (int32_t)size;
                                 have = atomic_load(slot);
                                 while (UNLIKELY(!atomic_compare_exchange_weak(slot, &have, want))) {
                                         ; /* No-ABA here. */
@@ -5957,12 +5962,23 @@ static int iocache_put(struct iocache *ioc, struct node *n) {
 
 static int iocache_get(struct iocache *ioc, struct node *n) {
         if (IOCACHE && LIKELY(ioc->shift > 0)) {
-                struct ioc have = atomic_load(&ioc->entry[ht_hash(n->addr) & MASK(ioc->shift)].ioc);
-                if (have.addr == n->addr) {
+                _Atomic(struct ioc) *slot  = &ioc->entry[ht_hash(n->addr) & MASK(ioc->shift)].ioc;
+                struct ioc           have  = atomic_load(slot);
+                struct ioc           empty = {};
+                /* Take the entry out while decompressing it: iocache_put() frees the entry it replaces. */
+                if (have.addr == n->addr && atomic_compare_exchange_strong(slot, &have, empty)) {
                         int    nsize = taddr_ssize(n->addr);
                         size_t size  = LIKELY(iocache_ctx.decomp != NULL) ?
-                                ZSTD_decompressDCtx(iocache_ctx.decomp, n->data, nsize, have.data + 4, *(int32_t *)have.data) :
-                                ZSTD_decompress(n->data, nsize, have.data + 4, *(int32_t *)have.data);
+                                ZSTD_decompressDCtx(iocache_ctx.decomp, n->data, nsize, have.data->bytes, have.data->size) :
+                                ZSTD_decompress(n->data, nsize, have.data->bytes, have.data->size);
+                        /*
+                         * Restore it, unless it is corrupt or the slot has been refilled. A newer image of n->addr
+                         * cannot appear meanwhile: n is not loaded yet, and a write-back of an earlier incarnation
+                         * of n->addr completes before that is evicted.
+                         */
+                        if (UNLIKELY(ZSTD_isError(size)) || !atomic_compare_exchange_strong(slot, &empty, have)) {
+                                mem_free(have.data);
+                        }
                         CINC(ioc_hit);
                         if (LIKELY(!ZSTD_isError(size))) {
                                 ASSERT((int32_t)size == nsize);
