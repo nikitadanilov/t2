@@ -268,7 +268,7 @@ struct t2_cursor {
         struct t2_tree      *tree;
         struct t2_cursor_op *op;
         int32_t              maxlen;
-        void                *cached[T2_CURSOR_CACHED];
+        void                *cached[T2_CURSOR_CACHED]; /* Zero before t2_cursor_init(), see t2_cursor_fini(). */
 };
 
 enum t2_node_type_flags {

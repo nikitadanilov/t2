@@ -4666,6 +4666,7 @@ int t2_insert(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx) {
 
 int t2_cursor_init(struct t2_cursor *c, struct t2_buf *key) {
         ASSERT(thread_registered);
+        ASSERT(IS0(&c->cached)); /* The caller zeroes the cursor; t2_cursor_fini() clears it for reuse. */
         ASSERT(buf_len(key) <= buf_len(&c->curkey));
         ASSERT(buf_len(&c->scr) == buf_len(&c->curkey));
         ASSERT(c->dir == T2_LESS || c->dir == T2_MORE);
