@@ -12252,11 +12252,9 @@ SASSERT((long)FREE0 >= (long)SB_SIZE + ((long)SB_LL_SIZE << LL_NODE_SHIFT));
 static const char file_fmt[] = "%s.%03x";
 
 static void file_kill_check(struct file_storage *fs) {
-        mutex_lock(&fs->lock);
-        if (UNLIKELY(fs->kill_switch)) {
+        if (UNLIKELY(fs->kill_switch)) { /* Racy on purpose: io racing with file_kill() may or may not get through. */
                 wait_forever();
         }
-        mutex_unlock(&fs->lock);
 }
 
 static void file_kill(struct file_storage *fs) {
