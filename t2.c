@@ -11175,12 +11175,28 @@ static int wal_page(struct wal_te *en) {
         return 0;
 }
 
+/*
+ * Promotes only the boundaries captured before the lock is dropped: the live ones can have moved past what this
+ * snapshot covers. Called under the WAL lock.
+ */
 static void wal_snapshot(struct wal_te *en) {
         int   rc1;
         int   rc2;
-        lsn_t start      = en->start;
-        lsn_t max_synced = en->max_synced;
-        int   idx        = en->snapshot_hand++ & MASK(en->log_shift);
+        lsn_t start;
+        lsn_t start_written;
+        lsn_t start_synced;
+        lsn_t max_synced;
+        lsn_t max_written;
+        int   idx;
+        while (UNLIKELY(en->snapshotting)) { /* en->snapbuf is shared: wal_quiesce() calls this directly. */
+                wal_cond_wait(en, &en->logwait);
+        }
+        start         = en->start;
+        start_written = en->start_written;
+        start_synced  = en->start_synced;
+        max_synced    = en->max_synced;
+        max_written   = en->max_written;
+        idx           = en->snapshot_hand++ & MASK(en->log_shift);
         en->snapshotting = true;
         wal_unlock(en);
         en->snapbuf->data.start = start;
@@ -11191,18 +11207,22 @@ static void wal_snapshot(struct wal_te *en) {
         rc2 = en->directio ? 0 : fd_sync(en->fd[idx]);
         if (LIKELY(rc1 == en->snapbuf_size && rc2 == 0)) {
                 wal_lock(en);
-                en->start_written = max_64(en->start_written, start);
-                en->max_persistent = en->max_synced;
-                en->max_synced = en->max_written;
-                en->start_persistent = en->start_synced;
-                en->start_synced = en->start_written;
-                wal_broadcast(en);
+                en->start_written    = max_64(en->start_written,    start);
+                en->max_persistent   = max_64(en->max_persistent,   max_synced);
+                en->start_persistent = max_64(en->start_persistent, start_synced);
+                if (en->directio) { /* What is written is synced. */
+                        en->max_synced   = max_64(en->max_synced,   max_written);
+                        en->start_synced = max_64(en->start_synced, max_64(start_written, start));
+                } else { /* Only this snapshot's file is synced: the log buffers are synced by wal_log_sync(). */
+                        en->start_synced = max_64(en->start_synced, start);
+                }
         } else {
                 LOG(en->mod, "Snapshot failure %s: %i/%i/%i.", en->logname, rc1, rc2, errno);
                 wal_print(&en->base);
                 wal_lock(en);
         }
         en->snapshotting = false;
+        wal_broadcast(en);
 }
 
 static bool wal_progress(struct wal_te *en, uint32_t allowed, int max, uint32_t flags) {
