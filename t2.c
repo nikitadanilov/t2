@@ -10389,6 +10389,7 @@ struct wal_te {
         struct t2_te                           base;
         alignas(MAX_CACHELINE) pthread_mutex_t curlock;
         alignas(MAX_CACHELINE) lsn_t           reserved;
+        int32_t                                open_waiting; /* Under ->curlock: wal_open() calls waiting for space. */
         struct wal_buf                        *cur;
         alignas(MAX_CACHELINE) pthread_mutex_t lock;
         alignas(MAX_CACHELINE) lsn_t           lsn;
@@ -11931,11 +11932,13 @@ static int wal_open(struct t2_te *engine, struct t2_tx *trax) {
                 wal_lock(en);
                 mutex_lock(&en->curlock);
                 while (wal_log_free(en) < wal_log_need(en) + delta) {
+                        ++en->open_waiting; /* With the failed check under ->curlock: see wal_done(). */
                         mutex_unlock(&en->curlock);
                         if (!wal_progress(en, LOG_WRITE|LOG_SYNC|PAGE_WRITE|PAGE_SYNC|BUF_CLOSE, INT_MAX, 0)) {
                                 wal_cond_wait(en, &en->logwait);
                         }
                         mutex_lock(&en->curlock);
+                        --en->open_waiting;
                 }
                 en->reserved += delta;
                 mutex_unlock(&en->curlock);
@@ -11956,7 +11959,18 @@ static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
         struct wal_te *en = COF(engine, struct wal_te, base);
         struct wal_tx *tx = COF(trax, struct wal_tx, base);
         if (tx->reserved > 0) {
-                WITH_LOCK(en->reserved -= tx->reserved, &en->curlock);
+                bool waiting;
+                mutex_lock(&en->curlock);
+                en->reserved -= tx->reserved;
+                waiting = en->open_waiting > 0;
+                mutex_unlock(&en->curlock);
+                /*
+                 * Either the waiter's check, under ->curlock, sees the release, or the release sees the waiter, which
+                 * holds the WAL lock until it waits. ->curlock is dropped first: the WAL lock is taken before it.
+                 */
+                if (UNLIKELY(waiting)) {
+                        WITH_LOCK_VOID(NOFAIL(pthread_cond_broadcast(&en->logwait)), &en->lock);
+                }
         }
         ll_tx_release(en->mod, &tx->ll);
         mem_free(tx);
