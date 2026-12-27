@@ -470,6 +470,7 @@ struct pageout_req {
                 struct pageout_req *next;
                 void               *data;
                 lsn_t               lsn;
+                struct ioc_data    *packed; /* See iocache_pack(). */
         };
         struct rcu_head             rcu;
 };
@@ -1399,7 +1400,9 @@ static int insert(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx);
 static int delete(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx);
 static int iocache_init(struct iocache *ioc, int32_t shift);
 static void iocache_fini(struct iocache *ioc);
-static int iocache_put(struct iocache *ioc, struct node *n);
+static struct ioc_data *iocache_pack(struct iocache *ioc, taddr_t addr, const void *src);
+static void iocache_publish(struct iocache *ioc, taddr_t addr, struct ioc_data *data);
+static void iocache_del(struct iocache *ioc, taddr_t addr);
 static int iocache_get(struct iocache *ioc, struct node *n);
 static void iocache_thread_init(void);
 static void iocache_thread_fini(void);
@@ -5089,6 +5092,8 @@ static void pageout_done(struct pageout_ctx *ctx, struct pageout_req *req, int32
                 cds_list_del_init(&n->free);
                 --ctx->used;
                 ++ctx->avail;
+                iocache_publish(&ctx->mod->ioc, n->addr, req->packed);
+                req->packed = NULL;
                 node_lock(n);
                 ASSERT(n->flags & DIRTY);
                 ASSERT(!!(n->flags & PAGING) == (n->data == req->data));
@@ -5115,6 +5120,11 @@ static void pageout_done(struct pageout_ctx *ctx, struct pageout_req *req, int32
                 node_unlock(n);
                 put(n);
         } else {
+                if (EISOK(req->packed)) {
+                        mem_free(req->packed);
+                }
+                req->packed = NULL;
+                iocache_del(&ctx->mod->ioc, n->addr);
                 LOG(n->mod, "Pageout failure: %"PRIx64": %i.", req->node->addr, nob);
         }
         ASSERT(pageout_ctx_invariant(ctx));
@@ -5189,6 +5199,11 @@ static int pageout(struct node *n, struct pageout_ctx *ctx) {
         --ctx->avail;
         result = SCALL(mod, write, n->addr, 1, &vec, ctx->ctx, req);
         NMOD(n, page_queue, ctx->used);
+        /*
+         * After the submission, to overlap with the write, and before the completion, which only this thread reaps.
+         * req->data is stable: PAGING makes writers COW.
+         */
+        req->packed = result >= 0 ? iocache_pack(&mod->ioc, n->addr, req->data) : NULL;
         if (UNLIKELY(result > 0)) { /* Sync IO. */
                 pageout_complete_req(ctx, req, taddr_ssize(n->addr));
                 result = 0;
@@ -5200,7 +5215,6 @@ static int pageout(struct node *n, struct pageout_ctx *ctx) {
                 cds_list_del_init(&n->free);
         }
         ASSERT(pageout_ctx_invariant(ctx));
-        iocache_put(&mod->ioc, n); /* TODO: Race with COW or concurrent update. */
         return result;
 }
 
@@ -5912,51 +5926,69 @@ static void iocache_area_put(void *area) {
         }
 }
 
-static int iocache_put(struct iocache *ioc, struct node *n) {
+static struct ioc_data *iocache_pack(struct iocache *ioc, taddr_t addr, const void *src) { /* NULL: no iocache. */
         if (IOCACHE && LIKELY(ioc->shift > 0)) {
-                int    shift   = taddr_sshift(n->addr);
-                int    nsize   = taddr_ssize(n->addr);
+                int    shift   = taddr_sshift(addr);
+                int    nsize   = taddr_ssize(addr);
                 size_t maxsize = ioc->bound[shift];
                 void  *area    = iocache_area(maxsize);
                 size_t size;
                 if (UNLIKELY(area == NULL)) {
-                        return ERROR(-ENOMEM);
+                        return EPTR(-ENOMEM);
                 }
                 size = LIKELY(iocache_ctx.comp != NULL) ?
-                        ZSTD_compressCCtx(iocache_ctx.comp, area, maxsize, n->data, nsize, ioc->level) :
-                        ZSTD_compress(area, maxsize, n->data, nsize, ioc->level);
+                        ZSTD_compressCCtx(iocache_ctx.comp, area, maxsize, src, nsize, ioc->level) :
+                        ZSTD_compress(area, maxsize, src, nsize, ioc->level);
                 CINC(ioc_put);
                 if (LIKELY(!ZSTD_isError(size))) {
                         struct ioc_data *data = mem_alloc(offsetof(struct ioc_data, bytes) + size);
                         if (LIKELY(data != NULL)) {
-                                struct ioc           want = { .addr = n->addr, .data = data };
-                                _Atomic(struct ioc) *slot = &ioc->entry[ht_hash(n->addr) & MASK(ioc->shift)].ioc;
-                                struct ioc           have;
                                 memcpy(data->bytes, area, size);
-                                iocache_area_put(area);
                                 data->size = (int32_t)size;
-                                have = atomic_load(slot);
-                                while (UNLIKELY(!atomic_compare_exchange_weak(slot, &have, want))) {
-                                        ; /* No-ABA here. */
-                                }
-                                if (have.addr != 0) {
-                                        if (have.addr != n->addr) {
-                                                CINC(ioc_conflict);
-                                        }
-                                        mem_free(have.data);
-                                }
                                 CMOD(ioc_ratio, (size << 10) >> shift);
-                                return 0;
                         } else {
-                                iocache_area_put(area);
-                                return ERROR(-ENOMEM);
+                                data = EPTR(-ENOMEM);
                         }
+                        iocache_area_put(area);
+                        return data;
                 } else {
                         iocache_area_put(area);
-                        return ERROR_INFO(-EINVAL, "ZSTD_compress() fails with %s (%lu)", ZSTD_getErrorName(size), (long unsigned)size);
+                        return EPTR(ERROR_INFO(-EINVAL, "ZSTD_compress() fails with %s (%lu)", ZSTD_getErrorName(size), (long unsigned)size));
                 }
         } else {
-                return 0;
+                return NULL;
+        }
+}
+
+static void iocache_del(struct iocache *ioc, taddr_t addr) {
+        if (IOCACHE && LIKELY(ioc->shift > 0)) {
+                _Atomic(struct ioc) *slot = &ioc->entry[ht_hash(addr) & MASK(ioc->shift)].ioc;
+                struct ioc           have = atomic_load(slot);
+                while (have.addr == addr) {
+                        if (atomic_compare_exchange_weak(slot, &have, (struct ioc){})) {
+                                mem_free(have.data);
+                                break;
+                        }
+                }
+        }
+}
+
+static void iocache_publish(struct iocache *ioc, taddr_t addr, struct ioc_data *data) { /* Takes data over. */
+        if (UNLIKELY(EISERR(data))) {
+                iocache_del(ioc, addr); /* Otherwise the node, once clean, can be evicted and re-read stale. */
+        } else if (data != NULL) {
+                struct ioc           want = { .addr = addr, .data = data };
+                _Atomic(struct ioc) *slot = &ioc->entry[ht_hash(addr) & MASK(ioc->shift)].ioc;
+                struct ioc           have = atomic_load(slot);
+                while (UNLIKELY(!atomic_compare_exchange_weak(slot, &have, want))) {
+                        ; /* No-ABA here. */
+                }
+                if (have.addr != 0) {
+                        if (have.addr != addr) {
+                                CINC(ioc_conflict);
+                        }
+                        mem_free(have.data); /* iocache_get() takes the entry out of the slot before using it. */
+                }
         }
 }
 
@@ -5965,7 +5997,7 @@ static int iocache_get(struct iocache *ioc, struct node *n) {
                 _Atomic(struct ioc) *slot  = &ioc->entry[ht_hash(n->addr) & MASK(ioc->shift)].ioc;
                 struct ioc           have  = atomic_load(slot);
                 struct ioc           empty = {};
-                /* Take the entry out while decompressing it: iocache_put() frees the entry it replaces. */
+                /* Take the entry out while decompressing it: iocache_publish() frees the entry it replaces. */
                 if (have.addr == n->addr && atomic_compare_exchange_strong(slot, &have, empty)) {
                         int    nsize = taddr_ssize(n->addr);
                         size_t size  = LIKELY(iocache_ctx.decomp != NULL) ?
