@@ -2140,17 +2140,22 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
 struct t2_tree *t2_tree_open(struct t2_tree_type *ttype, uint32_t id) {
         ASSERT(thread_registered);
         eclear();
-        struct t2_tree *t = mem_alloc(sizeof *t);
-        if (t != NULL) {
-                t->ttype = ttype;
-                t->id    = id;
-                t->root  = seg_root_get(&ttype->mod->seg, id);
-                if (t->root == 0) {
+        if (UNLIKELY(!seg_root_valid(id))) {
+                return EPTR(-EINVAL);
+        } else {
+                taddr_t         root = seg_root_get(&ttype->mod->seg, id);
+                struct t2_tree *t;
+                if (UNLIKELY(root == 0)) {
                         return EPTR(-ENOENT);
                 }
+                t = mem_alloc(sizeof *t);
+                if (UNLIKELY(t == NULL)) {
+                        return EPTR(-ENOMEM);
+                }
+                t->ttype = ttype;
+                t->id    = id;
+                t->root  = root;
                 return t;
-        } else {
-                return EPTR(-ENOMEM);
         }
 }
 
