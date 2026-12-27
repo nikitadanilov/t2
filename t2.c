@@ -4159,6 +4159,7 @@ static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid
         struct t2_cursor *c   = (void *)p->rec->vcb;
         enum dir          d   = (enum dir)c->dir;
         struct node      *sib = neighbour(p, p->used, d, NONE, true);
+        bool              end = false;
         SLOT_DEFINE(s, n);
         if (EISERR(sib)) {
                 return false;
@@ -4182,9 +4183,10 @@ static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid
                         NCALL(sib, get_nolock(&s));
                 } else {
                         *result = 0;
+                        end     = true; /* As next_complete(): no record, so the cursor key stays. */
                 }
         }
-        if (*result >= 0 && s.node == (*result > 0 ? sib : n)) {
+        if (*result >= 0 && !end && s.node == (*result > 0 ? sib : n)) {
                 int32_t keylen = buf_len(s.rec.key);
                 if (LIKELY(keylen <= c->maxlen)) {
                         c->curkey.len = keylen;
