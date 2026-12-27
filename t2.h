@@ -109,14 +109,27 @@ struct t2_ll_accum {
         void   *data;
 };
 
+enum t2_ll_step {
+        T2_LL_DONE,
+        T2_LL_CONTINUE
+};
+
+/*
+ * A logical log record is executed by steps. A step calls ->strategy() (if not NULL, otherwise the step is the last),
+ * which can update the payload in place, but not its length, then ->exec(), which must make at most one tree
+ * operation. Atomically with this operation, the updated payload is stored (T2_LL_CONTINUE) or the record is removed
+ * (T2_LL_DONE). ->strategy() runs without locks: decisions based on the trees must be re-checked by ->exec(), unless
+ * only the executor modifies them. ->prep() must leave room in the payload for any state that ->strategy() keeps.
+ */
 struct t2_ll_user {
-        int16_t     id;
-        const char *name;
-        int32_t   (*merge)(struct t2_ll_accum *src, const struct t2_buf *payload);
-        void      (*prep )(struct t2_ll_accum *src,       struct t2_buf *payload);
-        void      (*clean)(struct t2_ll_accum *dst);
-        void      (*fini) (struct t2_ll_accum *dst);
-        int       (*exec) (struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload);
+        int16_t           id;
+        const char       *name;
+        int32_t         (*merge)   (struct t2_ll_accum *src, const struct t2_buf *payload); /* Payload growth, bytes. */
+        void            (*prep )   (struct t2_ll_accum *src,       struct t2_buf *payload);
+        void            (*clean)   (struct t2_ll_accum *dst);
+        void            (*fini)    (struct t2_ll_accum *dst);
+        int             (*exec)    (struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload, void *cookie);
+        enum t2_ll_step (*strategy)(struct t2 *mod, struct t2_buf *payload, void **cookie);
 };
 
 struct t2_tx { /* Transaction. */

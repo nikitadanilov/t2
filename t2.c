@@ -2247,6 +2247,13 @@ static void unlock(struct node *n, enum lock_mode mode) {
         }
 }
 
+static void lock_nofail(struct node *n) {
+        while (UNLIKELY(lock(n, WRITE) != 0)) { /* A cow could not allocate: retry. */
+                struct timespec pause = { .tv_nsec = BILLION / 1000 };
+                nanosleep(&pause, NULL);
+        }
+}
+
 #define RADIX_SKIP ((uintptr_t)1) /* Tag in n->radix: skip the next radixmap_update(), see unlock_unsafe(). */
 #define HEADS_SKIP ((uintptr_t)1) /* Tag in n->heads: skip the next heads_update(), see unlock_unsafe(). */
 
@@ -6264,25 +6271,8 @@ static int ll_scan(struct t2 *mod) {
         return 0;
 }
 
-static int ll_rec_get(struct t2 *mod, struct node *n, int64_t idx,
-                       struct ll_rec *rec, uint8_t *data, struct t2_txrec *txr, int32_t *nob);
+static int ll_rec_exec(struct t2 *mod, struct t2_tx *tx, struct node *head, int64_t idx);
 static lsn_t ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t dirty);
-
-static int ll_rec_process(struct t2 *mod, struct t2_tx *tx, struct ll_rec *rec,
-                          struct t2_txrec *txr, int32_t nob, uint8_t *dat) {
-        struct ll *ll   = &mod->ll;
-        int16_t    user = rec->user;
-        int        result;
-        if (IS_IN(user, ll->user) && ll->user[user] != NULL) {
-                wal_tx_attach(mod, tx, nob, txr, 1);
-                struct t2_buf payload = { .len = rec->size - SOF(*rec), .addr = dat };
-                result = ll->user[user]->exec(mod, tx, &payload);
-        } else {
-                LOG("Loglog: malformed record: %i", user);
-                result = -EIO;
-        }
-        return result;
-}
 
 static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
         struct t2    *mod = arg;
@@ -6308,29 +6298,15 @@ static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
                         break;
                 }
                 mutex_unlock(&ll->lock);
-                int  result = 0;
-                bool done   = false;
-                while (!done && result == 0) {
-                        struct ll_rec   rec = {};
-                        struct t2_txrec txr = {};
-                        int32_t         nob = 0;
-                        uint8_t         dat[T2_LL_REC_MAX];
-                        result = t2_tx_open(mod, tx);
-                        if (result == 0) {
-                                lock(head, WRITE);
-                                CDEC(wlock); /* Held across ->exec(), outside of the tree locking. */
-                                h    = ll_header(head); /* Under the lock: a cow moves the data. */
-                                done = h->head == h->tail;
-                                if (!done) {
-                                        result = ll_rec_get(mod, head, ll->head, &rec, dat, &txr, &nob) ?:
-                                                 ll_rec_process(mod, tx, &rec, &txr, nob, dat);
-                                }
-                                CINC(wlock);
-                                unlock(head, WRITE);
-                                t2_tx_close(mod, tx);
+                int result = 0;
+                while (result == 0) {
+                        h = ll_header(head); /* Afresh, without a lock: only this thread's lock() moves the data. */
+                        if (h->head == h->tail) {
+                                break;
                         }
+                        result = ll_rec_exec(mod, tx, head, ll->head);
                 }
-                if (result != 0) {
+                if (result < 0) {
                         LOG("Loglog: failure %i.", result);
                 }
                 mutex_lock(&ll->lock);
@@ -6338,9 +6314,9 @@ static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
                         ll->head++;
                         NOFAIL(pthread_cond_broadcast(&ll->progress));
                         err = 0;
-                } else {
+                } else if (result < 0) {
                         err++;
-                }
+                } /* Otherwise, stopped between the steps of a record: ll->shutdown ends the loop. */
         }
         mutex_unlock(&ll->lock);
         t2_tx_done(mod, tx);
@@ -6837,13 +6813,6 @@ static int ll_stream_get(struct ll_stream *s, struct ll_rec *rec, uint8_t *data)
         return result;
 }
 
-static void ll_lock(struct node *n) {
-        while (UNLIKELY(lock(n, WRITE) != 0)) { /* A cow could not allocate: retry. */
-                struct timespec pause = { .tv_nsec = BILLION / 1000 };
-                nanosleep(&pause, NULL);
-        }
-}
-
 /*
  * Writes the buffer's records into [lb->tail, lb->tail + lb->nodes). The nodes are dirtied with dirty, or, if it is 0,
  * with the current lsn: the buffer's lsn is older than the lsn-s the shepherds have seen (see sh_min()) and would let
@@ -6859,7 +6828,7 @@ static lsn_t ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t dirty) {
                 return dirty;
         }
         for (int64_t i = tail; i < tail + nodes; i++) {
-                ll_lock(ll_at(ll, i));
+                lock_nofail(ll_at(ll, i));
         }
         if (dirty == 0) { /* After the locks: not below the lsn-s of the nodes' earlier changes. */
                 dirty = TXCALL(mod->te, lsn(mod->te));
@@ -6889,25 +6858,54 @@ static lsn_t ll_buf_write(struct t2 *mod, struct t2_ll_buf *lb, lsn_t dirty) {
         return dirty;
 }
 
-static int ll_rec_get(struct t2 *mod, struct node *n, int64_t idx,
-                      struct ll_rec *rec, uint8_t *data, struct t2_txrec *txr, int32_t *nob) {
-        struct ll_header *h   = ll_header(n);
-        struct ll_stream  s   = {};
-        struct ext        ext;
-        int               result;
-        ASSERT(h->head < h->tail);
-        ll_stream_attach(&s, n, idx); /* The caller holds n locked. */
-        /*
-         * Even if this peeks into the next node, there is no need to
-         * lock it, because we are not going to modify it.
-         */
-        result = ll_stream_get(&s, rec, data);
-        if (result != 0) {
-                ll_stream_leave(&s);
-                return result;
+struct ll_piece { /* A part of a payload, within one node. */
+        int64_t idx;
+        int32_t off;
+        int32_t len;
+};
+
+/*
+ * Reads the first record of the node n at idx, without a lock: only ll_worker() modifies the nodes in [head, tail),
+ * and only its own lock() moves the data (a cow). Returns where the payload is (at most 2 pieces, see T2_LL_REC_MAX)
+ * and where the record ends.
+ */
+static int ll_rec_read(struct node *n, int64_t idx, struct ll_rec *rec, uint8_t *data,
+                       struct ll_piece piece[2], int *nr, int64_t *end_idx, int32_t *end_off) {
+        struct ll_stream s = {};
+        int              result;
+        ll_stream_attach(&s, n, idx);
+        result = ll_stream_read(&s, SOF(*rec), (void *)rec);
+        if (result == 0) {
+                int32_t len = rec->size - SOF(*rec);
+                if (0 <= len && len <= T2_LL_REC_MAX) {
+                        int64_t pidx = s.idx;
+                        int32_t off  = s.offset;
+                        *nr = 0;
+                        for (int32_t done = 0; done < len; pidx++, off = SOF(struct ll_header)) {
+                                if (off == nsize(n)) { /* The header ends with the node. */
+                                        continue;
+                                }
+                                ASSERT(*nr < 2);
+                                piece[*nr] = (struct ll_piece) { .idx = pidx, .off = off, .len = min_32(len - done, nsize(n) - off) };
+                                done += piece[(*nr)++].len;
+                        }
+                        result   = ll_stream_read(&s, len, data);
+                        *end_idx = s.idx;
+                        *end_off = s.offset;
+                } else {
+                        result = ERROR(-EIO);
+                }
         }
-        if (s.idx == idx && s.offset < h->tail) {
-                h->head = s.offset;
+        ll_stream_leave(&s);
+        return result;
+}
+
+static void ll_rec_remove(struct node *n, int64_t idx, int64_t end_idx, int32_t end_off,
+                          struct t2_txrec *txr, int32_t *nob) { /* Removes the first record of n, which is locked. */
+        struct ll_header *h = ll_header(n);
+        struct ext        ext;
+        if (end_idx == idx && end_off < h->tail) {
+                h->head = end_off;
                 ext.start = offsetof(struct ll_header, head);
                 ext.end   = ext.start + SOF(h->head);
         } else { /* Node processed. */
@@ -6917,8 +6915,95 @@ static int ll_rec_get(struct t2 *mod, struct node *n, int64_t idx,
                 ext = cap.ext[HDR];
         }
         txr_set(txr, 0, n, ext.start, ext.end - ext.start, n->data + ext.start, nob);
-        ll_stream_leave(&s);
-        return result;
+}
+
+static void ll_payload_put(struct ll *ll, struct ll_piece *piece, int nr, const uint8_t *data) { /* Nodes are locked. */
+        for (int i = 0; i < nr; data += piece[i++].len) {
+                memcpy(ll_at(ll, piece[i].idx)->data + piece[i].off, data, piece[i].len);
+        }
+}
+
+/*
+ * Executes the first record of the head node, by steps (see t2_ll_user). Returns 0 when the record is removed, +1
+ * if stopped between the steps (the state is persistent), or an error.
+ */
+static int ll_rec_exec(struct t2 *mod, struct t2_tx *tx, struct node *head, int64_t idx) {
+        struct ll         *ll = &mod->ll;
+        struct ll_rec      rec;
+        uint8_t            dat[T2_LL_REC_MAX];
+        uint8_t            old[T2_LL_REC_MAX];
+        struct ll_piece    piece[2];
+        int                nr;
+        int64_t            end_idx;
+        int32_t            end_off;
+        struct t2_ll_user *user;
+        int32_t            len;
+        int                result = ll_rec_read(head, idx, &rec, dat, piece, &nr, &end_idx, &end_off);
+        if (result != 0) {
+                return result;
+        }
+        if (!IS_IN(rec.user, ll->user) || ll->user[rec.user] == NULL) {
+                LOG("Loglog: malformed record: %i", rec.user);
+                return -EIO;
+        }
+        user = ll->user[rec.user];
+        len  = rec.size - SOF(rec);
+        while (true) {
+                struct t2_buf    payload = { .len = len, .addr = dat };
+                struct t2_txrec  txr[2]  = {};
+                int32_t          nob     = 0;
+                struct node     *locked[2];
+                int              nlocked = 0;
+                struct ll_header saved;
+                enum t2_ll_step  step;
+                void            *cookie = NULL;
+                if (UNLIKELY(READ_ONCE(ll->shutdown))) {
+                        return +1;
+                }
+                memcpy(old, dat, len);
+                result = t2_tx_open(mod, tx);
+                if (result != 0) {
+                        return result;
+                }
+                step = user->strategy != NULL ? user->strategy(mod, &payload, &cookie) : T2_LL_DONE;
+                ASSERT(payload.len == len && payload.addr == dat);
+                locked[nlocked++] = head;
+                if (step == T2_LL_CONTINUE && nr > 0 && piece[nr - 1].idx != idx) {
+                        locked[nlocked++] = ll_at(ll, piece[nr - 1].idx);
+                }
+                for (int i = 0; i < nlocked; i++) {
+                        lock_nofail(locked[i]);
+                        CDEC(wlock); /* Held across ->exec(), outside of the tree locking. */
+                }
+                if (step == T2_LL_CONTINUE) {
+                        ll_payload_put(ll, piece, nr, dat);
+                        for (int i = 0; i < nr; i++) {
+                                struct node *n = ll_at(ll, piece[i].idx);
+                                txr_set(txr, i, n, piece[i].off, piece[i].len, n->data + piece[i].off, &nob);
+                        }
+                        wal_tx_attach(mod, tx, nob, txr, nr);
+                } else {
+                        saved = *ll_header(head);
+                        ll_rec_remove(head, idx, end_idx, end_off, txr, &nob);
+                        wal_tx_attach(mod, tx, nob, txr, 1);
+                }
+                result = user->exec(mod, tx, &payload, cookie);
+                if (UNLIKELY(result != 0)) {
+                        if (step == T2_LL_CONTINUE) {
+                                ll_payload_put(ll, piece, nr, old);
+                        } else {
+                                *ll_header(head) = saved;
+                        }
+                }
+                for (int i = nlocked - 1; i >= 0; i--) {
+                        CINC(wlock);
+                        unlock(locked[i], WRITE);
+                }
+                t2_tx_close(mod, tx);
+                if (result != 0 || step == T2_LL_DONE) {
+                        return result;
+                }
+        }
 }
 
 static int32_t ll_space(const struct t2_ll_tx *ltx, int *nr) {
@@ -16025,6 +16110,7 @@ static void sb_ut() {
 }
 
 struct utll_op {
+        int8_t  step;
         int64_t delta;
 };
 
@@ -16037,7 +16123,7 @@ static int32_t utll_merge(struct t2_ll_accum *src, const struct t2_buf *payload)
         struct utll_op *op = payload->addr;
         ASSERT(payload->len == SOF(*op));
         if (UNLIKELY(src->data == NULL)) {
-                delta     = 1;
+                delta     = SOF(*op);
                 src->data = mem_alloc(SOF(*op));
                 ASSERT(src->data != NULL); /* TODO: Handle allocation failure. */
         }
@@ -16063,32 +16149,126 @@ static void utll_fini(struct t2_ll_accum *dst) {
 
 static struct t2_tree *utll_tree = NULL;
 
-struct utll_key {
-        uint64_t prefix;
-        uint64_t seq;
-};
+static uint64_t utll_key = 0x1122334455667788;
+static int64_t  utll_sum  = 0; /* Of the inserted deltas, see ll_ut(). */
+static int64_t  utll_last = 0; /* The last inserted delta. */
 
-enum { UTLL_PREFIX = 0x1122334455667788 };
+static enum t2_ll_step utll_strategy(struct t2 *mod, struct t2_buf *payload, void **cookie) {
+        struct utll_op *op = payload->addr;
+        ASSERT(SOF(*op) == payload->len);
+        return op->step++ == 0 ? T2_LL_CONTINUE : T2_LL_DONE;
+}
 
-static uint64_t utll_seq = 0;
-
-static int utll_exec(struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload) {
+static int utll_exec(struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload, void *cookie) {
         struct utll_op *op = payload->addr;
         ASSERT(payload->len == SOF(*op));
-        struct utll_key key = { .prefix = UTLL_PREFIX, .seq = utll_seq++ }, scratch = {};
-        int result = t2_insert_ptr(utll_tree, &key, &scratch, SOF(key), &op->delta, SOF(op->delta), tx);
+        int result;
+        uint64_t scr;
+        ASSERT(op->step == 1 || op->step == 2);
+        if (op->step == 1) {
+                result = t2_delete_ptr(utll_tree, &utll_key, &scr, SOF(utll_key), tx);
+                if (result == -ENOENT) {
+                        result = 0;
+                }
+        } else {
+                result = t2_insert_ptr(utll_tree, &utll_key, &scr, SOF(utll_key), &op->delta, SOF(op->delta), tx);
+                utll_sum += op->delta;
+                utll_last = op->delta;
+        }
         ASSERT(result == 0);
         return 0;
 }
 
 static struct t2_ll_user utll = {
-        .id    = 1,
-        .name  = "utll",
-        .merge = &utll_merge,
-        .prep  = &utll_prep,
-        .clean = &utll_clean,
-        .fini  = &utll_fini,
-        .exec  = &utll_exec
+        .id       = 1,
+        .name     = "utll",
+        .merge    = &utll_merge,
+        .prep     = &utll_prep,
+        .clean    = &utll_clean,
+        .fini     = &utll_fini,
+        .strategy = &utll_strategy,
+        .exec     = &utll_exec
+};
+
+/* A state machine: a record makes UTSM_STEPS insertions, one per step. */
+struct utsm_op {
+        int64_t value;
+        int32_t id;   /* State: assigned by the first step. */
+        int32_t step; /* State. */
+};
+
+enum { UTSM_STEPS = 5 };
+enum { UTSM_PREFIX = 0x5566778899aabbcc };
+
+static int32_t utsm_id = 0;
+
+static struct utsm_op *utsm_op(struct t2_ll_accum *src) {
+        return src->data;
+}
+
+static int32_t utsm_merge(struct t2_ll_accum *src, const struct t2_buf *payload) { /* Combines, as an allocator would. */
+        int32_t delta = 0;
+        struct utsm_op *op = payload->addr;
+        ASSERT(payload->len == SOF(*op));
+        if (UNLIKELY(src->data == NULL)) {
+                delta     = SOF(*op);
+                src->data = mem_alloc(SOF(*op));
+                ASSERT(src->data != NULL); /* TODO: Handle allocation failure. */
+        }
+        src->nr = 1;
+        utsm_op(src)->value += op->value;
+        return delta;
+}
+
+static void utsm_prep(struct t2_ll_accum *src, struct t2_buf *payload) {
+        ASSERT(src->nr == 1);
+        utsm_op(src)->id   = 0; /* Room for the state. */
+        utsm_op(src)->step = 0;
+        payload->addr = src->data;
+        payload->len  = SOF(struct utsm_op);
+}
+
+static void utsm_clean(struct t2_ll_accum *dst) {
+        utsm_op(dst)->value = 0;
+        dst->nr = 0;
+}
+
+static void utsm_fini(struct t2_ll_accum *dst) {
+        mem_free(dst->data);
+}
+
+static enum t2_ll_step utsm_strategy(struct t2 *mod, struct t2_buf *payload, void **cookie) {
+        struct utsm_op *op = payload->addr;
+        ASSERT(payload->len == SOF(*op) && 0 <= op->step && op->step < UTSM_STEPS);
+        if (op->step == 0) {
+                op->id = utsm_id++;
+        }
+        return ++op->step < UTSM_STEPS ? T2_LL_CONTINUE : T2_LL_DONE;
+}
+
+struct utsm_key {
+        uint64_t prefix;
+        int32_t  id;
+        int32_t  step;
+};
+
+static int utsm_exec(struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload, void *cookie) { /* One tree operation per step. */
+        struct utsm_op  *op  = payload->addr;
+        struct utsm_key  key = { .prefix = UTSM_PREFIX, .id = op->id, .step = op->step }, scratch = {};
+        int result = t2_insert_ptr(utll_tree, &key, &scratch, SOF(key), &op->value, SOF(op->value), tx);
+        ASSERT(result == 0);
+        return 0;
+}
+
+static struct t2_ll_user utsm = {
+        .id       = 2,
+        .name     = "utsm",
+        .merge    = &utsm_merge,
+        .prep     = &utsm_prep,
+        .clean    = &utsm_clean,
+        .fini     = &utsm_fini,
+        .exec     = &utsm_exec,
+        .strategy = &utsm_strategy
 };
 
 enum { UTLLS_NR = 256, UTLLS_NODES = 64 };
@@ -16182,7 +16362,7 @@ static void ll_stream_ut() {
         utlls_nr = 0;
         /* Nothing is parked and the tail is never advanced, so neither ll_writer() nor ll_worker() touches the nodes. */
         for (int64_t i = first; i < first + UTLLS_NODES; i++) { /* As ll_buf_write() does. */
-                ll_lock(ll_at(ll, i));
+                lock_nofail(ll_at(ll, i));
         }
         NOFAIL(ll_stream_init(&s, ll, first, lsn));
         utest("put");
@@ -16209,7 +16389,7 @@ static void ll_stream_ut() {
         ll_stream_leave(&r);
         utest("header+open");
         for (int64_t i = first; i <= s.idx; i++) {
-                NOFAIL(ll_stream_open(&r, ll, i)); /* As ll_rec_get() does: at the first record begun in the node. */
+                NOFAIL(ll_stream_open(&r, ll, i)); /* As ll_rec_read() does: at the first record begun in the node. */
                 struct ll_header *h     = ll_header(r.cur);
                 int32_t           head  = SOF(*h);
                 int32_t           tail  = SOF(*h);
@@ -16271,15 +16451,21 @@ static void ll_ut() {
         ASSERT(EISOK(utll_tree));
         t2_tx_close(mod, tx);
         ll_user_register(mod, &utll);
-        utll_seq = 0;
+        ll_user_register(mod, &utsm);
+        utll_sum  = 0;
+        utll_last = 0;
+        utsm_id   = 0;
         utest("put");
         for (int32_t i = 0; i < 1000; i++) {
                 int32_t scratch;
                 result = t2_tx_open(mod, tx);
                 ASSERT(result == 0);
                 struct utll_op op  = { .delta = i * i };
+                struct utsm_op sm  = { .value = i };
                 struct t2_buf  rec = BUF_VAL(op);
+                struct t2_buf  smr = BUF_VAL(sm);
                 t2_ll_add(mod, tx, utll.id, &rec);
+                t2_ll_add(mod, tx, utsm.id, &smr);
                 NOFAIL(t2_ll_reserve(mod, tx, 1));
                 int result = t2_insert_ptr(t, &i, &scratch, SOF(i), &i, SOF(i), tx);
                 ASSERT(result == 0);
@@ -16294,19 +16480,28 @@ static void ll_ut() {
         }
         mutex_unlock(&ll->lock);
         utest("check");
+        uint64_t key = utll_key;
+        uint64_t scr;
+        int64_t  val;
+        result = t2_lookup_ptr(utll_tree, &key, &scr, SOF(key), &val, SOF(val));
+        ASSERT(result == 0 && val == utll_last); /* Each record resets the key to its delta. */
+        ASSERT(utll_sum == 999ll * 1000 * 1999 / 6); /* All records reached the insertion: sum of i * i. */
         int64_t sum = 0;
-        for (uint64_t k = 0; k < utll_seq; k++) { /* utll_merge() sums a log buffer's deltas into one record. */
-                struct utll_key key = { .prefix = UTLL_PREFIX, .seq = k }, scratch;
-                int64_t         val;
-                result = t2_lookup_ptr(utll_tree, &key, &scratch, SOF(key), &val, SOF(val));
-                ASSERT(result == 0);
-                sum += val;
+        for (int32_t id = 0; id < utsm_id; id++) { /* Each record made all its steps, the last with the final state. */
+                for (int32_t step = 1; step <= UTSM_STEPS; step++) {
+                        struct utsm_key key = { .prefix = UTSM_PREFIX, .id = id, .step = step }, scratch;
+                        int64_t         val;
+                        result = t2_lookup_ptr(utll_tree, &key, &scratch, SOF(key), &val, SOF(val));
+                        ASSERT(result == 0);
+                        sum += step == UTSM_STEPS ? val : 0;
+                }
         }
-        ASSERT(utll_seq > 0 && sum == 999ll * 1000 * 1999 / 6); /* Sum of i * i. */
+        ASSERT(utsm_id > 0 && sum == 999ll * 1000 / 2); /* Sum of i. */
         utest("fini");
         t2_tx_done(mod, tx);
         t2_tree_close(utll_tree);
         t2_tree_close(t);
+        ll_user_degister(mod, &utsm);
         ll_user_degister(mod, &utll);
         t2_fini(mod);
         utestdone();
