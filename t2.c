@@ -1372,6 +1372,7 @@ static bool wal_throttle(const struct t2_te *engine, struct t2_node *n);
 static bool wal_stop    (struct t2_te *engine, struct t2_node *n);
 static void wal_clean   (struct t2_te *engine, struct t2_node **nodes, int nr);
 static void wal_maxpaged(struct t2_te *engine, lsn_t min);
+static lsn_t wal_floor(struct t2_te *engine);
 static void wal_print   (struct t2_te *engine);
 static void wal_pulse   (struct t2 *mod);
 static void wal_compression_set(struct t2_te *engine, int level);
@@ -5477,7 +5478,8 @@ static struct node *sh_min(struct shepherd *sh) {
          * To maintain monotonic sh->min, take the minimum across the
          * canines that can punt cows to this one (see pageout_done()).
          */
-        lsn_t min = FOLD(i, m, ARRAY_SIZE(sh->par), MAX_LSN, min_64(m, *sh->par[i]));
+        lsn_t min   = FOLD(i, m, ARRAY_SIZE(sh->par), MAX_LSN, min_64(m, *sh->par[i]));
+        lsn_t floor = cds_list_empty(&q->tail) && TRANSACTIONS ? TXCALL(mod->te, floor(mod->te)) : 0; /* Before the queue is checked. */
         if (sh->queue.unordered) {
                 /* This must go after par[] calculation to win races with cows. */
                 WITH_LOCK_VOID(queue_steal(q), &q->lock);
@@ -5498,8 +5500,12 @@ static struct node *sh_min(struct shepherd *sh) {
                 }
         }
         ASSERT(min >= sh->min || min == MAX_LSN);
-        if (TRANSACTIONS && !sh->note && mod->te != NULL && min > sh->min && min != MAX_LSN) {
+        if (min == MAX_LSN) { /* Nothing to write: do not hold the log. */
+                min = floor;
+        }
+        if (TRANSACTIONS && !sh->note && mod->te != NULL && min > sh->min) {
                 sh->min = min;
+                atomic_thread_fence(memory_order_seq_cst); /* Of concurrent updaters, the last must see all minima. */
                 TXCALL(mod->te, maxpaged(mod->te, sh_total_min(&mod->cache)));
         }
         return n;
@@ -11465,6 +11471,7 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         en->base.wait_for = &wal_wait_for;
         en->base.stop     = &wal_stop;
         en->base.maxpaged = &wal_maxpaged;
+        en->base.floor    = &wal_floor;
         en->base.clean    = &wal_clean;
         en->base.wait     = &wal_wait;
         en->base.done     = &wal_done;
@@ -12110,6 +12117,17 @@ static bool wal_stop(struct t2_te *engine, struct t2_node *nn) {
 }
 
 static void wal_clean(struct t2_te *engine, struct t2_node **nodes, int nr) {
+}
+
+/*
+ * Nodes that are not queued for write-back yet will have at least this lsn. wal_diff() queues nodes before it unpins the
+ * group, so all nodes of a persistent group are queued. ll_dirty() queues nodes before the group leaves ll_floor(), which
+ * must be called last: a group is parked before it is written.
+ */
+static lsn_t wal_floor(struct t2_te *engine) {
+        struct wal_te *en  = COF(engine, struct wal_te, base);
+        lsn_t          max = __atomic_load_n(&en->max_persistent, __ATOMIC_ACQUIRE);
+        return max != 0 ? min_64(max, ll_floor(en->mod)) : 0; /* 0: the log is not started, en->mod can be not set. */
 }
 
 static void wal_maxpaged(struct t2_te *te, lsn_t min) {

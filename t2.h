@@ -158,6 +158,7 @@ struct t2_te { /* Transaction engine. */
         bool          (*throttle)(const struct t2_te *te, struct t2_node *n);
         bool          (*stop)    (struct t2_te *te, struct t2_node *n);
         void          (*maxpaged)(struct t2_te *te, lsn_t max);
+        lsn_t         (*floor)   (struct t2_te *te); /* No node to be queued for write-back has a smaller lsn. */
         void          (*clean)   (struct t2_te *te, struct t2_node **nodes, int nr);
         void          (*print)   (struct t2_te *te);
         int           (*ll_reserve)(struct t2_te *te, struct t2_tx *tx, int32_t nodes);
