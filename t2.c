@@ -1519,6 +1519,14 @@ static bool next_stage(struct t2 *mod, bool success, enum t2_initialisation_stag
 })
 
 enum {
+        STEAL = 1 << 0, /* Undo needed. */
+        FORCE = 1 << 1, /* Redo not needed. */
+        MAKE  = 1 << 2, /* Delete existing log. */
+        KEEP  = 1 << 3, /* Do not truncate the log on finalisation. */
+        FILL  = 1 << 4  /* Pre-fill the journal. */
+};
+
+enum {
         DEFAULT_CSHIFT                  =         22,
         DEFAULT_MIN_RADIX_LEVEL         =          2,
         DEFAULT_SHEPHERD_SHIFT          =          3,
@@ -1608,7 +1616,9 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         if (param->wal_directio && !HAS_O_DIRECT) {
                                 CONFLICT(flags, "O_DIRECT requested, but not supported.");
                         }
-                        te = wal_prep(param->wal_logname, param->wal_nr_bufs, param->wal_buf_size, param->wal_flags, param->wal_workers,
+                        /* A new storage needs a new log. mkfs uses transactions, so the log is started early, see wal_init(). */
+                        te = wal_prep(param->wal_logname, param->wal_nr_bufs, param->wal_buf_size,
+                                      param->wal_flags | (TRANSACTIONS && param->conf.make ? MAKE : 0), param->wal_workers,
                                       ilog2(param->wal_log_nr), param->wal_log_sleep, BILLION * param->wal_age_limit, BILLION * param->wal_sync_age, param->wal_sync_nob, param->wal_log_size, param->wal_reserve_quantum,
                                       param->wal_threshold_paged, param->wal_threshold_page, param->wal_threshold_log_syncd, param->wal_threshold_log_sync, param->wal_ready_lo, param->wal_directio, param->wal_crc);
                         if (EISERR(te)) {
@@ -10405,14 +10415,6 @@ struct wal_buf {
         int64_t                                lltail; /* Where ll_buf_end() placed them. */
 };
 
-enum {
-        STEAL = 1 << 0, /* Undo needed. */
-        FORCE = 1 << 1, /* Redo not needed. */
-        MAKE  = 1 << 2, /* Delete existing log. */
-        KEEP  = 1 << 3, /* Do not truncate the log on finalisation. */
-        FILL  = 1 << 4  /* Pre-fill the journal. */
-};
-
 struct wal_prec { /* The boundaries recorded in buffer lsn, see wal_log_sync(). */
         lsn_t lsn;
         lsn_t start;
@@ -15780,6 +15782,16 @@ static void wal_open_ut() {
                 wal_ut_empty(mod);
                 t2_fini(mod);
         }
+        utest("public-make");
+        mod = t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
+                                                             .ttypes = ttypes, .ntypes = ntypes, .make = true },
+                                                   .te_type = "wal", .wal_logname = logname, .wal_nr_bufs = 4, .wal_workers = 2,
+                                                   .wal_log_nr = 1, .wal_buf_size = BUF_SIZE });
+        ASSERT(EISOK(mod));
+        t2_fini(mod);
+        ASSERT(!wal_ut_log_exists());
+        mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        t2_fini(mod);
         utest("no-groups");
         for (int i = 0; i < 2; ++i) {
                 struct t2_tx   *tx;
