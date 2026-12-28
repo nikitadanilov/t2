@@ -19,19 +19,18 @@ Build
 
 The script installs dependencies lazily by default: core t2 dependencies are
 always installed, backend dependencies are installed only when a backend is
-requested with `-B`, and `card` is installed only with `-c`.
+requested with `-B`, and `card` is installed only with `-c`. Dependencies can be
+installed on Ubuntu and on macos (with Homebrew). On other systems install them
+manually and use `-x`, see below.
 
-To build a debug version (this is the default, when no options are given):
+To build a debug version, with assertions and counters and without optimisation
+(this is the default, when no options are given):
 
     $ ./build -d
 
 To build an optimised version:
 
     $ ./build -f
-
-To enable a backend (repeat `-B` for multiple backends):
-
-    $ ./build -d -B bftree -B rocksdb
 
 To skip dependency installation (fast build):
 
@@ -40,10 +39,55 @@ To skip dependency installation (fast build):
 All these commands produce:
 
 - `libt2.a`, `libt2.so` (`libt2.dylib` on Darwin): the library;
+- `libt2-dl.so` (Linux only): a version of the shared library for `dlopen()`, see
+  [Installation](#installation);
 - `t2.pc`, `t2Config.cmake`, `t2ConfigVersion.cmake`: pkg-config and CMake
   package files;
 - `ut`: a unit-test binary;
 - `bn`: a benchmarking executable (and `t2.o`, the build of t2 that it uses).
+
+Other options:
+
+- `-u`: run all unit tests after the build;
+- `-b`: run a short benchmark after the build;
+- `-g`: build with coverage (gcov), run all unit tests and report coverage in
+  `coverage/`;
+- `-R`: report coverage from the existing data and exit;
+- `-A`: build with the address sanitiser;
+- `-D SYM`: define a preprocessor symbol;
+- `-o OPTION`: set one of `debug`, `nodebug`, `counters`, `nocounters`, `opt`,
+  `noopt` and `profile` separately. `-d` is `debug counters noopt profile`, `-f`
+  is `nodebug nocounters opt`.
+
+Warning: `-u`, `-b` and `-g` delete and re-create the `pages` and `log`
+directories, and delete `testdb`, in the current directory.
+
+The compilers are taken from `CC` and `CXX` (`cc` and `c++` by default). `CFLAGS`
+and `LDFLAGS` are added to the flags that the script uses.
+
+Backends
+--------
+
+`bn` can run the same workloads against other key-value stores: `bftree`,
+`rocksdb`, `lmdb` and `map` (C++ `std::map`). To enable a backend (repeat `-B` for
+multiple backends):
+
+    $ ./build -d -B bftree -B rocksdb
+
+For the experimental `bftree` backend, the build script clones
+`https://github.com/microsoft/bf-tree.git` into `bf-tree-src` (or updates the
+existing clone), builds the local `bftree-bn-adapter` crate against that source
+and copies the resulting shared library (`libbftree_bn.so` or
+`libbftree_bn.dylib`) into the repository root. This needs `cargo`, which the
+script does not install. If the adapter build fails, `bn` is still built and an
+existing adapter library is kept.
+
+At runtime `bn -k bftree` loads the adapter dynamically. On Linux it is found next
+to `bn`. To use an adapter from another place, set `BFTREE_BN_LIB` to its path. On
+Darwin this is always necessary, because `bn` looks for `libbftree_bn.so` by
+default:
+
+    $ BFTREE_BN_LIB=./libbftree_bn.dylib ./bn -k bftree ...
 
 Installation
 ------------
@@ -58,8 +102,12 @@ the directory is not writable:
     $DESTDIR$PREFIX/include/t2.h
     $DESTDIR$PREFIX/lib/libt2.a
     $DESTDIR$PREFIX/lib/libt2.so.1.0, libt2.so.1, libt2.so
+    $DESTDIR$PREFIX/lib/libt2-dl.so.1.0, libt2-dl.so.1, libt2-dl.so
     $DESTDIR$PREFIX/lib/pkgconfig/t2.pc
     $DESTDIR$PREFIX/lib/cmake/t2/t2Config.cmake, t2ConfigVersion.cmake
+
+On Darwin the shared library is `libt2.1.0.dylib`, `libt2.1.dylib`,
+`libt2.dylib`, and there is no `libt2-dl`.
 
 The library is compiled with `-march=native`: it runs only on processors that
 support the instructions of the build machine.
@@ -73,22 +121,14 @@ With CMake:
     find_package(t2 1.0 REQUIRED)
     target_link_libraries(app t2::t2)        # Or t2::t2_static.
 
+On Linux, link applications with `libt2.so`, but load `libt2-dl.so` with
+`dlopen()`. `libt2.so` uses the faster initial-exec model of thread-local storage,
+and `dlopen()` of such a library can fail with "cannot allocate memory in static
+TLS block".
+
 Unless `t2_conf.storage` is set, `t2_init_with()` keeps trees in files named
 by `t2_param.file_storage_path` (`./pages/p` by default), with suffixes
 `.000`, `.001`, etc.
-
-To enable the experimental `bf-tree` benchmark backend in `bn`, build with:
-
-    $ ./build -d -B
-
-The build script will clone `https://github.com/microsoft/bf-tree.git`, build
-the local `bftree-bn-adapter` crate against that source via `cargo`, and copy
-the resulting shared library (`libbftree_bn.so` or `libbftree_bn.dylib`) into
-the repository root. If adapter build fails, `bn` is still built and you can
-point to an externally-built adapter by setting `BFTREE_BN_LIB`.
-
-At runtime `bn -k bftree` dynamically loads this shared library (or the path
-from `BFTREE_BN_LIB`).
 
 Benchmarks
 ----------
