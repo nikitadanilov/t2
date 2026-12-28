@@ -2555,15 +2555,20 @@ static struct node *alloc(struct t2_tree *t, int8_t level, struct cap *cap) {
 }
 
 static void free_callback(struct rcu_head *head) {
-        struct node *n = COF(head, struct node, rcu);
+        struct node     *n    = COF(head, struct node, rcu);
+        pthread_mutex_t *lock = ht_lock(&n->mod->ht, ht_bucket(&n->mod->ht, n->addr));
+        mutex_lock(lock);
+        n->rcu.func = NULL; /* If the node is still referenced, the last put_locked() frees it. */
         if (n->ref == 0) {
                 nfini(n);
         }
+        mutex_unlock(lock);
 }
 
 static void put_final(struct node *n) {
         n->flags |= HEARD_BANSHEE;
         ht_delete(n);
+        n->hash.prev = NULL; /* Unlinked, see put_locked(). */
         node_state_print(n, 'P');
         call_rcu_memb(&n->rcu, &free_callback);
 }
@@ -2573,7 +2578,15 @@ static void put_locked(struct node *n) {
         node_state_print(n, 'p');
         ref_del(n);
         if (--n->ref == 0) {
-                if (n->flags & NOCACHE) {
+                if (UNLIKELY(n->hash.prev == NULL)) {
+                        /*
+                         * A lockless reader pinned the node while it was being evicted. Unlinking it again would drop
+                         * from the table the node that has since taken its place in the chain.
+                         */
+                        if (n->rcu.func == NULL) {
+                                call_rcu_memb(&n->rcu, &free_callback);
+                        }
+                } else if (n->flags & NOCACHE) {
                         put_final(n);
                 }
         }
