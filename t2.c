@@ -12015,6 +12015,7 @@ static int wal_open(struct t2_te *engine, struct t2_tx *trax) {
 static void wal_close(struct t2_te *engine, struct t2_tx *trax) {
         struct wal_tx *tx = COF(trax, struct wal_tx, base);
         SET0(&tx->attach);
+        SET0(&tx->ll.user); /* Records of a change that was not posted, e.g., of a duplicate insert. */
 }
 
 static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
@@ -16963,6 +16964,22 @@ static void ll_ut() {
                 NOFAIL(t2_ll_reserve(mod, tx, 1));
                 int result = t2_insert_ptr(t, &i, &scratch, SOF(i), &i, SOF(i), tx);
                 ASSERT(result == 0);
+                t2_tx_close(mod, tx);
+        }
+        utest("not-posted");
+        for (int32_t i = 0; i < 2; i++) { /* A duplicate, then an unrelated change in the same transaction object. */
+                int32_t        key = i == 0 ? 0 : 1000;
+                int32_t        scratch;
+                struct utsm_op sm  = { .value = 1000000 }; /* Would change the sum below. */
+                struct t2_buf  smr = BUF_VAL(sm);
+                result = t2_tx_open(mod, tx);
+                ASSERT(result == 0);
+                if (i == 0) {
+                        t2_ll_add(mod, tx, utsm.id, &smr);
+                        NOFAIL(t2_ll_reserve(mod, tx, 1));
+                }
+                result = t2_insert_ptr(t, &key, &scratch, SOF(key), &key, SOF(key), tx);
+                ASSERT(result == (i == 0 ? -EEXIST : 0));
                 t2_tx_close(mod, tx);
         }
         utest("execute");
