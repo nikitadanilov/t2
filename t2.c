@@ -984,7 +984,6 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t wal_write_sync;
         int64_t wal_page_sync;
         int64_t wal_cur_aged;
-        int64_t wal_cur_aged_skip;
         int64_t wal_snapshot;
         int64_t wal_get_ready;
         int64_t wal_get_wait;
@@ -7596,7 +7595,6 @@ static void counters_print(uint64_t flags) {
                 counter_var_print1(&GVAL(wal_write_nob), "wal.write_nob:");
                 counter_var_print1(&GVAL(wal_write_rate), "wal.write_rate:");
                 printf("wal.cur_aged:        %10"PRId64"\n", GVAL(wal_cur_aged));
-                printf("wal.cur_aged_skip:   %10"PRId64"\n", GVAL(wal_cur_aged_skip));
                 printf("wal.snapshot:        %10"PRId64"\n", GVAL(wal_snapshot));
                 printf("wal.sync_log_skip:   %10"PRId64"\n", GVAL(wal_sync_log_skip));
                 printf("wal.get_ready:       %10"PRId64"\n", GVAL(wal_get_ready));
@@ -10508,7 +10506,11 @@ static lsn_t wal_log_free(const struct wal_te *en) {
 }
 
 static lsn_t wal_log_need(const struct wal_te *en) {
-        return en->reserved + en->full_nr + 1; /* +1 for en->cur. */
+        /*
+         * Starting a group consumes a reservation, and closing it moves it from ->cur to ->full. Hence, a group can be
+         * closed at any time. One more is spared for wal_quiesce().
+         */
+        return en->reserved + en->full_nr + (en->cur != NULL) + !en->quiesce;
 }
 
 static bool wal_invariant(const struct wal_te *en) {
@@ -11299,13 +11301,9 @@ static bool wal_progress(struct wal_te *en, uint32_t allowed, int max, uint32_t 
         }
         if (done < max && allowed&BUF_CLOSE && UNLIKELY(en->cur != NULL && READ_ONCE(en->mod->tick) - en->cur_age > en->age_limit &&
                                                         en->cur->off > SOF(struct wal_header))) {
-                if (LIKELY(wal_log_free(en) > wal_log_need(en))) {
-                        wal_buf_end(en);
-                        CINC(wal_cur_aged);
-                        ++done;
-                } else {
-                        CINC(wal_cur_aged_skip);
-                }
+                wal_buf_end(en);
+                CINC(wal_cur_aged);
+                ++done;
         }
         cache_sync(en->mod);
         counters_fold();
@@ -15778,6 +15776,43 @@ static void wal_ut_empty(struct t2 *mod) { /* Pretend that everything logged is 
         wal_unlock(en);
 }
 
+/* Few groups, one reserved at a time: the log is always almost full. */
+static void wal_ut_small_log() {
+        enum { NR = 10, LOG = 8, TX = LOG + 1 };
+        struct t2_te   *te = wal_prep(logname, NR_BUFS, BUF_SIZE, FLAGS|MAKE, WAL_WORKERS, 0, 0.001, BILLION / 1000, BILLION / 1000,
+                                      1, LOG, 1, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD, WAL_THRESHOLD_LOG_SYNC,
+                                      WAL_READY_LO, WAL_DIRECTIO, WAL_CRC);
+        ASSERT(EISOK(te));
+        struct t2      *mod = T2_INIT(ut_storage, te, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        struct t2_tx   *tx[TX];
+        struct t2_tree *t;
+        tx[0] = t2_tx_make(mod);
+        t = WITH_TX(mod, tx[0], t2_tree_create(&ttype, tx[0]));
+        ASSERT(EISOK(t));
+        for (int64_t i = 0; i < NR; ++i) { /* The same leaf: other write-back queues stay empty. */
+                int64_t key = 1;
+                int64_t scr;
+                int     result = WITH_TX(mod, tx[0], (i & 1) == 0 ? t2_insert_ptr(t, &key, &scr, SOF(key), &i, SOF(i), tx[0]) :
+                                                                    t2_delete_ptr(t, &key, &scr, SOF(key), tx[0]));
+                ASSERT(result == 0);
+                int nr = 1;
+                do { /* Reserve the rest. */
+                        ASSERT(nr < TX);
+                        tx[nr] = t2_tx_make(mod);
+                        result = t2_tx_open(mod, tx[nr]);
+                } while (++nr, result == 0);
+                ASSERT(result == -EAGAIN);
+                t2_tx_wait(mod, tx[0], true);
+                for (int j = 1; j < nr; ++j) {
+                        t2_tx_close(mod, tx[j]);
+                        t2_tx_done(mod, tx[j]); /* Release the reservation. */
+                }
+        }
+        t2_tx_done(mod, tx[0]);
+        t2_tree_close(t);
+        t2_fini(mod);
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -15810,6 +15845,8 @@ static void wal_open_ut() {
         ASSERT(!wal_ut_log_exists());
         mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t2_fini(mod);
+        utest("small-log");
+        wal_ut_small_log();
         utest("no-groups");
         for (int i = 0; i < 2; ++i) {
                 struct t2_tx   *tx;
