@@ -674,7 +674,7 @@ struct t2 {
 
 SASSERT(MAX_TREE_HEIGHT <= 255); /* Level is 8 bit. */
 
-struct t2_tree {
+struct t2_tree { /* Only one per tree. */
         struct t2_tree_type *ttype;
         taddr_t              root;
         uint32_t             id;
