@@ -11736,13 +11736,35 @@ static void wal_directio_enable(struct wal_te *en) {
         }
 }
 
-static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end) {
-        wal_directio_enable(en);
+struct rbuf;
+static int wal_recovery_clean(struct wal_te *en, struct rbuf *index, int nr, lsn_t end);
+
+static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end, struct rbuf *index, int nr) {
         wal_lock(en);
         en->replaying = false;
         en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
         WRITE_ONCE(en->lsn, end);
         en->start_persistent = en->start = en->start_synced = en->start_written = en->max_paged = start;
+        if (index != NULL) {
+                /*
+                 * A group after the end can be the only evidence of the end. Record the interval before zeroing such
+                 * groups, or a crash would make the next recovery stop earlier. The files are not in O_DIRECT mode yet.
+                 */
+                bool directio = en->directio;
+                int  result;
+                en->directio = false;
+                wal_snapshot(en);
+                en->directio = directio;
+                wal_unlock(en);
+                result = wal_recovery_clean(en, index, nr, end);
+                if (result != 0) {
+                        return ERROR(result);
+                }
+                wal_lock(en);
+        }
+        wal_unlock(en);
+        wal_directio_enable(en);
+        wal_lock(en);
         wal_snapshot(en);
         wal_snapshot(en);
         en->recovered = true;
@@ -11924,7 +11946,7 @@ static int wal_recover_log(struct wal_te *en) {
                 buf_nr += (st.st_size + en->buf_size - 1) >> en->buf_size_shift;
         }
         if (buf_nr == 0 || (en->flags & MAKE)) {
-                return wal_recovery_done(en, 1, 1);
+                return wal_recovery_done(en, 1, 1, NULL, 0);
         }
         index = mem_alloc(sizeof index[0] * buf_nr);
         if (index != NULL) {
@@ -11932,7 +11954,7 @@ static int wal_recover_log(struct wal_te *en) {
                 buf_nr0 = buf_nr;
                 result = wal_index_build(en, &buf_nr, index, size, &last);
                 if (result == 0 && buf_nr == 0) { /* The files have no groups. */
-                        result = wal_recovery_done(en, 1, 1);
+                        result = wal_recovery_done(en, 1, 1, NULL, 0);
                 } else if (result == 0) {
                         void *buf0 = mem_alloc(en->buf_size);
                         void *buf1 = mem_alloc(en->buf_size);
@@ -11948,10 +11970,7 @@ static int wal_recover_log(struct wal_te *en) {
                                 wal_unlock(en);
                                 result = wal_index_replay(en, buf_nr, index, last.start, last.end, buf0, buf1) ?:
                                          cache_load(en->mod) ?:
-                                         wal_recovery_clean(en, index, buf_nr, last.end);
-                                if (result == 0) {
-                                        result = wal_recovery_done(en, last.start, last.end);
-                                }
+                                         wal_recovery_done(en, last.start, last.end, index, buf_nr);
                         } else {
                                 result = ERROR(-ENOMEM);
                         }
