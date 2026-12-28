@@ -11372,7 +11372,7 @@ static void wal_fini(struct t2_te *engine) {
                 if (en->fd[i] >= 0) {
                         close(en->fd[i]);
                 }
-                if (!(en->flags & KEEP)) {
+                if (!(en->flags & KEEP) && en->recovered) { /* Otherwise, the log is still the only copy of the changes. */
                         WITH_LOGNAME(en, i, unlink);
                 }
         }
@@ -15719,6 +15719,31 @@ static struct t2_te *wprep(int32_t flags) {
         return engine;
 }
 
+static bool wal_ut_log_exists(void) {
+        char name[256];
+        snprintf(name, sizeof name, "%s.%04x", logname, 0);
+        return access(name, F_OK) == 0;
+}
+
+/* Opens and closes with different states of the log. */
+static void wal_open_ut() {
+        struct t2_te *te;
+        struct t2    *mod;
+        if (!usuite("wal-open"))
+                return;
+        utest("failed-open");
+        mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        t2_fini(mod);
+        ASSERT(wal_ut_log_exists());
+        te = wprep(FLAGS);
+        mod = t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .te = te, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
+                                                             .ttypes = (struct t2_tree_type *[]) { NULL }, /* Refused. */
+                                                             .ntypes = (struct t2_node_type *[]) { NULL } } });
+        ASSERT(EISERR(mod));
+        ASSERT(wal_ut_log_exists());
+        utestdone();
+}
+
 static void wal_ut() {
         struct t2 *mod;
         struct t2_tx *tx;
@@ -16466,6 +16491,9 @@ static void delete_pattern_ut() {
 static void wal_ut() {
 }
 
+static void wal_open_ut() {
+}
+
 static void ut_with_tx(void (*ut)(struct t2 *, struct t2_tx *), const char *label) {
 }
 
@@ -17039,6 +17067,7 @@ static void ut() {
         open_ut();
         sb_ut();
         wal_ut();
+        wal_open_ut();
         stress_ut_tx();
         delete_ut_tx();
         gdelete_ut_tx();
