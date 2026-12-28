@@ -6807,6 +6807,9 @@ static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool make) {
         ll->nodes = mem_alloc(ll_nr(ll) * sizeof ll->nodes[0]);
         ll->wait  = mem_alloc(ll_nr(ll) * sizeof ll->wait[0]);
         if (ll->nodes != NULL && ll->wait != NULL) {
+                struct freelist *free = &mod->cache.pool.free[LL_NODE_SHIFT - TADDR_MIN_SHIFT];
+                /* The ring is referenced until ll_fini(): do not take it from the cache, which can be smaller. */
+                WITH_LOCK_VOID(free->avail += ll_nr(ll), &free->lock);
                 result = make ? ll_mkfs(mod) : 0;
                 for (int32_t i = 0; result == 0 && i < ll_nr(ll); i++) {
                         struct node *n = ll_get(mod, ll, i);
@@ -15865,6 +15868,11 @@ static void wal_open_ut() {
         ASSERT(!wal_ut_log_exists());
         mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t2_fini(mod);
+        utest("small-cache");
+        for (int shift = 8; shift < 12; ++shift) {
+                mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, shift, ttypes, ntypes);
+                t2_fini(mod);
+        }
         utest("small-log");
         wal_ut_small_log();
         utest("no-groups");
