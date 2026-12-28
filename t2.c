@@ -954,6 +954,7 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t delete_prefix;
         int64_t hint_hit;
         int64_t hint_miss;
+        int64_t hint_stale;
         int64_t heads_hit;
         int64_t heads_miss;
         int64_t traverse_iter;
@@ -4335,12 +4336,14 @@ static int traverse_complete(struct path *p, int result) {
 /*
  * Hints map a child position in an internal node to the child's struct node, bypassing the hash table.
  *
- * A hint is never trusted: it is used only if the node it points to has the address read from the parent and has not
- * heard the banshee. This is safe because struct node memory is type-stable (nodes are recycled through the pool and
- * freed only by pool_clean()), so a stale hint still points to some struct node. A node seen live under rcu cannot be
- * recycled before rcu_unlock(). A node seen in the middle of recycling has NULL ntype (see free_get()), which sends
- * traverse() to get(). Hints are stored without locks or sequence increments, because they do not change the meaning
- * of the node. Arrays are indexed by position modulo their size, so collisions merely miss.
+ * A hint is never trusted: it is used only if the node it points to has the address read from the parent, has not
+ * heard the banshee and is loaded. This is safe because struct node memory is type-stable (nodes are recycled through
+ * the pool and freed only by pool_clean()), so a stale hint still points to some struct node. A node seen live under rcu
+ * cannot be recycled before rcu_unlock(), but the node can be recycled for another address, and even loaded, between the
+ * checks. Hence, the address is checked again after the node is seen live and loaded: free_get() clears ntype before
+ * flags, and ntype is set after the new address. A node without ntype is a miss: it can still have the old address.
+ * Hints are stored without locks or sequence increments, because they do not change the meaning of the node. Arrays are
+ * indexed by position modulo their size, so collisions merely miss.
  */
 enum { HINT_SHIFT = 4 }; /* One hint per 16 bytes of node: more than the fan-out. */
 
@@ -4377,10 +4380,16 @@ static struct node *hint_peek(struct path *p, struct t2 *mod) {
                         if (LIKELY(n != NULL && READ_ONCE(n->addr) == p->next)) {
                                 HINT_FENCE();
                                 if (LIKELY((READ_ONCE(n->flags) & HEARD_BANSHEE) == 0)) {
-                                        HINT_FENCE(); /* Order flags before the ntype check in traverse(). */
-                                        __builtin_prefetch(n->data); /* As ht_lookup() does. */
-                                        CINC(hint_hit);
-                                        return n;
+                                        HINT_FENCE();
+                                        if (LIKELY(READ_ONCE(n->ntype) != NULL)) {
+                                                HINT_FENCE();
+                                                if (LIKELY(READ_ONCE(n->addr) == p->next)) {
+                                                        __builtin_prefetch(n->data); /* As ht_lookup() does. */
+                                                        CINC(hint_hit);
+                                                        return n;
+                                                }
+                                                CINC(hint_stale); /* Recycled between the checks. */
+                                        }
                                 }
                         }
                 }
@@ -7532,6 +7541,7 @@ static void counters_print(uint64_t flags) {
                 printf("delete.prefix:       %10"PRId64"\n", GVAL(delete_prefix));
                 printf("hint.hit:            %10"PRId64"\n", GVAL(hint_hit));
                 printf("hint.miss:           %10"PRId64"\n", GVAL(hint_miss));
+                printf("hint.stale:          %10"PRId64"\n", GVAL(hint_stale));
                 printf("heads.hit:           %10"PRId64"\n", GVAL(heads_hit));
                 printf("heads.miss:          %10"PRId64"\n", GVAL(heads_miss));
                 printf("traverse.iter:       %10"PRId64"\n", GVAL(traverse_iter));
@@ -8185,7 +8195,7 @@ static struct node *free_get(struct freelist *free) {
         }
         cookie_invalidate(&n->cookie);
         n->seq   = 0;
-        /* A stale hint can reach a recycled node: once it sees cleared flags, it must see NULL ntype too. */
+        /* A stale hint can reach a recycled node: once it sees cleared flags, it must not see the old ntype. */
         WRITE_ONCE(n->ntype, NULL);
         write_fence();
         WRITE_ONCE(n->flags, 0);
@@ -16019,6 +16029,9 @@ static void ct(int argc, char **argv) {
                                 for (int i = 0; i < cseg.nr_threads; ++i) {
                                         NOFAIL(pthread_join(tid[i], NULL));
                                 }
+#if COUNTERS
+                                printf("    .... Stale hints: %"PRId64".\n", GVAL(hint_stale)); /* Folded by ct_scan(). */
+#endif
                                 if (failed > 0) {
                                         puts("Scan failed.");
                                         debugger_attach();
