@@ -297,7 +297,9 @@ enum { NODE_LOGGING = false };
 
 #define NCALLD(n, ...) ((n)->ntype->ops-> __VA_ARGS__)
 
+#if !defined(HAS_DEFAULT_FORMAT)
 #define HAS_DEFAULT_FORMAT (1)
+#endif
 #define DEFAULT_FORMAT odir
 
 #if HAS_DEFAULT_FORMAT
@@ -2668,14 +2670,15 @@ static void radixmap_update(struct node *n) {
                 plen = m->prefix.len = 0;
         }
         NMOD(n, prefix, plen);
-        for (i = 0; i < nr(n); ++i) {
+        /* The empty first key of an internal node lacks the prefix: a search that ends before the next key gets -1. */
+        for (i = !is_leaf(n); i < nr(n); ++i) {
                 rec_get(&s, i);
                 if (LIKELY(s.rec.key->len > plen)) {
                         ch = ((uint8_t *)s.rec.key->addr)[plen];
-                } else { /* The first key, or the second of an internal node, equal to the prefix. */
+                } else { /* Equal to the prefix. */
                         ch = -1;
-                        pidx = 0;
-                        ASSERT(i == 0 || (i == 1 && !is_leaf(n)));
+                        pidx = i;
+                        ASSERT(i == !is_leaf(n));
                 }
                 if (prev < ch) {
                         for (; prev < ch; ++prev) {
@@ -15302,6 +15305,71 @@ static void seq_ut_with(struct t2 *mod, struct t2_tx *tx) {
         }
 }
 
+static struct t2_node_type *prefix_nt;
+
+static struct t2_node_type *prefix_ntype(struct t2_tree *t, int level) {
+        return prefix_nt;
+}
+
+static int32_t prefix_key_len(int order, int32_t i, int32_t nr) { /* A permutation of 1 .. nr, nr + 1 is prime. */
+        return order == 0 ? i + 1 : order == 1 ? nr - i : (i + 1) * 37 % (nr + 1);
+}
+
+/*
+ * Keys that are prefixes of each other, so that the first separator of an internal node can equal its radix prefix. Zero
+ * keys also have the head of the empty first key.
+ */
+static void prefix_ut_with(struct t2_node_type *nt, uint8_t fill, int order) {
+        enum { NR = 100, REC = 110 };
+        struct t2_tree_type  tt      = { .id = 7, .name = "tree-type-prefix", .ntype = &prefix_ntype };
+        struct t2_tree_type *tts[]   = { &tt, NULL };
+        struct t2_node_type *nts[]   = { nt,  NULL };
+        struct t2_tx        *tx      = NULL;
+        char                 key[NR];
+        char                 scr[NR];
+        char                 val[REC];
+        struct t2           *mod;
+        struct t2_tree      *t;
+        prefix_nt = nt;
+        mod = t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
+                                                             .ttypes = tts, .ntypes = nts, .min_radix_level = 1, .make = true },
+                                                   .no_te = true });
+        ASSERT(EISOK(mod));
+        t = WITH_TX(mod, tx, t2_tree_create(&tt, tx));
+        ASSERT(EISOK(t));
+        for (int32_t i = 0; i < NR; ++i) {
+                int32_t len = prefix_key_len(order, i, NR);
+                memset(key, fill, sizeof key);
+                memset(val, len, sizeof val);
+                UT_NOFAIL(WITH_TX(mod, tx, t2_insert_ptr(t, key, scr, len, val, REC - len, tx)));
+                for (int32_t j = 0; j <= i && ut_mem_alloc_fail_N == 0; ++j) {
+                        int32_t klen = prefix_key_len(order, j, NR);
+                        memset(key, fill, sizeof key);
+                        if (t2_lookup_ptr(t, key, scr, klen, val, sizeof val) != 0 || val[0] != klen) {
+                                IMMANENTISE("Key %02x*%i is lost after insert %i, order: %i, format: %s.",
+                                            fill, klen, i, order, nt->name);
+                        }
+                }
+        }
+        t2_tree_close(t);
+        t2_fini(mod);
+}
+
+static void prefix_ut() {
+        if (!usuite("prefix-keys"))
+                return;
+        for (int i = 0; i < ARRAY_SIZE(nf_types); ++i) {
+                if (!HAS_DEFAULT_FORMAT || nf_types[i].ops == &CONCAT(DEFAULT_FORMAT, _ops)) {
+                        utest(nf_types[i].name);
+                        for (int order = 0; order < 3; ++order) {
+                                prefix_ut_with(&nf_types[i], 0,   order);
+                                prefix_ut_with(&nf_types[i], 'a', order);
+                        }
+                }
+        }
+        utestdone();
+}
+
 static void seq_ut() {
         if (!usuite("seq"))
                 return;
@@ -16945,6 +17013,7 @@ static void ut() {
         cursor_ut();
         cookie_ut();
         error_ut();
+        prefix_ut();
         seq_ut();
         mt_ut();
         open_ut();
