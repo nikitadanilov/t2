@@ -12097,8 +12097,8 @@ static bool wal_throttle(const struct t2_te *engine, struct t2_node *nn) {
 static lsn_t wal_limit(const struct wal_te *en) {
         struct cache *c = &en->mod->cache;
         lsn_t lim = en->max_paged + (cache_used(c) * (en->max_persistent - en->max_paged) >> c->shift);
-        if (wal_log_free(en) < (en->log_size >> 1)) {
-                lim += (en->max_persistent - lim) >> 1;
+        if (wal_log_free(en) < (en->log_size >> 1) || READ_ONCE(en->open_waiting) > 0) {
+                lim += (en->max_persistent - lim + 1) >> 1; /* Round up, to reach ->max_persistent eventually. */
         }
         return lim;
 }
