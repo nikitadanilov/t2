@@ -11856,6 +11856,9 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
         if (snapend > 0 && index[snapend - 1].end > out->end) {
                 *out = index[snapend - 1];
         }
+        if (out->start == out->end) { /* Nothing to replay: neither boundary has to exist. */
+                return 0;
+        }
         key.lsn = out->start;
         start = bsearch(&key, index, pos, sizeof(struct rbuf), &rbuf_cmp);
         if (start == NULL || start->lsn != out->start) {
@@ -11928,8 +11931,8 @@ static int wal_recover_log(struct wal_te *en) {
                 struct rbuf last = {};
                 buf_nr0 = buf_nr;
                 result = wal_index_build(en, &buf_nr, index, size, &last);
-                if (result == 0 && buf_nr == 0) {
-                        ;
+                if (result == 0 && buf_nr == 0) { /* The files have no groups. */
+                        result = wal_recovery_done(en, 1, 1);
                 } else if (result == 0) {
                         void *buf0 = mem_alloc(en->buf_size);
                         void *buf1 = mem_alloc(en->buf_size);
@@ -15725,6 +15728,17 @@ static bool wal_ut_log_exists(void) {
         return access(name, F_OK) == 0;
 }
 
+static void wal_ut_empty(struct t2 *mod) { /* Pretend that everything logged is checkpointed. */
+        struct wal_te *en = COF(mod->te, struct wal_te, base);
+        wal_lock(en);
+        ASSERT(en->cur == NULL && en->full_nr == 0 && en->inflight_nr == 0);
+        en->max_paged = en->start = en->max_persistent;
+        wal_snapshot(en);
+        wal_snapshot(en);
+        wal_snapshot(en);
+        wal_unlock(en);
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -15741,6 +15755,32 @@ static void wal_open_ut() {
                                                              .ntypes = (struct t2_node_type *[]) { NULL } } });
         ASSERT(EISERR(mod));
         ASSERT(wal_ut_log_exists());
+        utest("empty-interval");
+        for (int i = 0; i < 3; ++i) {
+                mod = T2_INIT_MAKE(ut_storage, wprep(FLAGS|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes, false);
+                wal_ut_empty(mod);
+                t2_fini(mod);
+        }
+        utest("no-groups");
+        for (int i = 0; i < 2; ++i) {
+                struct t2_tx   *tx;
+                struct t2_tree *t;
+                char            name[256];
+                int             fd;
+                snprintf(name, sizeof name, "%s.%04x", logname, 0);
+                fd = open(name, O_RDWR|O_CREAT, S_IRUSR|S_IWUSR);
+                ASSERT(fd >= 0);
+                NOFAIL(ftruncate(fd, 0));
+                NOFAIL(ftruncate(fd, 4 * BUF_SIZE));
+                close(fd);
+                mod = T2_INIT_MAKE(ut_storage, wprep(FLAGS|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes, false);
+                tx  = t2_tx_make(mod);
+                t   = WITH_TX(mod, tx, t2_tree_create(&ttype, tx));
+                ASSERT(EISOK(t));
+                t2_tree_close(t);
+                t2_tx_done(mod, tx);
+                t2_fini(mod);
+        }
         utestdone();
 }
 
