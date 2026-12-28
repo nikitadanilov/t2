@@ -11318,13 +11318,7 @@ static void wal_sync_all(struct wal_te *en) {
                 fd_sync(en->fd[i]); /* Force sync, not barrier. */
         }
 }
-static void wal_quiesce(struct t2_te *engine) {
-        struct wal_te *en = COF(engine, struct wal_te, base);
-        if (!en->recovered) { /* t2_init() failed before the replay: nothing to write, and no snapshot to overwrite. */
-                return;
-        }
-        wal_lock(en);
-        en->quiesce = true;
+static void wal_buf_drain(struct wal_te *en) { /* Closes the current group and waits until all are written. */
         if (en->cur != NULL) {
                 wal_buf_end(en);
         }
@@ -11332,9 +11326,28 @@ static void wal_quiesce(struct t2_te *engine) {
                 wal_cond_wait(en, &en->bufwait);
         }
         ASSERT(cds_list_empty(&en->full));
+}
+
+static void wal_quiesce(struct t2_te *engine) {
+        struct wal_te *en    = COF(engine, struct wal_te, base);
+        bool           first = !en->quiesce;
+        if (!en->recovered) { /* t2_init() failed before the replay: nothing to write, and no snapshot to overwrite. */
+                return;
+        }
+        wal_lock(en);
+        en->quiesce = true;
+        wal_buf_drain(en);
         wal_unlock(en);
         ll_drain(en->mod); /* Serialise the last buffers' logical records, before the nodes are paged out. */
         wal_lock(en);
+        if (first) {
+                /*
+                 * The nodes just written by ll_drain() have the lsn of the next group. Write it, empty, or they remain
+                 * pinned. See wal_log_need() for the space.
+                 */
+                WITH_LOCK_VOID(wal_buf_start(en), &en->curlock);
+                wal_buf_drain(en);
+        }
         wal_snapshot(en);
         wal_snapshot(en);
         wal_unlock(en);
@@ -17163,12 +17176,21 @@ static void ll_ut() {
         }
         ASSERT(utsm_id > 0 && sum == 999ll * 1000 / 2); /* Sum of i. */
         utest("fini");
+        { /* Leave logical records in the last group. */
+                int32_t        key = 1001;
+                int32_t        scratch;
+                struct utsm_op sm  = { .value = 0 };
+                struct t2_buf  smr = BUF_VAL(sm);
+                NOFAIL(t2_tx_open(mod, tx));
+                t2_ll_add(mod, tx, utsm.id, &smr);
+                NOFAIL(t2_ll_reserve(mod, tx, 1));
+                NOFAIL(t2_insert_ptr(t, &key, &scratch, SOF(key), &key, SOF(key), tx));
+                t2_tx_close(mod, tx);
+        }
         t2_tx_done(mod, tx);
         t2_tree_close(utll_tree);
         t2_tree_close(t);
-        ll_user_degister(mod, &utsm);
-        ll_user_degister(mod, &utll);
-        t2_fini(mod);
+        t2_fini(mod); /* Uses utsm: do not unregister. */
         utestdone();
 }
 
