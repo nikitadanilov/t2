@@ -491,6 +491,7 @@ enum { MAX_PAR = 2 };
 struct shepherd {
         alignas(MAX_CACHELINE) struct queue queue;
         pthread_cond_t                      wantclean;
+        pthread_cond_t                      drained; /* See sh_wait_idle_one(). */
         struct pageout_ctx                  ctx;
         lsn_t                               min;
         const lsn_t                        *par[MAX_PAR];
@@ -5399,6 +5400,7 @@ static const lsn_t maxlsn = MAX_LSN;
 static int sh_init(struct shepherd *sh, struct t2 *mod, int idx, int cow_shift, int queue) {
         queue_init(&sh->queue);
         NOFAIL(pthread_cond_init(&sh->wantclean, NULL));
+        NOFAIL(pthread_cond_init(&sh->drained, NULL));
         for (int i = 0; i < ARRAY_SIZE(sh->par); ++i) {
                 sh->par[i] = &maxlsn;
         }
@@ -5408,6 +5410,7 @@ static int sh_init(struct shepherd *sh, struct t2 *mod, int idx, int cow_shift, 
 static void sh_fini(struct shepherd *sh) {
         EXPENSIVE_ASSERT(sh_invariant(sh));
         pageout_ctx_fini(&sh->ctx);
+        NOFAIL(pthread_cond_destroy(&sh->drained));
         NOFAIL(pthread_cond_destroy(&sh->wantclean));
         queue_fini(&sh->queue);
 }
@@ -5512,8 +5515,12 @@ static struct node *sh_min(struct shepherd *sh) {
 
 static void sh_wait_idle_one(struct shepherd *sh) {
         mutex_lock(&sh->queue.lock);
-        while (!sh->idle) {
-                NOFAIL(pthread_cond_wait(&sh->wantclean, &sh->queue.lock));
+        /*
+         * The thread can sleep with queued nodes, or be signalled, but not running yet. Do not wait on ->wantclean: this
+         * would steal its signals. While it sleeps, it has no writes in flight, see sh_wait().
+         */
+        while (!sh->idle || sh->queue.head_nr + sh->queue.tail_nr > 0) {
+                NOFAIL(pthread_cond_wait(&sh->drained, &sh->queue.lock));
         }
         mutex_unlock(&sh->queue.lock);
 }
@@ -5534,7 +5541,7 @@ static void sh_wait_idle(struct t2 *mod) {
 static void sh_wait(struct shepherd *sh) {
         ASSERT(cds_list_empty(&sh->ctx.inflight));
         sh->idle = true;
-        NOFAIL(pthread_cond_broadcast(&sh->wantclean));
+        NOFAIL(pthread_cond_broadcast(&sh->drained));
         pthread_cond_wait(&sh->wantclean, &sh->queue.lock);
         sh->idle = false;
         if (sh->ctx.mod->te == NULL) {
