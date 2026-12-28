@@ -2565,12 +2565,30 @@ static void free_callback(struct rcu_head *head) {
         mutex_unlock(lock);
 }
 
-static void put_final(struct node *n) {
-        n->flags |= HEARD_BANSHEE;
+/*
+ * Evicts an unreferenced node. A lockless reader can pin the node at any moment, and then lock and update it. Hence, the
+ * node is marked under its lock: whoever locks it later sees the mark and retries. Keeps the node if it is in use.
+ */
+static bool put_final(struct node *n) {
+        if (LIKELY(!(n->flags & HEARD_BANSHEE))) { /* Not deleted, see ndelete(). */
+                bool busy;
+                if (UNLIKELY(pthread_rwlock_trywrlock(&n->lock) != 0)) { /* Do not wait under the bucket lock. */
+                        return false;
+                }
+                busy = n->ref != 0;
+                if (LIKELY(!busy)) {
+                        n->flags |= HEARD_BANSHEE;
+                }
+                NOFAIL(pthread_rwlock_unlock(&n->lock));
+                if (UNLIKELY(busy)) {
+                        return false;
+                }
+        }
         ht_delete(n);
         n->hash.prev = NULL; /* Unlinked, see put_locked(). */
         node_state_print(n, 'P');
         call_rcu_memb(&n->rcu, &free_callback);
+        return true;
 }
 
 static void put_locked(struct node *n) {
@@ -3757,13 +3775,15 @@ static bool rung_validity_invariant(const struct path *p, int i) {
                 (i == p->used) == is_leaf(n);
 }
 
+static bool brother_is_valid(const struct page *g) { /* The nodes of the path are checked by rcu_try(). */
+        return g->node == NULL || (page_seq_is_valid(g) && !(g->node->flags & HEARD_BANSHEE));
+}
+
 static bool rung_is_valid(const struct path *p, int i) {
         const struct rung *r        = &p->rung[i];
         struct page       *left     = brother((struct rung *)r, LEFT);
         struct page       *right    = brother((struct rung *)r, RIGHT);
-        bool               is_valid = page_seq_is_valid(&r->page) &&
-                (left->node  != NULL ? page_seq_is_valid(left)  : true) &&
-                (right->node != NULL ? page_seq_is_valid(right) : true);
+        bool               is_valid = page_seq_is_valid(&r->page) && brother_is_valid(left) && brother_is_valid(right);
         ASSERT(is_valid && r->page.lm == WRITE ? rung_validity_invariant(p, i) : true);
         return is_valid;
 }
@@ -5820,8 +5840,7 @@ static int32_t scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_
                         ; /* It would not refill the free list that is short. */
                 } else {
                         NINC(n, scan_put);
-                        put_final(n);
-                        ++freed;
+                        freed += put_final(n);
                 }
         }
         mutex_unlock(lock);
@@ -10408,6 +10427,11 @@ struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) { /* Replay
                 if (EISOK(n)) {
                         int result = lock(n, WRITE);
                         if (LIKELY(result == 0)) {
+                                if (UNLIKELY(n->flags & HEARD_BANSHEE)) { /* Evicted before it was locked, see put_final(). */
+                                        unlock(n, WRITE);
+                                        put(n);
+                                        return t2_apply(mod, txr);
+                                }
                                 memcpy(n->data + txr->off, txr->part.addr, txr->part.len);
                                 return (void *)n; /* Return locked. */
                         } else {
