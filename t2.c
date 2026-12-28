@@ -16658,9 +16658,6 @@ static int utll_exec(struct t2 *mod, struct t2_tx *tx, struct t2_buf *payload, v
         ASSERT(op->step == 1 || op->step == 2);
         if (op->step == 1) {
                 result = t2_delete_ptr(utll_tree, &utll_key, &scr, SOF(utll_key), tx);
-                if (result == -ENOENT) {
-                        result = 0;
-                }
         } else {
                 result = t2_insert_ptr(utll_tree, &utll_key, &scr, SOF(utll_key), &op->delta, SOF(op->delta), tx);
                 utll_sum += op->delta;
@@ -16941,6 +16938,12 @@ static void ll_ut() {
         utll_tree = t2_tree_create(&ttype, tx);
         ASSERT(EISOK(utll_tree));
         t2_tx_close(mod, tx);
+        { /* For the first deletion, see utll_exec(). */
+                uint64_t scr;
+                int64_t  val = 0;
+                result = WITH_TX(mod, tx, t2_insert_ptr(utll_tree, &utll_key, &scr, SOF(utll_key), &val, SOF(val), tx));
+                ASSERT(result == 0);
+        }
         ll_user_register(mod, &utll);
         ll_user_register(mod, &utsm);
         utll_sum  = 0;
