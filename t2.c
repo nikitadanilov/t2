@@ -14051,7 +14051,8 @@ static int file_init(struct t2_storage *storage, bool make) {
                         }
                         fs->frag_free[i] = FREE0;
                 } else {
-                        fs->frag_free[i] = max_64(st.st_size, FREE0);
+                        /* Rounded up: file_replay() used to leave files with unaligned sizes. */
+                        fs->frag_free[i] = max_64((st.st_size + MASK(TADDR_MIN_SHIFT)) & ~(uint64_t)MASK(TADDR_MIN_SHIFT), FREE0);
                 }
                 if (i == 0) {
                         fs->device = st.st_dev;
@@ -14454,7 +14455,7 @@ static bool file_same(struct t2_storage *storage, int fd) {
 static int file_replay(struct t2_storage *storage, taddr_t addr, enum t2_txr_op op) {
         struct file_storage *fs = COF(storage, struct file_storage, gen);
         int      fr  = frag(fs, addr);
-        uint64_t off = frag_off(addr);
+        uint64_t off = frag_off(taddr_saddr(addr));
         ASSERT(op ==  T2_TXR_ALLOC || op ==  T2_TXR_DEALLOC);
         mutex_lock(&fs->lock);
         if (op == T2_TXR_ALLOC) {
@@ -17610,6 +17611,23 @@ static void wal_ut_small_log() {
         t2_fini(mod);
 }
 
+/* The size of a node, encoded in its address, must not get into the offsets of the later nodes. */
+static void wal_ut_replay_alloc(void) {
+        struct t2 *mod   = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        int        shift = TADDR_MIN_SHIFT + 3;
+        taddr_t    addr  = file_alloc(&file_storage.gen, shift, shift);
+        int        fr    = frag(&file_storage, addr);
+        uint64_t   end   = file_storage.frag_free[fr];
+        ASSERT(EISOK(addr));
+        NOFAIL(file_replay(&file_storage.gen, addr, T2_TXR_ALLOC));
+        ASSERT(file_storage.frag_free[fr] == end);
+        NOFAIL(ftruncate(file_storage.fd[fr], end + 3));
+        t2_fini(mod);
+        mod = T2_INIT_MAKE(ut_storage, wprep(FLAGS), HT_SHIFT, CA_SHIFT, ttypes, ntypes, false);
+        ASSERT(file_storage.frag_free[fr] == end + (1 << TADDR_MIN_SHIFT));
+        t2_fini(mod);
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -17649,6 +17667,8 @@ static void wal_open_ut() {
         }
         utest("small-log");
         wal_ut_small_log();
+        utest("replay-alloc");
+        wal_ut_replay_alloc();
         utest("no-groups");
         for (int i = 0; i < 2; ++i) {
                 struct t2_tx   *tx;
