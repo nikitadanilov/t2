@@ -46,7 +46,7 @@ enum {
         MAX_ERR_CODE      =    1024,
         MAX_ERR_DEPTH     =      16,
         MAX_CACHELINE     =      64,
-        MAX_PREFIX        =       8,
+        MAX_PREFIX        =      32,
         MAX_ALLOC_BUCKET  =      32,
         MAX_TREE_NR       =    1024
 };
@@ -300,7 +300,9 @@ enum { NODE_LOGGING = false };
 #if !defined(HAS_DEFAULT_FORMAT)
 #define HAS_DEFAULT_FORMAT (1)
 #endif
+#if !defined(DEFAULT_FORMAT)
 #define DEFAULT_FORMAT odir
+#endif
 
 #if HAS_DEFAULT_FORMAT
 #define NCALL(n, ...) ((void)(n), CONCAT(CONCAT(DEFAULT_FORMAT, _), __VA_ARGS__))
@@ -576,6 +578,7 @@ struct node_type_ops {
         int32_t (*free)      (const struct node *n);
         int32_t (*nr_nolock) (const struct node *n); /* For racing readers: the result keeps get_nolock() in the node. */
         void    (*get_nolock)(struct slot *);        /* For racing readers: the record is clipped to the node. */
+        void    (*replay)    (struct node *);        /* Optional: a log record was applied to the node. */
 };
 
 enum t2_initialisation_stage {
@@ -715,6 +718,7 @@ struct radixmap {
 struct heads { /* Key heads of an internal node, see heads_update(). */
         struct rcu_head rcu;
         int32_t         cap;
+        int32_t         plen; /* The heads start after this many bytes, common to all keys. */
         bool            valid;
         uint64_t        h[];
 };
@@ -1057,6 +1061,7 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
                 int64_t compact_nofit;
                 int64_t compact_replace;
                 int64_t hole_reuse;
+                int64_t hole_scan;
                 int64_t hole_push;
                 int64_t hole_lost;
                 int64_t reclaim;
@@ -1322,6 +1327,24 @@ static bool lazy_can_merge(const struct node *n0, const struct node *n1);
 static int lazy_can_insert(const struct slot *s);
 static bool lazy_can_fit(const struct node *n, const struct rec_batch *del, const struct rec_batch *add);
 static int32_t lazy_nr (const struct node *n);
+/* The heap format shares the directory and the items with odir. */
+static int heap_insert(struct slot *s, struct cap *cap);
+static void heap_delete(struct slot *s, struct cap *cap);
+static int heap_replace(struct slot *s, struct cap *cap);
+static int heap_load(struct node *n, const struct t2_node_type *nt);
+static void heap_make(struct node *n, struct cap *cap);
+static bool heap_can_merge(const struct node *n0, const struct node *n1);
+static void heap_get(struct slot *s);
+static void heap_get_nolock(struct slot *s);
+static int32_t heap_nr_nolock(const struct node *n);
+static bool heap_check(struct node *n);
+static void heap_print(struct node *n);
+static void heap_fini(struct node *n);
+static bool heap_search(struct node *n, struct path *p, struct slot *out);
+static int32_t heap_free(const struct node *n);
+static int32_t heap_nr(const struct node *n);
+static int heap_can_insert(const struct slot *s);
+static bool heap_can_fit(const struct node *n, const struct rec_batch *del, const struct rec_batch *add);
 static int odir_insert(struct slot *s, struct cap *cap);
 static void odir_delete(struct slot *s, struct cap *cap);
 static int odir_replace(struct slot *s, struct cap *cap);
@@ -1493,6 +1516,7 @@ static __thread struct scratch *scratch[MAX_TREE_HEIGHT]; /* Allocated lazily, s
 static struct node_type_ops simple_ops;
 static struct node_type_ops lazy_ops;
 static struct node_type_ops odir_ops;
+static struct node_type_ops heap_ops;
 static char *argv0;
 
 static bool next_stage(struct t2 *mod, bool success, enum t2_initialisation_stage stage) {
@@ -1994,6 +2018,7 @@ struct t2_node_type *t2_node_type_init(int16_t id, const char *name, int shift, 
                 (void)simple_ops;
                 (void)lazy_ops;
                 (void)odir_ops;
+                (void)heap_ops;
         }
         return nt;
 }
@@ -2737,12 +2762,17 @@ static void radixmap_update(struct node *n) {
 /*
  * Key heads.
  *
- * An internal node keeps, in memory, the head of each of its keys: the first 8 bytes of the key (padded with zeroes),
- * read as a big-endian integer, so that comparing heads as integers orders keys as memcmp() does. odir_search()
- * compares heads in this dense array and reads a key only when the heads are equal.
+ * An internal node keeps, in memory, the head of each of its keys: the first 8 bytes of the key (padded with zeroes)
+ * after the common prefix of the keys in the node, read as a big-endian integer, so that comparing heads as integers
+ * orders keys as memcmp() does. The search in odir and heap compares heads in this dense array and reads a key only when
+ * the heads are equal.
+ *
+ * The prefix is the one found by radixmap_update(). When its length changes, the heads are rebuilt, see heads_update():
+ * hence, a key without the prefix can be inserted. The empty first key of an internal node lacks the prefix: its head is
+ * 0, and a search that has matched the prefix does not look at it.
  *
  * Heads are not part of the node data: they are neither stored nor logged. They are built by the first write unlock
- * after the node is loaded and are then kept up to date by odir_insert() and odir_delete(), under the node write lock
+ * after the node is loaded and are then kept up to date by inserts and deletes, under the node write lock
  * (so lockless readers validate them, as other node contents, with the node sequence number). The array grows by
  * replacement: the old array is freed after an rcu grace period. A reader indexes the array only below its cap.
  */
@@ -2756,6 +2786,14 @@ static uint64_t hhead(const void *key, int32_t klen) {
         head = __builtin_bswap64(head);
 #endif
         return head;
+}
+
+static uint64_t heads_head(const struct heads *hb, const void *key, int32_t klen) {
+        return hhead(key + hb->plen, klen - hb->plen);
+}
+
+static int32_t heads_prefix(const struct node *n) {
+        return n->radix != NULL ? max_32(n->radix->prefix.len, 0) : 0;
 }
 
 static void heads_free_cb(struct rcu_head *head) {
@@ -2772,6 +2810,7 @@ static struct heads *heads_grow(struct node *n, int32_t need, int32_t nr) { /* R
         hb = mem_alloc(sizeof *hb + cap * sizeof hb->h[0]);
         if (LIKELY(hb != NULL)) {
                 hb->cap = cap;
+                hb->plen = old != NULL ? old->plen : 0;
                 if (old != NULL && old->valid) {
                         memcpy(hb->h, old->h, min_32(nr, old->cap) * sizeof hb->h[0]);
                         hb->valid = true;
@@ -2791,13 +2830,17 @@ static void heads_build(struct node *n) {
         if (hb == NULL || hb->cap < cnt + 1) {
                 hb = heads_grow(n, cnt + 1, 0);
                 if (UNLIKELY(hb == NULL)) {
+                        if (n->heads != NULL) {
+                                n->heads->valid = false;
+                        }
                         return;
                 }
         }
+        hb->plen = heads_prefix(n);
         for (int32_t i = 0; i < cnt; ++i) {
                 rec_get(&s, i);
                 buf_clip_node(s.rec.key, n);
-                hb->h[i] = hhead(s.rec.key->addr, s.rec.key->len);
+                hb->h[i] = heads_head(hb, s.rec.key->addr, s.rec.key->len);
         }
         hb->valid = true;
 }
@@ -2808,8 +2851,8 @@ static void heads_update(struct node *n) { /* Called by unlock(n, WRITE). */
                 if (n->heads != NULL) {
                         n->heads->valid = false;
                 }
-        } else if (n->ntype != NULL && n->ntype->ops == &odir_ops && level(n) >= HEADS_MIN_LEVEL && /* Used by odir_search(). */
-                   (n->heads == NULL || !n->heads->valid)) {
+        } else if (n->ntype != NULL && (n->ntype->ops == &odir_ops || n->ntype->ops == &heap_ops) && level(n) >= HEADS_MIN_LEVEL &&
+                   (n->heads == NULL || !n->heads->valid || n->heads->plen != heads_prefix(n))) {
                 heads_build(n);
         }
 }
@@ -2825,7 +2868,7 @@ static void heads_insert(struct node *n, int32_t idx, int32_t nr, const void *ke
                         }
                 }
                 memmove(&hb->h[idx + 1], &hb->h[idx], (nr - idx) * sizeof hb->h[0]);
-                hb->h[idx] = hhead(key, klen);
+                hb->h[idx] = heads_head(hb, key, klen);
         }
 }
 
@@ -2839,7 +2882,7 @@ static void heads_delete(struct node *n, int32_t idx, int32_t nr) { /* nr: befor
 static void heads_set(struct node *n, int32_t idx, const void *key, int32_t klen) {
         struct heads *hb = n->heads;
         if (hb != NULL && hb->valid && idx < hb->cap) {
-                hb->h[idx] = hhead(key, klen);
+                hb->h[idx] = heads_head(hb, key, klen);
         }
 }
 
@@ -3293,6 +3336,10 @@ static int split_right_exec_delete(struct path *p, int idx) {
         return !!(r->flags & (DELEMP | DELDEX | SEPCHG | ALUSED));
 }
 
+#if !defined(SHIFT_SLACK_SHIFT)
+#define SHIFT_SLACK_SHIFT (3)
+#endif
+
 static void shift_sep(struct t2_buf *sep, const struct t2_buf *last, const struct t2_buf *other) {
         /* Bound the separator that shift_right_exec_insert() cuts against the last key left in the leaf. */
         int32_t common = buf_lcp(last, sep);
@@ -3300,6 +3347,15 @@ static void shift_sep(struct t2_buf *sep, const struct t2_buf *last, const struc
                 common = max_32(common, buf_lcp(other, sep));
         }
         sep->len = min_32(buf_len(sep), common + 1);
+}
+
+/*
+ * A shift must leave this much free space in both nodes, otherwise the leaf is split. Without it, a shift moves just
+ * enough records for one insertion, and the next insertion has to shift, and often to compact, again.
+ */
+static struct rec_batch shift_slack(const struct node *n, struct rec_batch b) {
+        b.vlen += nsize(n) >> SHIFT_SLACK_SHIFT;
+        return b;
 }
 
 static int shift_right_plan_insert(struct path *p, int idx) {
@@ -3319,16 +3375,19 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                         struct rec_batch one  = {};
                         struct rec_batch none = {};
                         struct rec_batch move = {};
+                        struct rec_batch add;
                         int32_t          pos  = r->pos + 1;
                         s.node = left;
                         rec_todo(p, idx, &s);
                         one = (struct rec_batch) { .nr = 1, .klen = buf_len(s.rec.key), .vlen = buf_len(s.rec.val) };
+                        one = shift_slack(left, one);
                         for (move.nr = 1; pos + move.nr <= nr(left); ++move.nr) {
                                 rec_get(&s, nr(left) - move.nr);
                                 move.klen += buf_len(s.rec.key);
                                 move.vlen += buf_len(s.rec.val);
                                 r->pd.u.sh.moved = move.nr;
-                                if (NCALL(right, can_fit(right, &none, &move))) {
+                                add = shift_slack(right, move);
+                                if (NCALL(right, can_fit(right, &none, &add))) {
                                         if (NCALL(left, can_fit(left, &move, &one))) {
                                                 r->keyout = *s.rec.key;
                                                 rec_get(&s, nr(left) - move.nr - 1); /* The new record can be last. */
@@ -3343,7 +3402,7 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                 }
                         }
                         if (pos + r->pd.u.sh.moved == nr(left)) {
-                                struct rec_batch add = move;
+                                add = move; /* The slack is in one. */
                                 add.klen += one.klen;
                                 add.vlen += one.vlen;
                                 if (NCALL(right, can_fit(right, &none, &add))) {
@@ -7724,6 +7783,7 @@ static void counters_print(uint64_t flags) {
                 COUNTER_PRINT(compact_nofit);
                 COUNTER_PRINT(compact_replace);
                 COUNTER_PRINT(hole_reuse);
+                COUNTER_PRINT(hole_scan);
                 COUNTER_PRINT(hole_push);
                 COUNTER_PRINT(hole_lost);
                 COUNTER_PRINT(reclaim);
@@ -9876,7 +9936,7 @@ static bool odir_invariant(const struct node *n) {
         if (n->heads != NULL && n->heads->valid) {
                 for (int32_t i = 0; i < oh->nr; ++i) {
                         struct oitem *it = oitem(n, i);
-                        if (i >= n->heads->cap || n->heads->h[i] != hhead(it->data, it->klen)) {
+                        if (i >= n->heads->cap || n->heads->h[i] != heads_head(n->heads, it->data, it->klen)) {
                                 printf("Wrong head at %d.\n", i);
                                 return false;
                         }
@@ -10214,6 +10274,19 @@ static int okeycmph(struct node *n, const struct heads *hb, int32_t idx, uint64_
         return okeycmp(n, idx, prefix, key, klen, mask);
 }
 
+/* Returns NULL, if the heads cannot be used for a key of which the first plen bytes are known to match the prefix. */
+static struct heads *heads_get(struct node *n, int32_t plen, const void *key, int32_t klen, uint64_t *head) {
+        struct heads *hb = (void *)((uintptr_t)rcu_dereference(n->heads) & ~HEADS_SKIP);
+        if (hb != NULL && READ_ONCE(hb->valid)) {
+                int32_t skip = READ_ONCE(hb->plen);
+                if (LIKELY(skip <= plen)) { /* False only when racing with an update, or without the radixmap. */
+                        *head = hhead(key + skip, klen - skip);
+                        return hb;
+                }
+        }
+        return NULL;
+}
+
 static bool odir_search(struct node *n, struct path *p, struct slot *out) {
         struct t2_rec  *rec   = p->rec;
         bool            found = false;
@@ -10225,16 +10298,11 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
         int32_t         plen  = 0;
         int32_t         nr    = onr(n);
         int             delta = nr + 1;
-        struct heads   *hb    = (void *)((uintptr_t)rcu_dereference(n->heads) & ~HEADS_SKIP);
+        struct heads   *hb;
         uint64_t        head  = 0;
         int32_t         span;
         ASSERT((nsize(n) & mask) == 0);
         ASSERT(((uint64_t)n->data & mask) == 0);
-        if (hb != NULL && READ_ONCE(hb->valid)) {
-                head = hhead(kaddr, klen);
-        } else {
-                hb = NULL;
-        }
         if (UNLIKELY(nr == 0)) {
                 goto here;
         } else if (LIKELY(n->radix != NULL && n->radix->prefix.len != -1)) {
@@ -10251,6 +10319,7 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                 if (UNLIKELY(l < 0)) {
                         goto here;
                 }
+                hb = heads_get(n, plen, kaddr, klen, &head);
                 cmp = okeycmph(n, hb, l, head, plen, kaddr, klen, mask);
                 if (cmp > 0) {
                         l--;
@@ -10260,6 +10329,8 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                 }
                 l = max_32(min_32(nr - 1, l), -1);
                 delta = min_32(delta, nr - l);
+        } else {
+                hb = heads_get(n, 0, kaddr, klen, &head);
         }
         node_counters(n, p, &out->rec, odir_free(n), nr, l, delta);
         span = 1 << ilog2(delta);
@@ -10359,6 +10430,892 @@ static struct node_type_ops odir_ops = {
         .get_nolock = &odir_get_nolock
 };
 
+/* @heap */
+
+/*
+ * The heap format does not log the directory.
+ *
+ *     | hheader | item | hole | item | item | ... | end mark | gap | directory | bitmap |
+ *
+ * After the header goes a contiguous sequence of elements: items and holes. A hole, like an item, starts with the lengths
+ * (their division between ->klen and ->vlen has no meaning), so that the sequence can be walked. It ends with HEAP_END in
+ * ->klen. The bitmap tells items from holes: bit I is set iff the I-th element is an item. It grows from the end of the
+ * node downwards, so that the place of a bit does not depend on the number of elements. The directory is right below.
+ *
+ * The elements, the end mark and the bitmap are logged. The directory and the fields of hheader are not: they are
+ * maintained in the node, hence, a node written in the normal course of events is complete. Replay marks the node stale,
+ * and heap_load() rebuilds the rest from the sequence. The mark is stored in the node, because a node can be evicted in
+ * the middle of a replay.
+ *
+ * Deletion turns an item into a hole by clearing the bit. Adjacent holes are joined when their space is reused.
+ *
+ * The number of the bit is the ordinal of the element, but the directory has only the offset. To avoid walking from the
+ * start of the node, hindex, in memory, has the offset of every HSTEP-th element. It covers a prefix of the sequence, is
+ * extended by the walks that go beyond it and is cut when an insertion changes the ordinals. It is only used under the
+ * write lock. It is optional: without memory for it, the walks are longer.
+ */
+
+struct hheader {
+        struct header head;
+        uint16_t      nr;
+        uint16_t      end;  /* Offset of the end mark. */
+        uint16_t      used; /* As if there were no holes. Without the bitmap. */
+        uint16_t      tail; /* Size of the bitmap in words, or HEAP_STALE. */
+        uint16_t      cnt;  /* Number of elements. */
+};
+
+struct hrec { /* A directory entry. */
+        uint16_t off;
+};
+
+struct hitem { /* The lengths, followed by the key and the value. */
+        uint16_t klen;
+        uint16_t vlen;
+        uint8_t  data[0];
+} PACKED;
+
+struct hindex { /* In ->typedata. */
+        uint16_t nr;
+        uint16_t cap;
+        uint16_t off[]; /* off[k] is the offset of the element k * HSTEP. */
+};
+
+enum {
+        HHSIZE = SOF(struct hheader),
+        HRSIZE = SOF(struct hrec),
+        HISIZE = SOF(struct hitem),
+        HEND   = SOF(((struct hitem *)NULL)->klen), /* Size of the end mark. */
+        HWORD  = SOF(uint64_t),
+        HWBITS = 64,
+        HSTEP  = 16, /* See hindex. */
+        HXCAP  = 14, /* Initial capacity of hindex: 32 bytes. */
+
+        HEAP_END      = UINT16_MAX, /* The end mark. */
+        HEAP_STALE    = UINT16_MAX, /* The directory has to be rebuilt, see heap_load(). */
+        HEAP_MAX_SIZE = UINT16_MAX + 1
+};
+
+SASSERT(offsetof(struct hitem, klen) == 0);
+
+static struct hheader *hheader(const struct node *n) {
+        return n->data;
+}
+
+static int32_t hnr(const struct node *n) {
+        return hheader(n)->nr;
+}
+
+static int32_t hend(const struct node *n) {
+        return hheader(n)->end;
+}
+
+static int32_t hlen(const struct hitem *it) { /* The size of the element, including the lengths. */
+        return HISIZE + it->klen + it->vlen;
+}
+
+static int32_t hcnt(const struct node *n) {
+        return hheader(n)->cnt;
+}
+
+static int32_t htail(int32_t cnt) { /* Size of the bitmap. */
+        return (cnt + HWBITS - 1) / HWBITS * HWORD;
+}
+
+static int32_t hused(const struct node *n, int32_t nr) { /* As if the node were compacted. */
+        return hheader(n)->used + htail(nr);
+}
+
+static int32_t htop(const struct node *n) { /* The end of the directory. */
+        return nsize(n) - hheader(n)->tail * HWORD;
+}
+
+static int32_t hdirend(const struct node *n) {
+        return htop(n) - hnr(n) * HRSIZE;
+}
+
+static struct hrec *hat_with(void *top, int32_t idx) {
+        return (struct hrec *)top - idx - 1;
+}
+
+static struct hrec *hat(const struct node *n, int32_t idx) {
+        return hat_with(n->data + htop(n), idx);
+}
+
+static struct hitem *hitem(const struct node *n, int32_t idx) {
+        return n->data + hat(n, idx)->off;
+}
+
+/* For racing readers: top and idx can be arbitrary, but the result is within the node. */
+static struct hrec *hrec_clip(const struct node *n, int32_t top, int32_t idx, uint32_t mask) {
+        return n->data + ((top - (idx + 1) * HRSIZE) & mask);
+}
+
+static struct hitem *hitem_clip(const struct node *n, int32_t top, int32_t idx, uint32_t mask) {
+        return n->data + min_32(hrec_clip(n, top, idx, mask)->off & mask, mask + 1 - HISIZE);
+}
+
+static uint64_t *hword(void *terminus, int32_t w) { /* Big-endian, to make a range of bits a range of bytes. */
+        return (uint64_t *)terminus - w - 1;
+}
+
+static bool hlive_with(void *terminus, int32_t i) {
+        return ((uint8_t *)terminus)[-i / 8 - 1] >> (i % 8) & 1;
+}
+
+static bool hlive(const struct node *n, int32_t i) {
+        return hlive_with(n->data + nsize(n), i);
+}
+
+static void hset(struct node *n, int32_t i, bool live) {
+        uint8_t *byte = n->data + nsize(n) - i / 8 - 1;
+        *byte = (*byte & ~(1 << (i % 8))) | live << (i % 8);
+}
+
+static void hlog(struct node *n, int32_t start, int32_t end, struct cap *cap) { /* The range of bits. */
+        ext_merge(&cap->ext[DIR], nsize(n) - (end - 1) / 8 - 1, nsize(n) - start / 8);
+}
+
+static uint64_t hbits(void *terminus, int32_t pos) {
+        int32_t  shift = pos % HWBITS;
+        uint64_t word  = be64toh(*hword(terminus, pos / HWBITS)) >> shift;
+        return shift == 0 ? word : word | be64toh(*hword(terminus, pos / HWBITS + 1)) << (HWBITS - shift);
+}
+
+/* Moves the bits [from, cnt) to start at the given position, which is at most one above from. */
+static void hmove(struct node *n, int32_t from, int32_t to, int32_t cnt) {
+        void    *terminus = n->data + nsize(n);
+        uint64_t keep     = (1ull << (to % HWBITS)) - 1; /* In the first word. */
+        int32_t  first    = to / HWBITS;
+        int32_t  last     = (cnt + to - from - 1) / HWBITS;
+        int32_t  up       = to > from;
+        ASSERT(to <= from + 1);
+        if (from == to || from == cnt) {
+                return;
+        }
+        for (int32_t w = up ? last : first; first <= w && w <= last; w += up ? -1 : +1) {
+                uint64_t old = be64toh(*hword(terminus, w));
+                uint64_t new = up ? old << 1 | (w > 0 ? be64toh(*hword(terminus, w - 1)) >> (HWBITS - 1) : 0) :
+                                    hbits(terminus, w * HWBITS + from - to);
+                *hword(terminus, w) = htobe64(w == first ? (old & keep) | (new & ~keep) : new);
+        }
+}
+
+static int32_t hgap(const struct node *n) { /* Between the end mark and the directory. */
+        return hdirend(n) - hend(n) - HEND;
+}
+
+static void hshadow(struct node *n) { /* Not captured. */
+        int32_t dend = hdirend(n);
+        shadow_update(n, SOF(struct header), HHSIZE - SOF(struct header));
+        shadow_update(n, dend, nsize(n) - (hcnt(n) + 7) / 8 - dend); /* With the unused part of the bitmap. */
+}
+
+static void htail_set(struct node *n, int32_t cnt) { /* Moves the directory, to have the place for so many bits. */
+        int32_t dend = hdirend(n);
+        int32_t tail = htail(cnt) / HWORD;
+        int32_t diff = hheader(n)->tail - tail;
+        if (UNLIKELY(diff != 0)) {
+                memmove(n->data + dend + diff * HWORD, n->data + dend, hnr(n) * HRSIZE);
+                hheader(n)->tail = tail;
+                hshadow(n);
+        }
+}
+
+static int32_t hgrow(const struct node *n, int32_t cnt) { /* By how much the bitmap must grow, to hold so many bits. */
+        return max_32(htail(cnt) - hheader(n)->tail * HWORD, 0);
+}
+
+static void hend_set(struct node *n, int32_t off, struct cap *cap) {
+        ((struct hitem *)(n->data + off))->klen = HEAP_END;
+        hheader(n)->end = off;
+        ext_merge(&cap->ext[VAL], off, off + HEND);
+}
+
+static void hindex_add(struct node *n, int32_t i, int32_t off) { /* Called for the elements that a walk visits. */
+        struct hindex *x  = n->typedata;
+        int32_t        nr = x != NULL ? x->nr : 0;
+        if (LIKELY(i != nr * HSTEP)) {
+                return;
+        }
+        if (UNLIKELY(x == NULL || nr == x->cap)) {
+                int32_t cap = x != NULL ? 2 * nr + 2 : HXCAP; /* With the header, a power of 2 bytes. */
+                x = mem_alloc(sizeof *x + cap * sizeof x->off[0]);
+                if (UNLIKELY(x == NULL)) {
+                        return;
+                }
+                if (nr > 0) {
+                        memcpy(x->off, ((struct hindex *)n->typedata)->off, nr * sizeof x->off[0]);
+                }
+                x->nr  = nr;
+                x->cap = cap;
+                mem_free(n->typedata);
+                n->typedata = x;
+        }
+        x->off[x->nr++] = off;
+}
+
+static void hindex_cut(struct node *n, int32_t nr) { /* Keeps the first nr entries. */
+        struct hindex *x = n->typedata;
+        if (LIKELY(x != NULL)) {
+                x->nr = min_32(x->nr, nr);
+        }
+}
+
+static void hindex_fini(struct node *n) {
+        mem_free(n->typedata);
+        n->typedata = NULL;
+}
+
+static int32_t hordinal(struct node *n, int32_t at) { /* Of the element at the given offset. */
+        struct hindex *x   = n->typedata;
+        int32_t        i   = 0;
+        int32_t        off = HHSIZE;
+        if (LIKELY(x != NULL && x->nr > 0)) {
+                int32_t lo = 0;
+                int32_t hi = x->nr;
+                while (hi - lo > 1) {
+                        int32_t mid = (lo + hi) / 2;
+                        if (x->off[mid] <= at) {
+                                lo = mid;
+                        } else {
+                                hi = mid;
+                        }
+                }
+                i   = lo * HSTEP;
+                off = x->off[lo];
+        }
+        for (; off < at; off += hlen(n->data + off), ++i) {
+                hindex_add(n, i, off);
+        }
+        ASSERT(off == at && i < hcnt(n));
+        return i;
+}
+
+/* Walks the elements. The end mark is visited too, with i == cnt. */
+#define HEAP_FOR(n, i, off) for (int32_t i = 0, off = HHSIZE; i <= hcnt(n); off += i < hcnt(n) ? hlen((n)->data + off) : 0, ++i)
+
+static bool heap_invariant(const struct node *n) {
+        struct hheader *oh   = n->data;
+        struct hindex  *x    = n->typedata;
+        int32_t         size = nsize(n);
+        int32_t         used = HHSIZE + HEND;
+        int32_t         nr   = 0;
+        uint8_t         item[size]; /* VLA. */
+        memset(item, 0, sizeof item);
+        if (oh->tail == HEAP_STALE || htail(hcnt(n)) > oh->tail * HWORD || hgap(n) < 0) {
+                printf("Wrong header: %i %i %i %i.\n", oh->tail, hcnt(n), oh->nr, oh->end);
+                return false;
+        }
+        if (x != NULL && (x->nr > x->cap || x->nr > hcnt(n) / HSTEP + 1)) {
+                printf("Wrong index: %i %i %i.\n", x->nr, x->cap, hcnt(n));
+                return false;
+        }
+        HEAP_FOR(n, i, off) {
+                struct hitem *it = n->data + off;
+                if (x != NULL && i % HSTEP == 0 && i / HSTEP < x->nr && x->off[i / HSTEP] != off) {
+                        printf("Wrong index at %d: %d %d.\n", i, x->off[i / HSTEP], off);
+                        return false;
+                }
+                if (i == hcnt(n) ? off != oh->end || it->klen != HEAP_END : off + hlen(it) > oh->end) {
+                        printf("Wrong element %d at %d: %d %d.\n", i, off, it->klen, it->vlen);
+                        return false;
+                }
+                if (i < hcnt(n) && hlive(n, i)) {
+                        item[off] = 1;
+                        used += hlen(it) + HRSIZE;
+                        ++nr;
+                }
+        }
+        if (nr != oh->nr || used != oh->used || hused(n, nr) > size) {
+                printf("Wrong items: nr: %d %d, used: %d %d.\n", nr, oh->nr, used, oh->used);
+                return false;
+        }
+        for (int32_t i = 0; i < nr; ++i) {
+                int32_t off = hat(n, i)->off;
+                if (off >= oh->end || item[off] != 1) {
+                        printf("Wrong rec at %d: %d.\n", i, off);
+                        return false;
+                }
+                item[off] = 0;
+                if (n->heads != NULL && n->heads->valid &&
+                    (i >= n->heads->cap || n->heads->h[i] != heads_head(n->heads, hitem(n, i)->data, hitem(n, i)->klen))) {
+                        printf("Wrong head at %d.\n", i);
+                        return false;
+                }
+        }
+        return true;
+}
+
+/* Slides the items down, closing the holes. The items below the first hole do not move and are not logged. */
+static int heap_compact(struct node *n, struct cap *cap) {
+        int32_t  to   = HHSIZE;
+        int32_t  cnt  = hcnt(n);
+        int32_t  from = 0; /* The first moved item. */
+        int32_t  len;
+        int16_t *idx  = mem_alloc(nsize(n) / HISIZE * sizeof idx[0]); /* Indices of the items in the directory. */
+        NINC(n, compact);
+        if (UNLIKELY(idx == NULL)) {
+                return ERROR(-ENOMEM);
+        }
+        for (int32_t i = 0; i < hnr(n); ++i) {
+                idx[hat(n, i)->off / HISIZE] = i;
+        }
+        hindex_cut(n, 0);
+        for (int32_t i = 0, live = 0, off = HHSIZE; i < cnt; ++i, off += len) {
+                len = hlen(n->data + off);
+                if (hlive(n, i)) {
+                        hindex_add(n, live++, to);
+                        if (off != to) {
+                                from = from ?: to;
+                                memmove(n->data + to, n->data + off, len); /* Down: the elements still to visit are above. */
+                                hat(n, idx[off / HISIZE])->off = to;
+                        }
+                        to += len;
+                }
+        }
+        mem_free(idx);
+        cnt = hnr(n);
+        htail_set(n, cnt);
+        hheader(n)->cnt = cnt;
+        if (cnt > 0) {
+                memset(n->data + nsize(n) - (cnt - 1) / 8 - 1, 0xff, (cnt - 1) / 8 + 1);
+                hlog(n, 0, cnt, cap);
+        }
+        hend_set(n, to, cap);
+        ext_merge(&cap->ext[VAL], from ?: to, to);
+        hshadow(n);
+        return 0;
+}
+
+static int32_t heap_append(struct node *n, int32_t i, int32_t off, int32_t len, struct cap *cap) { /* As the i-th element. */
+        htail_set(n, max_32(i + 1, hcnt(n)));
+        hindex_cut(n, i / HSTEP + 1);
+        hheader(n)->cnt = i + 1;
+        hset(n, i, true);
+        hlog(n, i, i + 1, cap);
+        hend_set(n, off + len, cap);
+        return off;
+}
+
+/* Replaces the holes [start, end), of the given total length, with an item and, if needed, a shorter hole. */
+static int32_t heap_reuse(struct node *n, int32_t start, int32_t end, int32_t off, int32_t total, int32_t len, struct cap *cap) {
+        int32_t rest = total - len;
+        int32_t next = start + 1 + (rest > 0);
+        int32_t cnt  = hcnt(n) + next - end;
+        NINC(n, hole_reuse);
+        htail_set(n, max_32(cnt, hcnt(n)));
+        hmove(n, end, next, hcnt(n));
+        if (rest > 0 || cnt != hcnt(n)) {
+                hindex_cut(n, start / HSTEP + 1);
+        }
+        hheader(n)->cnt = cnt;
+        hset(n, start, true);
+        if (rest > 0) {
+                hset(n, start + 1, false);
+                *(struct hitem *)(n->data + off + len) = (struct hitem){ .vlen = rest - HISIZE };
+                ext_merge(&cap->ext[VAL], off + len, off + len + HISIZE);
+        }
+        hlog(n, start, next == end ? next : max_32(cnt, next), cap);
+        return off;
+}
+
+/* Finds the space for an item, first fit. Leaves dir bytes in the gap. */
+static int32_t heap_place(struct node *n, int32_t len, int32_t dir, struct cap *cap) {
+        int32_t cnt = hcnt(n);
+        int32_t gap = hgap(n) - dir - hgrow(n, cnt + 1);
+        int32_t run = 0; /* The first of the current run of holes... */
+        int32_t at  = HHSIZE; /* ... and its offset. */
+        int     result;
+        if (gap >= len) {
+                return heap_append(n, cnt, hend(n), len, cap);
+        }
+        NINC(n, hole_scan);
+        HEAP_FOR(n, i, off) {
+                hindex_add(n, i, off);
+                if (i == cnt) {
+                        if (off - at + gap >= len) {
+                                return heap_append(n, run, at, len, cap);
+                        }
+                } else if (hlive(n, i)) {
+                        if (gap >= 0 && (off - at == len || off - at >= len + HISIZE)) {
+                                return heap_reuse(n, run, i, at, off - at, len, cap);
+                        }
+                        run = i + 1;
+                        at  = off + hlen(n->data + off);
+                }
+        }
+        result = heap_compact(n, cap);
+        if (UNLIKELY(result != 0)) {
+                return ERROR(result);
+        }
+        ASSERT(hgap(n) >= len + dir + hgrow(n, hcnt(n) + 1));
+        return heap_append(n, hcnt(n), hend(n), len, cap);
+}
+
+static void heap_put(struct node *n, int32_t off, const struct t2_rec *rec, struct cap *cap) {
+        struct hitem *it   = n->data + off;
+        int32_t       klen = buf_len(rec->key);
+        int32_t       vlen = buf_len(rec->val);
+        it->klen = klen;
+        it->vlen = vlen;
+        memcpy(it->data,        rec->key->addr, klen);
+        memcpy(it->data + klen, rec->val->addr, vlen);
+        ext_merge(&cap->ext[VAL], off, off + hlen(it));
+}
+
+static void heap_drop(struct node *n, int32_t at, struct cap *cap) {
+        int32_t i = hordinal(n, at);
+        ASSERT(hlive(n, i));
+        hset(n, i, false);
+        hlog(n, i, i + 1, cap);
+}
+
+static int heap_insert(struct slot *s, struct cap *cap) {
+        int             idx  = s->idx;
+        struct node    *n    = s->node;
+        struct hheader *oh   = hheader(n);
+        int32_t         len  = HISIZE + rec_len(&s->rec);
+        struct hrec    *rec;
+        int32_t         at;
+        ASSERT(idx <= oh->nr);
+        ASSERT(heap_invariant(n));
+        NINC(n, insert);
+        nrec(n, '+');
+        if (!heap_can_insert(s)) {
+                NINC(n, nospc);
+                return -ENOSPC;
+        }
+        at = heap_place(n, len, HRSIZE, cap);
+        if (UNLIKELY(at < 0)) {
+                return at;
+        }
+        rec = hat(n, idx); /* heap_place() can move the directory. */
+        lmove(n->data + hdirend(n), rec + 1, -HRSIZE);
+        *rec = (struct hrec){ .off = at };
+        heap_put(n, at, &s->rec, cap);
+        heads_insert(n, idx, oh->nr, s->rec.key->addr, buf_len(s->rec.key));
+        ++oh->nr;
+        oh->used += len + HRSIZE;
+        hshadow(n);
+        update_utmost(n, hnr(n), idx);
+        ASSERT(heap_invariant(n));
+        EXPENSIVE_ASSERT(is_sorted(n));
+        return 0;
+}
+
+/* The directory entry does not move. An item of the same length is overwritten. */
+static int heap_replace(struct slot *s, struct cap *cap) {
+        int             idx  = s->idx;
+        struct node    *n    = s->node;
+        struct hheader *oh   = hheader(n);
+        int32_t         len  = HISIZE + rec_len(&s->rec);
+        int32_t         old  = hlen(hitem(n, idx));
+        int32_t         at   = hat(n, idx)->off;
+        ASSERT(idx < oh->nr);
+        ASSERT(heap_invariant(n));
+        if (len != old) {
+                if (nsize(n) - hused(n, oh->nr + 1) < len) { /* The old item is still there when the new one is written. */
+                        NINC(n, nospc);
+                        return -ENOSPC;
+                }
+                at = heap_place(n, len, 0, cap);
+                if (UNLIKELY(at < 0)) {
+                        return at;
+                }
+        }
+        heap_put(n, at, &s->rec, cap);
+        if (len != old) {
+                heap_drop(n, hat(n, idx)->off, cap); /* heap_place() can move it. hordinal() can walk over the new item. */
+                hat(n, idx)->off = at;
+        }
+        oh->used += len - old;
+        hshadow(n);
+        heads_set(n, idx, s->rec.key->addr, buf_len(s->rec.key));
+        update_utmost(n, hnr(n), idx);
+        ASSERT(heap_invariant(n));
+        EXPENSIVE_ASSERT(is_sorted(n));
+        return 0;
+}
+
+static void heap_delete(struct slot *s, struct cap *cap) {
+        int             idx  = s->idx;
+        struct node    *n    = s->node;
+        struct hheader *oh   = hheader(n);
+        int32_t         dend = hdirend(n);
+        ASSERT(idx < oh->nr);
+        ASSERT(heap_invariant(n));
+        NINC(n, delete);
+        nrec(n, '-');
+        oh->used -= hlen(hitem(n, idx)) + HRSIZE;
+        heap_drop(n, hat(n, idx)->off, cap);
+        move(n->data, dend, (void *)hat(n, idx) - n->data, HRSIZE);
+        heads_delete(n, idx, oh->nr);
+        --oh->nr;
+        hshadow(n);
+        update_utmost(n, hnr(n), idx);
+        ASSERT(heap_invariant(n));
+        EXPENSIVE_ASSERT(is_sorted(n));
+}
+
+static int32_t heap_free(const struct node *n) {
+        return nsize(n) - hused(n, hnr(n));
+}
+
+static bool heap_can_merge(const struct node *n0, const struct node *n1) {
+        return hused(n0, hnr(n0) + hnr(n1)) + hheader(n1)->used <= nsize(n0) + HHSIZE + HEND;
+}
+
+static int heap_can_insert(const struct slot *s) {
+        return nsize(s->node) - hused(s->node, hnr(s->node) + 1) >= rec_len(&s->rec) + HISIZE + HRSIZE;
+}
+
+static bool heap_can_fit(const struct node *n, const struct rec_batch *del, const struct rec_batch *add) {
+        int32_t nr = add->nr - del->nr;
+        return nsize(n) - hused(n, hnr(n) + nr) >= add->klen + add->vlen - del->klen - del->vlen + nr * (HISIZE + HRSIZE);
+}
+
+struct hsort {
+        uint64_t      head;
+        struct hitem *it;
+};
+
+static int hsort_cmp(const void *a0, const void *a1) {
+        const struct hsort *h0 = a0;
+        const struct hsort *h1 = a1;
+        return (h0->head > h1->head) - (h0->head < h1->head) ?: mcmp(h0->it->data, h0->it->klen, h1->it->data, h1->it->klen);
+}
+
+/* The sequence comes from the disk and the log: check everything. n->ntype is not set yet. */
+static int heap_walk(struct node *n, int32_t size, struct hsort *sort, int32_t *nr, int32_t *end, int32_t *used, int32_t *out) {
+        int32_t cnt = 0;
+        int32_t off = HHSIZE;
+        hindex_cut(n, 0);
+        *nr   = 0;
+        *used = HHSIZE + HEND;
+        while (true) {
+                struct hitem *it = n->data + off;
+                if (UNLIKELY(off + HEND > size - htail(cnt))) {
+                        break;
+                } else if (it->klen == HEAP_END) {
+                        *end = off;
+                        *out = cnt;
+                        return 0;
+                } else if (UNLIKELY(off + HISIZE > size || off + hlen(it) + HEND > size - htail(cnt + 1))) {
+                        break;
+                } else if (hlive_with(n->data + size, cnt)) {
+                        if (sort != NULL) {
+                                sort[*nr] = (struct hsort){ .head = hhead(it->data, it->klen), .it = it };
+                        }
+                        ++*nr;
+                        *used += hlen(it) + HRSIZE;
+                }
+                hindex_add(n, cnt, off);
+                ++cnt;
+                off += hlen(it);
+        }
+        return ERROR_INFO(-EBADMSG, "Corrupt heap element %i at %i.", cnt, off);
+}
+
+static int heap_rebuild(struct node *n, int32_t size) {
+        struct hheader *oh   = n->data;
+        struct hsort   *sort = mem_alloc(size / HISIZE * sizeof sort[0]);
+        void           *dir;
+        int32_t         nr;
+        int32_t         end;
+        int32_t         used;
+        int32_t         cnt;
+        int             result;
+        if (sort == NULL) {
+                return ERROR(-ENOMEM);
+        }
+        result = heap_walk(n, size, sort, &nr, &end, &used, &cnt);
+        if (result == 0 && end + HEND + nr * HRSIZE > size - htail(cnt)) {
+                result = ERROR_INFO(-EBADMSG, "Corrupt heap node: nr: %i, end: %i.", nr, end);
+        }
+        if (result == 0) {
+                dir = n->data + size - htail(cnt);
+                qsort(sort, nr, sizeof sort[0], &hsort_cmp);
+                for (int32_t i = 0; i < nr; ++i) {
+                        if (i > 0 && hsort_cmp(&sort[i - 1], &sort[i]) == 0) {
+                                result = ERROR_INFO(-EBADMSG, "Duplicate heap key: %i of %i.", i, nr);
+                                break;
+                        }
+                        hat_with(dir, i)->off = (void *)sort[i].it - n->data;
+                }
+        }
+        mem_free(sort);
+        if (result == 0) {
+                oh->nr   = nr;
+                oh->end  = end;
+                oh->used = used;
+                oh->tail = htail(cnt) / HWORD;
+                oh->cnt  = cnt;
+        }
+        return result;
+}
+
+static int heap_validate(struct node *n, int32_t size) { /* Checks everything that updates rely on. */
+        struct hheader *oh   = n->data;
+        void           *dir  = n->data + size - oh->tail * HWORD;
+        int32_t         sum  = HHSIZE + HEND;
+        int32_t         nr;
+        int32_t         end;
+        int32_t         used;
+        int32_t         cnt;
+        int             result;
+        result = heap_walk(n, size, NULL, &nr, &end, &used, &cnt);
+        if (UNLIKELY(result != 0)) {
+                return result;
+        }
+        if (UNLIKELY(oh->nr != nr || oh->end != end)) {
+                return ERROR_INFO(-EBADMSG, "Corrupt heap header: nr: %i, end: %i.", oh->nr, oh->end);
+        }
+        if (UNLIKELY(oh->cnt != cnt)) {
+                return ERROR_INFO(-EBADMSG, "Corrupt heap header: cnt: %i (%i).", oh->cnt, cnt);
+        }
+        if (UNLIKELY(oh->used != used || oh->tail * HWORD < htail(cnt) ||
+                     end + HEND + nr * HRSIZE > size - oh->tail * HWORD)) {
+                return ERROR_INFO(-EBADMSG, "Corrupt heap header: used: %i, tail: %i.", oh->used, oh->tail);
+        }
+        for (int32_t i = 0; i < nr; ++i) {
+                int32_t       off = hat_with(dir, i)->off;
+                struct hitem *it  = n->data + off;
+                if (UNLIKELY(off < HHSIZE || off + HISIZE > end || off + hlen(it) > end)) {
+                        return ERROR_INFO(-EBADMSG, "Corrupt heap record %i at %i.", i, off);
+                }
+                sum += hlen(it) + HRSIZE;
+        }
+        return LIKELY(sum == used) ? 0 : ERROR_INFO(-EBADMSG, "Corrupt heap directory: %i (%i).", sum, used);
+}
+
+static int heap_load(struct node *n, const struct t2_node_type *nt) {
+        int32_t size   = 1 << nt->shift;
+        int     result = UNLIKELY(hheader(n)->tail == HEAP_STALE) ? heap_rebuild(n, size) : heap_validate(n, size);
+        if (UNLIKELY(result != 0)) {
+                hindex_fini(n); /* get() does not set ->ntype, hence, heap_fini() is not called. */
+        }
+        return result;
+}
+
+static void heap_make(struct node *n, struct cap *cap) {
+        ASSERT(nsize(n) <= HEAP_MAX_SIZE);
+        hheader(n)->tail = 0;
+        hheader(n)->nr   = 0;
+        hheader(n)->used = HHSIZE + HEND;
+        hheader(n)->cnt  = 0;
+        hend_set(n, HHSIZE, cap);
+        if (TRANSACTIONS) {
+                cap->ext[HDR].start = 0;
+                cap->ext[HDR].end = HHSIZE;
+        }
+        ASSERT(heap_invariant(n));
+        NINC(n, make);
+}
+
+static void heap_replay(struct node *n) {
+        hheader(n)->tail = HEAP_STALE;
+}
+
+static void heap_get(struct slot *s) {
+        struct node  *n  = s->node;
+        struct hitem *it = hitem(n, s->idx);
+        s->rec.key->addr = it->data;
+        s->rec.key->len  = it->klen;
+        s->rec.val->addr = it->data + it->klen;
+        s->rec.val->len  = it->vlen;
+        NINC(n, recget);
+}
+
+static int32_t heap_nr_nolock(const struct node *n) {
+        return min_32(hnr(n), (nsize(n) - HHSIZE) / HRSIZE);
+}
+
+static void heap_get_nolock(struct slot *s) {
+        struct node  *n    = s->node;
+        uint32_t      mask = nsize(n) - 1;
+        struct hitem *it   = hitem_clip(n, htop(n), s->idx, mask);
+        s->rec.key->addr = it->data;
+        s->rec.key->len  = it->klen;
+        buf_clip(s->rec.key, mask, n->data);
+        s->rec.val->addr = it->data + it->klen;
+        s->rec.val->len  = it->vlen;
+        buf_clip(s->rec.val, mask, n->data);
+}
+
+static bool heap_check(struct node *n) {
+        return ncheck(n);
+}
+
+static void heap_print(struct node *n) {
+        int32_t size = nsize(n);
+        header_print(n);
+        for (int32_t i = 0; i < hnr(n); ++i) {
+                struct hitem *it = hitem(n, i);
+                printf("        %4d %4d %4d %4d: ", i, hat(n, i)->off, it->klen, it->vlen);
+                range_print(n->data, size, it->data, it->klen);
+                printf(" ");
+                range_print(n->data, size, it->data + it->klen, it->vlen);
+                printf("\n");
+        }
+}
+
+static void heap_fini(struct node *n) {
+        SET0(hheader(n));
+        hindex_fini(n);
+}
+
+static int32_t heap_nr(const struct node *n) {
+        return hnr(n);
+}
+
+static int hkeycmp(struct node *n, int32_t top, int32_t idx, int32_t prefix, void *key, int32_t klen, uint32_t mask) {
+        struct hitem *it    = hitem_clip(n, top, idx, mask);
+        int32_t       koff  = ((void *)it->data - n->data + prefix) & mask;
+        int32_t       ksize = min_32((it->klen - prefix) & mask, mask + 1 - koff);
+        return mcmp(n->data + koff, ksize, key + prefix, klen - prefix);
+}
+
+static int hkeycmph(struct node *n, int32_t top, const struct heads *hb, int32_t idx, uint64_t head, int32_t prefix, void *key, int32_t klen, uint32_t mask) {
+        if (hb != NULL && LIKELY((uint32_t)idx < (uint32_t)hb->cap)) { /* Compare heads, see heads_update(). */
+                uint64_t h = READ_ONCE(hb->h[idx]);
+                if (LIKELY(h != head)) {
+                        CINC(heads_hit);
+                        return h < head ? -1 : +1;
+                }
+        }
+        CINC(heads_miss);
+        return hkeycmp(n, top, idx, prefix, key, klen, mask);
+}
+
+static bool heap_search(struct node *n, struct path *p, struct slot *out) {
+        struct t2_rec  *rec   = p->rec;
+        bool            found = false;
+        int             l     = -1;
+        void           *kaddr = rec->key->addr;
+        int32_t         klen  = rec->key->len;
+        int             cmp   = -1;
+        uint32_t        mask  = nsize(n) - 1;
+        int32_t         plen  = 0;
+        int32_t         nr    = hnr(n);
+        int32_t         top   = htop(n);
+        int             delta = nr + 1;
+        struct heads   *hb;
+        uint64_t        head  = 0;
+        int32_t         span;
+        ASSERT((nsize(n) & mask) == 0);
+        ASSERT(((uint64_t)n->data & mask) == 0);
+        if (UNLIKELY(nr == 0)) {
+                goto here;
+        } else if (LIKELY(n->radix != NULL && n->radix->prefix.len != -1)) {
+                int16_t ch;
+                plen = n->radix->prefix.len;
+                cmp = memcmp(n->radix->prefix.addr, kaddr, min_32(plen, klen)) ?: klen < plen ? +1 : 0;
+                if (UNLIKELY(cmp != 0)) {
+                        l = cmp > 0 ? -1 : nr - 1;
+                        goto here;
+                }
+                ch = LIKELY(klen > plen) ? ((uint8_t *)kaddr)[plen] : -1;
+                l     = n->radix->idx[ch].l;
+                delta = n->radix->idx[ch].delta;
+                if (UNLIKELY(l < 0)) {
+                        goto here;
+                }
+                hb = heads_get(n, plen, kaddr, klen, &head);
+                cmp = hkeycmph(n, top, hb, l, head, plen, kaddr, klen, mask);
+                if (cmp > 0) {
+                        l--;
+                } else if (cmp == 0) {
+                        found = true;
+                        goto here;
+                }
+                l = max_32(min_32(nr - 1, l), -1);
+                delta = min_32(delta, nr - l);
+        } else {
+                hb = heads_get(n, 0, kaddr, klen, &head);
+        }
+        node_counters(n, p, &out->rec, heap_free(n), nr, l, delta);
+        span = 1 << ilog2(delta);
+        if (span != delta && hkeycmph(n, top, hb, l + span, head, plen, kaddr, klen, mask) <= 0) {
+                l += delta - span;
+        }
+#define RANGE(x, prefetchp)                                                  \
+        case 1 << (x):                                                       \
+                span >>= 1;                                                  \
+                if (prefetchp) {                                             \
+                        __builtin_prefetch(hb != NULL ? (void *)&hb->h[l + span + (span >> 1)] : (void *)hrec_clip(n, top, l + span + (span >> 1), mask)); \
+                        __builtin_prefetch(hb != NULL ? (void *)&hb->h[l + span - (span >> 1)] : (void *)hrec_clip(n, top, l + span - (span >> 1), mask)); \
+                }                                                            \
+                cmp = hkeycmph(n, top, hb, l + span, head, plen, kaddr, klen, mask); \
+                if (cmp <= 0) {                                              \
+                        l += span;                                           \
+                        if (cmp == 0) {                                      \
+                                found = true;                                \
+                                goto here;                                   \
+                        }                                                    \
+                }                                                            \
+                __attribute__((fallthrough));
+        switch (span) {
+        default:
+                IMMANENTISE("Impossible span: %i.", span);
+                RANGE(16,  true)
+                RANGE(15,  true)
+                RANGE(14,  true)
+                RANGE(13,  true)
+                RANGE(12,  true)
+                RANGE(11,  true)
+                RANGE(10,  true)
+                RANGE( 9,  true)
+                RANGE( 8,  true)
+                RANGE( 7,  true)
+                RANGE( 6,  true)
+                RANGE( 5,  true)
+                RANGE( 4, false)
+                RANGE( 3, false)
+                RANGE( 2, false)
+                RANGE( 1, false)
+        case 1:
+                ;
+        }
+#undef RANGE
+ here:
+        out->idx = l;
+        if (0 <= l && l < nr) {
+                struct t2_buf *key  = out->rec.key;
+                struct t2_buf *val  = out->rec.val;
+                void          *orig = n->data;
+                struct hitem  *it   = hitem_clip(n, top, l, mask);
+                key->addr = it->data;
+                key->len  = it->klen;
+                buf_clip(key, mask, orig);
+                val->addr = it->data + it->klen;
+                val->len  = it->vlen;
+                buf_clip(val, mask, orig);
+                nrec(n, found ? '!' : '/');
+        }
+        return found;
+}
+
+static struct node_type_ops heap_ops = {
+        .insert     = &heap_insert,
+        .delete     = &heap_delete,
+        .replace    = &heap_replace,
+        .get        = &heap_get,
+        .load       = &heap_load,
+        .check      = &heap_check,
+        .make       = &heap_make,
+        .print      = &heap_print,
+        .fini       = &heap_fini,
+        .search     = &heap_search,
+        .can_merge  = &heap_can_merge,
+        .can_insert = &heap_can_insert,
+        .can_fit    = &heap_can_fit,
+        .nr         = &heap_nr,
+        .free       = &heap_free,
+        .nr_nolock  = &heap_nr_nolock,
+        .get_nolock = &heap_get_nolock,
+        .replay     = &heap_replay
+};
+
 /* @wal */
 
 #if ON_DARWIN
@@ -10433,6 +11390,9 @@ struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) { /* Replay
                                         return t2_apply(mod, txr);
                                 }
                                 memcpy(n->data + txr->off, txr->part.addr, txr->part.len);
+                                if (n->ntype->ops->replay != NULL) {
+                                        n->ntype->ops->replay(n);
+                                }
                                 return (void *)n; /* Return locked. */
                         } else {
                                 return EPTR(result);
@@ -14415,7 +15375,7 @@ static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const stru
                 key = *s.rec.key;
                 TREE_CHECK(n, i == 0 || buf_cmp(&prev, &key) < 0);
                 TREE_CHECK(n, i > 0 || is_leaf(n) || buf_len(&key) == 0);
-                TREE_CHECK(n, hb == NULL || (i < hb->cap && hb->h[i] == hhead(key.addr, key.len)));
+                TREE_CHECK(n, hb == NULL || (i < hb->cap && hb->h[i] == heads_head(hb, key.addr, key.len)));
                 if (i > 0 || is_leaf(n)) {
                         TREE_CHECK(n, lo == NULL || buf_cmp(lo, &key) <= 0);
                         TREE_CHECK(n, hi == NULL || buf_cmp(&key, hi) < 0);
@@ -14707,20 +15667,24 @@ static void gdelete_ut() {
  *     - insert() puts the record at the given index, and fails (with -ENOSPC) if and only if can_insert() is false;
  *     - can_fit() agrees with can_insert() for one record and with can_merge() for all the records of another node;
  *     - delete() removes the record at the given index;
+ *     - replace(), if any, changes the record at the given index, or fails (with -ENOSPC) and changes nothing;
  *     - get() returns the records of the model;
  *     - search() finds every present key and, for an absent key, returns the index of the last smaller key (or -1);
  *     - free() decreases on insert and increases on delete;
  *     - can_merge() is true if and only if the records of another node fit, and then shifting them all succeeds;
+ *     - for heap, a replay of the captured updates over any image of the node written since the first of them, and the
+ *       load after it, produce the same node;
  *     - fini() leaves a node that check() rejects.
  *
- * Radix maps and key heads (odir, internal nodes) are updated as unlock() does. Radix maps are built through NCALL(),
+ * Radix maps and key heads (odir and heap, internal nodes) are updated as unlock() does. Radix maps are built through NCALL(),
  * that is, only for the default format, if there is one.
  */
 enum {
         NF_KEY = 40,
         NF_VAL = 24,
         NF_MAX = 512,
-        NF_OPS = 20000
+        NF_OPS = 20000,
+        NF_LOG = 1000
 };
 
 struct nf_rec {
@@ -14730,9 +15694,18 @@ struct nf_rec {
         uint8_t val[NF_VAL];
 };
 
+struct nf_log { /* Captured updates. */
+        int32_t off;
+        int32_t len;
+        uint8_t data[1 << 12];
+};
+
 struct nf_node {
         struct node   n;
         struct cap    cap;
+        struct nf_log log[NF_LOG];
+        int32_t       log_nr;
+        void         *image; /* The node as written at some moment since the start of the log. */
         struct nf_rec rec[NF_MAX];
         int32_t       nr;
 };
@@ -14740,7 +15713,9 @@ struct nf_node {
 static struct t2_node_type nf_types[] = {
         { .id = 9,  .name = "ut-simple", .shift = 9, .ops = &simple_ops },
         { .id = 10, .name = "ut-lazy",   .shift = 9, .ops = &lazy_ops   },
-        { .id = 11, .name = "ut-odir",   .shift = 9, .ops = &odir_ops   }
+        { .id = 11, .name = "ut-odir",   .shift = 9, .ops = &odir_ops   },
+        { .id = 12, .name = "ut-heap",   .shift = 9, .ops = &heap_ops   },
+        { .id = 13, .name = "ut-heap-4", .shift = 12, .ops = &heap_ops  } /* Enough elements for hindex. */
 };
 
 static struct t2_node_type *nf_ntypes[] = {
@@ -14748,6 +15723,8 @@ static struct t2_node_type *nf_ntypes[] = {
         &nf_types[0],
         &nf_types[1],
         &nf_types[2],
+        &nf_types[3],
+        &nf_types[4],
         NULL
 };
 
@@ -14762,6 +15739,7 @@ static struct {
         struct t2           *mod;
         struct t2_node_type *nt;
         int                  level;
+        int32_t              plen; /* The prefix common to most keys. */
 } nf;
 
 static void nf_sync(struct nf_node *x) { /* As unlock() does. */
@@ -14769,6 +15747,67 @@ static void nf_sync(struct nf_node *x) { /* As unlock() does. */
                 radixmap_update(&x->n); /* Reads keys through NCALL(). */
         }
         heads_update(&x->n);
+}
+
+static void nf_log(struct nf_node *x, int32_t off, const void *data, int32_t len) {
+        struct nf_log *l = &x->log[x->log_nr++];
+        ASSERT(IS_IN(x->log_nr - 1, x->log) && 0 < len && len <= SOF(l->data));
+        l->off = off;
+        l->len = len;
+        memcpy(l->data, data, len);
+}
+
+static void nf_commit(struct nf_node *x) { /* As txadd() does. */
+        struct cap      *cap = &x->cap;
+        cap_normalise(cap, nsize(&x->n));
+        for (int i = 0; i < ARRAY_SIZE(cap->ext); ++i) {
+                struct ext *e = &cap->ext[i];
+                if (e->end > e->start) {
+                        nf_log(x, e->start, x->n.data + e->start, e->end - e->start);
+                }
+        }
+        SET0(cap);
+        cap_init(cap, nsize(&x->n));
+}
+
+/*
+ * Replays the log, over an image of the node taken after some of the logged updates, and checks that this produces the
+ * same node. Starts the log again.
+ */
+static void nf_replay(struct nf_node *x) {
+        struct node n    = x->n;
+        nf_commit(x);
+        if (nf.nt->ops == &heap_ops && x->image != NULL) {
+                n.data     = x->image;
+                n.typedata = NULL;
+                n.radix    = NULL;
+                n.heads    = NULL;
+                for (int32_t i = 0; i < x->log_nr; ++i) {
+                        memcpy(n.data + x->log[i].off, x->log[i].data, x->log[i].len);
+                        nf.nt->ops->replay(&n);
+                }
+                NF_ASSERT(nf.nt->ops->load(&n, nf.nt) == 0);
+                NF_ASSERT(heap_invariant(&n));
+                NF_ASSERT(hnr(&n) == hnr(&x->n) && hheader(&n)->used == hheader(&x->n)->used);
+                NF_ASSERT(hend(&n) == hend(&x->n) && hcnt(&n) == hcnt(&x->n)); /* Tails can differ. */
+                NF_ASSERT(FORALL(i, hcnt(&n), hlive(&n, i) == hlive(&x->n, i)));
+                NF_ASSERT(FORALL(i, hnr(&n), hat(&n, i)->off == hat(&x->n, i)->off));
+                for (int32_t i = 0; i < hnr(&n); ++i) {
+                        NF_ASSERT(memcmp(hitem(&n, i), hitem(&x->n, i), hlen(hitem(&n, i))) == 0);
+                }
+                hindex_fini(&n);
+        }
+        mem_free(x->image);
+        x->image  = NULL;
+        x->log_nr = 0;
+}
+
+static void nf_write(struct nf_node *x) { /* An image cannot have updates that are not in the log. */
+        nf_commit(x);
+        if (x->image == NULL) {
+                x->image = SAFE_ALLOC(mem_alloc_align(nsize(&x->n), nsize(&x->n)));
+        }
+        memcpy(x->image, x->n.data, nsize(&x->n));
 }
 
 static bool nf_insert(struct nf_node *x, struct nf_rec *r);
@@ -14802,6 +15841,7 @@ static void nf_make(struct nf_node *x) {
 }
 
 static void nf_fini(struct nf_node *x) {
+        nf_replay(x);
         nf.nt->ops->fini(&x->n);
         NF_ASSERT(!nf.nt->ops->check(&x->n));
         mem_free(x->n.radix);
@@ -14822,10 +15862,11 @@ static int nf_cmp(const struct nf_rec *a, const struct nf_rec *b) {
 }
 
 static void nf_random(struct nf_rec *r) { /* Few distinct first bytes, so that keys share prefixes. */
-        r->klen = 1 + rand() % NF_KEY;
+        int32_t plen = rand() % 64 != 0 ? nf.plen : rand() % (nf.plen + 1); /* Now and then, break the common prefix. */
+        r->klen = plen + 1 + rand() % (NF_KEY - plen);
         r->vlen = rand() % (NF_VAL + 1);
         for (int32_t i = 0; i < r->klen; ++i) {
-                r->key[i] = i < 2 ? 'a' + rand() % 4 : rand();
+                r->key[i] = i < plen ? 'p' : i < plen + 2 ? 'a' + rand() % 4 : rand();
         }
         for (int32_t i = 0; i < r->vlen; ++i) {
                 r->val[i] = rand();
@@ -14862,7 +15903,8 @@ static void nf_verify(struct nf_node *x) {
         if (hb != NULL && !hb->valid) {
                 hb = NULL;
         }
-        NF_ASSERT((hb != NULL) == (nf.nt->ops == &odir_ops && nf.level >= HEADS_MIN_LEVEL));
+        NF_ASSERT((hb != NULL) == ((nf.nt->ops == &odir_ops || nf.nt->ops == &heap_ops) && nf.level >= HEADS_MIN_LEVEL));
+        NF_ASSERT(hb == NULL || hb->plen == heads_prefix(&x->n));
         NF_ASSERT(nf.nt->ops->nr(&x->n) == x->nr);
         NF_ASSERT(nf.nt->ops->free(&x->n) >= 0);
         for (int32_t i = 0; i < x->nr; ++i) {
@@ -14873,7 +15915,7 @@ static void nf_verify(struct nf_node *x) {
                 nf.nt->ops->get(&s);
                 NF_ASSERT(buf_cmp(s.rec.key, &key) == 0);
                 NF_ASSERT(buf_cmp(s.rec.val, &val) == 0);
-                NF_ASSERT(hb == NULL || (i < hb->cap && hb->h[i] == hhead(key.addr, key.len)));
+                NF_ASSERT(hb == NULL || (i < hb->cap && hb->h[i] == heads_head(hb, key.addr, key.len)));
                 NF_ASSERT(nf_at(nf_search(x, &x->rec[i], &found), i) && (found || (nf.level > 0 && i == 0)));
         }
         for (int i = 0; i < 16; ++i) {
@@ -14898,13 +15940,15 @@ static bool nf_insert(struct nf_node *x, struct nf_rec *r) {
         bool          found;
         int32_t       free = nf.nt->ops->free(&x->n);
         int           can;
+        bool          fit;
         int           result;
         s.idx = nf_position(x, r, &found) + 1;
         if (found) {
                 return true;
         }
         can = nf.nt->ops->can_insert(&s);
-        NF_ASSERT(!!can == nf.nt->ops->can_fit(&x->n, &none, &one));
+        fit = nf.nt->ops->can_fit(&x->n, &none, &one);
+        NF_ASSERT(!!can == fit);
         result = nf.nt->ops->insert(&s, &x->cap);
         NF_ASSERT(result == 0 || result == -ENOSPC);
         NF_ASSERT((result == 0) == !!can);
@@ -14928,15 +15972,36 @@ static void nf_delete(struct nf_node *x, int32_t idx) {
         nf_sync(x);
 }
 
+static void nf_replace(struct nf_node *x, int32_t idx) { /* Another value for the same key. */
+        struct nf_rec r   = x->rec[idx];
+        struct t2_buf key = nf_key(&r);
+        struct t2_buf val;
+        struct slot   s   = { .node = &x->n, .idx = idx, .rec = { .key = &key, .val = &val } };
+        int           result;
+        r.vlen = rand() % (NF_VAL + 1);
+        for (int32_t i = 0; i < r.vlen; ++i) {
+                r.val[i] = rand();
+        }
+        val = nf_val(&r);
+        result = nf.nt->ops->replace(&s, &x->cap);
+        NF_ASSERT(result == 0 || result == -ENOSPC);
+        if (result == 0) {
+                x->rec[idx] = r;
+        }
+        nf_sync(x);
+}
+
 static void nf_merge(struct nf_node *x, struct nf_node *y) { /* Move all records of y to x (keys of y are greater). */
         struct rec_batch none = {};
         struct rec_batch all  = { .nr = y->nr };
         bool             can  = nf.nt->ops->can_merge(&x->n, &y->n);
+        bool             fit;
         for (int32_t i = 0; i < y->nr; ++i) {
                 all.klen += y->rec[i].klen;
                 all.vlen += y->rec[i].vlen;
         }
-        NF_ASSERT(can == nf.nt->ops->can_fit(&x->n, &none, &all));
+        fit = nf.nt->ops->can_fit(&x->n, &none, &all);
+        NF_ASSERT(can == fit);
         while (can && y->nr > 0) { /* As merge() does, through the operations of the format. */
                 struct nf_rec r = y->rec[0];
                 nf_delete(y, 0);
@@ -14962,8 +16027,18 @@ static void nf_format(void) {
                                 full = 2;
                         }
                 }
+                if (nf.nt->ops->replace != NULL && x->nr > base && rand() % 4 == 0) {
+                        nf_replace(x, base + rand() % (x->nr - base));
+                }
+                if (rand() % 4 == 0) { /* Otherwise, the next operation is in the same transaction. */
+                        nf_commit(x);
+                }
+                if (rand() % 64 == 0) {
+                        nf_write(x);
+                }
                 if (i % 100 == 0) {
                         nf_verify(x);
+                        nf_replay(x);
                 }
         }
         while (x->nr > base) { /* Delete from both ends and the middle. */
@@ -15002,7 +16077,10 @@ static void node_format_ut() {
                         char label[32];
                         snprintf(label, sizeof label, "%s/%i", nf.nt->name + 3, nf.level);
                         utest(label);
-                        nf_format();
+                        for (int j = 0; j < 3; ++j) {
+                                nf.plen = (int[]){ 0, 12, MAX_PREFIX + 2 }[j];
+                                nf_format();
+                        }
                 }
         }
         utest("fini");
