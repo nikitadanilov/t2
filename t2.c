@@ -5869,13 +5869,16 @@ static int cache_load(struct t2 *mod) {
                 cds_hlist_for_each_entry_2(n, head, hash) {
                         /* Not DIRTY: write-back can clean a replayed node before it is reached here. */
                         if (READ_ONCE(n->flags) & REPLAYED) {
-                                int result = 0;
-                                node_lock(n);
-                                if ((n->flags & (REPLAYED|HEARD_BANSHEE)) == REPLAYED) { /* Not dying or recycled. */
-                                        n->flags &= ~REPLAYED;
-                                        result = NCALLD(n, check(n)) ? NCALLD(n, load(n, n->ntype)) : ERROR(-EIO);
+                                bool loaded = false;
+                                int  result = lock(n, WRITE); /* COW: load() can modify a node that is being written. */
+                                if (LIKELY(result == 0)) {
+                                        if ((n->flags & (REPLAYED|HEARD_BANSHEE)) == REPLAYED) { /* Not dying or recycled. */
+                                                n->flags &= ~REPLAYED;
+                                                result = NCALLD(n, check(n)) ? NCALLD(n, load(n, n->ntype)) : ERROR(-EIO);
+                                                loaded = result == 0;
+                                        }
+                                        unlock_unsafe(n, !loaded);
                                 }
-                                node_unlock(n);
                                 if (UNLIKELY(result != 0)) {
                                         return ERROR(result);
                                 }
@@ -16681,6 +16684,38 @@ static void nf_format(void) {
         mem_free(y);
 }
 
+/* A replayed node is loaded while its image is being written: the image must not change. */
+static void nf_cache_load(void) {
+        enum { NR = 10 };
+        struct t2_node_type *nt   = nf.nt;
+        int32_t              size = 1 << nt->shift;
+        struct cap           cap  = {};
+        void                *copy = SAFE_ALLOC(mem_alloc(size));
+        void                *image;
+        taddr_t              addr = SCALL(nf.mod, alloc, nt->shift, nt->shift);
+        struct node         *n;
+        ASSERT(EISOK(addr));
+        n = SAFE_ALLOC(allocat(1, 0, nf.mod, nt, addr, &cap));
+        ASSERT(EISOK(n) && copy != NULL);
+        for (int32_t i = 0; i < NR; ++i) {
+                struct t2_buf buf = BUF_VAL(i);
+                struct slot   s   = { .node = n, .idx = i, .rec = { .key = &buf, .val = &buf } };
+                NOFAIL(SAFE_ALLOC(heap_insert(&s, &cap)));
+        }
+        heap_replay(n);
+        image = n->data;
+        memcpy(copy, image, size);
+        n->flags |= REPLAYED|PAGING; /* Not queued: nothing writes it. */
+        NOFAIL(SAFE_ALLOC(cache_load(nf.mod)));
+        ASSERT(!(n->flags & (REPLAYED|PAGING)));
+        ASSERT(n->data != image && memcmp(image, copy, size) == 0);
+        ASSERT(nr(n) == NR && ncheck(n) && is_sorted(n));
+        mem_free(image);
+        mem_free(copy);
+        ndelete(n);
+        put(n);
+}
+
 static void node_format_ut() {
         if (!usuite("node-format"))
                 return;
@@ -16698,6 +16733,13 @@ static void node_format_ut() {
                                 nf_format();
                         }
                 }
+        }
+        nf.nt    = &nf_types[4];
+        nf.ops   = nf.nt->ops;
+        nf.level = 0;
+        if (nf_native()) {
+                utest("cache-load");
+                nf_cache_load();
         }
         utest("fini");
         t2_fini(nf.mod);
