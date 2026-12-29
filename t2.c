@@ -6610,8 +6610,8 @@ static int ll_mkfs(struct t2 *mod) { /* ll_start and ll_shift have already been 
 
 static int ll_scan(struct t2 *mod) {
         struct ll *ll = &mod->ll;
-        uint64_t min_seq = UINT64_MAX;
-        uint64_t max_seq = 0;
+        int64_t min_seq = INT64_MAX;
+        int64_t max_seq = 0;
 
         for (int32_t i = 0; i < ll_nr(ll); ++i) {
                 struct ll_header *lh = ll_header(ll_at(ll, i));
@@ -18804,6 +18804,35 @@ static void utlls_check(struct ll_stream *s, int32_t k) {
         ASSERT(s->idx == utlls[k].idx1 && s->offset == utlls[k].off1);
 }
 
+/* Two pending nodes, on both sides of the wrap of the ring. */
+static void ll_ut_scan(struct t2 *mod) {
+        struct ll    *ll   = &mod->ll;
+        int64_t       seq  = ll_nr(ll) - 1;
+        struct node  *n[2] = { ll_at(ll, seq), ll_at(ll, seq + 1) };
+        uint64_t      old[2];
+        int64_t       head;
+        int64_t       tail;
+        ASSERT(ll->head == 0 && ll->last == 0);
+        for (int i = 0; i < 2; ++i) {
+                lock_nofail(n[i]);
+                old[i] = ll_header(n[i])->seq;
+                ll_header(n[i])->seq = seq + i;
+                ll_header(n[i])->tail++;
+        }
+        mutex_lock(&ll->lock);
+        NOFAIL(ll_scan(mod));
+        head = ll->head;
+        tail = ll->tail;
+        ll->head = ll->tail = ll->last = ll->flushed = 0;
+        mutex_unlock(&ll->lock);
+        for (int i = 0; i < 2; ++i) {
+                ll_header(n[i])->seq = old[i];
+                ll_header(n[i])->tail--;
+                unlock(n[i], WRITE);
+        }
+        ASSERT(head == seq && tail == seq + 2);
+}
+
 static void ll_stream_ut() {
         if (!usuite("ll-stream"))
                 return;
@@ -18827,6 +18856,8 @@ static void ll_stream_ut() {
         struct ll_stream  s     = {};
         struct ll_stream  r     = {};
         utlls_nr = 0;
+        utest("scan");
+        ll_ut_scan(mod);
         /* Nothing is parked and the tail is never advanced, so neither ll_writer() nor ll_worker() touches the nodes. */
         for (int64_t i = first; i < first + UTLLS_NODES; i++) { /* As ll_buf_write() does. */
                 lock_nofail(ll_at(ll, i));
