@@ -571,7 +571,7 @@ struct node_type_ops {
         void    (*get)       (struct slot *);
         int     (*load)      (struct node *, const struct t2_node_type *);
         bool    (*check)     (struct node *);
-        void    (*make)      (struct node *, struct cap *);
+        int     (*make)      (struct node *, struct cap *);
         void    (*print)     (struct node *);
         void    (*fini)      (struct node *n);
         bool    (*search)    (struct node *n, struct path *p, struct slot *out);
@@ -764,6 +764,7 @@ struct node {
         struct radixmap           *radix;
         struct node              **hint; /* Children hints, see hint_peek(). */
         struct heads              *heads; /* Key heads, see heads_update(). */
+        struct iorder             *order; /* The order of keys in the internal format. */
         lsn_t                      lsn_lo;
         lsn_t                      lsn_hi;
         uint64_t                   cookie;
@@ -1303,7 +1304,7 @@ static void simple_delete(struct slot *s, struct cap *cap);
 static void simple_get(struct slot *s);
 static void simple_get_nolock(struct slot *s);
 static int32_t simple_nr_nolock(const struct node *n);
-static void simple_make(struct node *n, struct cap *cap);
+static int simple_make(struct node *n, struct cap *cap);
 static int simple_load(struct node *n, const struct t2_node_type *nt);
 static bool simple_check(struct node *n);
 static bool simple_search(struct node *n, struct path *p, struct slot *out);
@@ -1323,7 +1324,7 @@ static void lazy_get_nolock(struct slot *s);
 static int32_t lazy_nr_nolock(const struct node *n);
 static int lazy_load(struct node *n, const struct t2_node_type *nt);
 static bool lazy_check(struct node *n);
-static void lazy_make(struct node *n, struct cap *cap);
+static int lazy_make(struct node *n, struct cap *cap);
 static void lazy_print(struct node *n);
 static void lazy_fini(struct node *n);
 static bool lazy_search(struct node *n, struct path *p, struct slot *out);
@@ -1347,7 +1348,7 @@ static int32_t internal_nr_nolock(const struct node *n);
 static void internal_get_nolock(struct slot *s);
 static int internal_load(struct node *n, const struct t2_node_type *nt);
 static bool internal_check(struct node *n);
-static void internal_make(struct node *n, struct cap *cap);
+static int internal_make(struct node *n, struct cap *cap);
 static void internal_print(struct node *n);
 static void internal_fini(struct node *n);
 static bool internal_search(struct node *n, struct path *p, struct slot *out);
@@ -1355,7 +1356,7 @@ static int heap_insert(struct slot *s, struct cap *cap);
 static void heap_delete(struct slot *s, struct cap *cap);
 static int heap_replace(struct slot *s, struct cap *cap);
 static int heap_load(struct node *n, const struct t2_node_type *nt);
-static void heap_make(struct node *n, struct cap *cap);
+static int heap_make(struct node *n, struct cap *cap);
 static bool heap_can_merge(const struct node *n0, const struct node *n1);
 static void heap_get(struct slot *s);
 static void heap_get_nolock(struct slot *s);
@@ -1376,7 +1377,7 @@ static void odir_get_nolock(struct slot *s);
 static int32_t odir_nr_nolock(const struct node *n);
 static int odir_load(struct node *n, const struct t2_node_type *nt);
 static bool odir_check(struct node *n);
-static void odir_make(struct node *n, struct cap *cap);
+static int odir_make(struct node *n, struct cap *cap);
 static void odir_print(struct node *n);
 static void odir_fini(struct node *n);
 static bool odir_search(struct node *n, struct path *p, struct slot *out);
@@ -2583,8 +2584,14 @@ static struct node *allocat(uint32_t id, int8_t level, struct t2 *mod, struct t2
                 };
                 n->ntype = ntype;
                 cap_init(cap, nsize(n));
-                NCALLD(n, make(n, cap));
-                unlock(n, WRITE);
+                int result = NCALLD(n, make(n, cap));
+                unlock_unsafe(n, result != 0);
+                if (UNLIKELY(result != 0)) {
+                        SET0(cap);
+                        ndelete(n);
+                        put(n);
+                        return EPTR(result);
+                }
                 node_state_print(n, 'a');
                 CINC(l[level].allocated);
         }
@@ -6293,7 +6300,7 @@ static int sb_load(struct node *n, const struct t2_node_type *nt) {
         return ok ? 0 : ERROR_INFO(-EINVAL, "Super-block does not match the registered types or version: %i.", sb->version, 0);
 }
 
-static void sb_make(struct node *n, struct cap *cap) {
+static int sb_make(struct node *n, struct cap *cap) {
         struct sb    *sb = seg_sb(n);
         struct header h  = sb->head;
         *sb = (struct sb) {
@@ -6321,6 +6328,7 @@ static void sb_make(struct node *n, struct cap *cap) {
         sb->root[SB_TREE_ID] = SB_ADDR;
         cap->ext[HDR].start  = 0;
         cap->ext[HDR].end    = sizeof *sb;
+        return 0;
 }
 
 static void sb_print(struct node *n) {
@@ -6546,7 +6554,7 @@ static int ll_node_load(struct node *n, const struct t2_node_type *nt) {
                                                            n->addr, lh->seq);
 }
 
-static void ll_node_make(struct node *n, struct cap *cap) {
+static int ll_node_make(struct node *n, struct cap *cap) {
         struct ll        *ll = &n->mod->ll;
         struct ll_header *lh = ll_header(n);
 
@@ -6557,6 +6565,7 @@ static void ll_node_make(struct node *n, struct cap *cap) {
         lh->head  = SOF(*lh);
         cap->ext[HDR].start = SOF(lh->h);
         cap->ext[HDR].end   = SOF(*lh);
+        return 0;
 }
 
 static void ll_node_print(struct node *n) {
@@ -8410,6 +8419,7 @@ static void pool_clean(struct t2 *mod) {
                         mem_free(n->radix);
                         mem_free(n->hint);
                         mem_free(n->heads);
+                        mem_free(n->order);
                         mem_free(n->data);
                         mem_free(n);
                 }
@@ -8963,7 +8973,7 @@ static void simple_get(struct slot *s) {
         CINC(l[sh->head.level].recget);
 }
 
-static void simple_make(struct node *n, struct cap *cap) {
+static int simple_make(struct node *n, struct cap *cap) {
         int32_t         size = nsize(n);
         struct sheader *sh   = simple_header(n);
         sh->dir_off = SOF(*sh) + (size - SOF(*sh)) / 2;
@@ -8976,6 +8986,7 @@ static void simple_make(struct node *n, struct cap *cap) {
                 cap->ext[DIR].start = sh->dir_off;
                 cap->ext[DIR].end = sh->dir_off + sizeof *sat(sh, 0);
         }
+        return 0;
 }
 
 static int simple_load(struct node *n, const struct t2_node_type *nt) {
@@ -9554,16 +9565,16 @@ static bool lazy_check(struct node *n) {
         return ncheck(n);
 }
 
-static void lazy_make(struct node *n, struct cap *cap) {
+static int lazy_make(struct node *n, struct cap *cap) {
         lheader(n)->nr = 0;
         if (TRANSACTIONS) {
                 cap->ext[HDR].start = 0;
                 cap->ext[HDR].end = HSIZE;
         }
-        int result = lazy_parse(n, n->ntype); /* TODO: Handle errors properly. */
-        ASSERT(result == 0);
-        ASSERT(lazy_invariant(n));
+        int result = lazy_parse(n, n->ntype);
+        ASSERT(result != 0 || lazy_invariant(n));
         NINC(n, make);
+        return result;
 }
 
 static void lazy_print(struct node *n) {
@@ -10258,7 +10269,7 @@ static bool odir_check(struct node *n) {
         return ncheck(n);
 }
 
-static void odir_make(struct node *n, struct cap *cap) {
+static int odir_make(struct node *n, struct cap *cap) {
         ASSERT(nsize(n) <= INT16_MAX);
         oheader(n)->nr   = 0;
         oheader(n)->used = OHSIZE;
@@ -10270,6 +10281,7 @@ static void odir_make(struct node *n, struct cap *cap) {
         }
         ASSERT(odir_invariant(n));
         NINC(n, make);
+        return 0;
 }
 
 static void odir_print(struct node *n) {
@@ -11133,7 +11145,7 @@ static int heap_load(struct node *n, const struct t2_node_type *nt) {
         return result;
 }
 
-static void heap_make(struct node *n, struct cap *cap) {
+static int heap_make(struct node *n, struct cap *cap) {
         ASSERT(nsize(n) <= HEAP_MAX_SIZE);
         hheader(n)->tail = 0;
         hheader(n)->nr   = 0;
@@ -11146,6 +11158,7 @@ static void heap_make(struct node *n, struct cap *cap) {
         }
         ASSERT(heap_invariant(n));
         NINC(n, make);
+        return 0;
 }
 
 static void heap_replay(struct node *n) {
@@ -11355,25 +11368,37 @@ static struct node_type_ops heap_ops = {
 /* @internal */
 
 /*
- * The format of internal nodes is optimised for lookups.
+ * The format of internal nodes is optimised for lookups and for the size of the log.
  *
  *     | iheader | key | key | ... | key | free | slot | ... | slot | slot |
  *
- * Keys are sorted and adjacent: a key ends where the next one starts. Slots go from the end of the node down, in the same
- * order, so that an index in the heads (see heads_update()) is an index of a slot. A value is always an address. Insertion
- * and deletion move the keys and the slots above the index. Everything is logged: there is nothing to rebuild on load.
+ * Keys and slots are in the order of insertion, which appends one of each. Deletion clears the address in the slot: ->koff
+ * stays, because a key ends where the key of the next slot starts. Cleared slots and their keys are removed by compaction,
+ * in place, when there is no space to append, except that the cleared slots at the end are removed at once.
+ *
+ * The order of keys is kept in memory: iorder has the indices of the slots with addresses, sorted by key. It is built on
+ * load, after which there is no way to work without it, hence, it is allocated in advance, for as many slots as fit in the
+ * node. As the radixmap and the heads, it stays with the struct node when that is recycled, because of racing readers.
+ *
+ * Lookup finds the position in the heads (see heads_update()), then goes to iorder and to the slot.
  */
 
 struct iheader {
         struct header head;
-        uint16_t      nr;
+        uint16_t      nr;  /* Number of slots, including the cleared ones. */
         uint16_t      end; /* Offset of the end of the last key. */
 };
 
 struct islot {
         uint16_t koff;
-        taddr_t  addr;
+        taddr_t  addr; /* 0: cleared. */
 } PACKED;
+
+struct iorder {
+        int32_t  nr;    /* Number of records. */
+        int32_t  dead;  /* Size of the cleared slots and their keys. */
+        uint16_t idx[];
+};
 
 enum {
         IHSIZE = SOF(struct iheader),
@@ -11388,38 +11413,43 @@ static struct iheader *iheader(const struct node *n) {
         return n->data;
 }
 
-static int32_t inr(const struct node *n) {
-        return iheader(n)->nr;
+static struct islot *islot_with(void *terminus, int32_t i) {
+        return (struct islot *)terminus - i - 1;
 }
 
-static int32_t iend(const struct node *n) {
-        return iheader(n)->end;
+static struct islot *islot(const struct node *n, int32_t i) {
+        return islot_with(n->data + nsize(n), i);
 }
 
-static struct islot *islot_with(void *terminus, int32_t idx) {
-        return (struct islot *)terminus - idx - 1;
+static struct islot *islot_clip(const struct node *n, int32_t i, uint32_t mask) { /* For racing readers. */
+        return n->data + min_32((mask + 1 - (i + 1) * ISSIZE) & mask, mask + 1 - ISSIZE);
 }
 
-static struct islot *islot(const struct node *n, int32_t idx) {
-        return islot_with(n->data + nsize(n), idx);
+static int32_t iklen(const struct node *n, int32_t i) { /* Of the i-th slot, which can be cleared. */
+        const struct iheader *ih = iheader(n);
+        return (i + 1 < ih->nr ? islot(n, i + 1)->koff : ih->end) - islot(n, i)->koff;
 }
 
-static struct islot *islot_clip(const struct node *n, int32_t idx, uint32_t mask) { /* For racing readers. */
-        return n->data + min_32((mask + 1 - (idx + 1) * ISSIZE) & mask, mask + 1 - ISSIZE);
+static int32_t iorder_cap(int32_t size) {
+        return size / ISSIZE;
 }
 
-static int32_t ikend(const struct node *n, int32_t idx) { /* Where the key ends. */
-        return idx + 1 < inr(n) ? islot(n, idx + 1)->koff : iend(n);
+static int32_t iorder_at(const struct node *n, int32_t idx, uint32_t mask) { /* For racing readers. */
+        const struct iorder *o = rcu_dereference(n->order);
+        return LIKELY(o != NULL && (uint32_t)idx < (uint32_t)iorder_cap(mask + 1)) ? READ_ONCE(o->idx[idx]) : 0;
 }
 
-static int32_t ikend_clip(const struct node *n, int32_t idx, uint32_t mask) {
-        return idx + 1 < inr(n) ? islot_clip(n, idx + 1, mask)->koff : iend(n);
-}
-
-static void ilog(struct node *n, int32_t idx, int32_t nr, int32_t start, int32_t end, struct cap *cap) { /* The slots [idx, nr). */
-        ext_merge(&cap->ext[HDR], SOF(struct header), IHSIZE);
-        ext_merge(&cap->ext[KEY], start, end);
-        ext_merge(&cap->ext[DIR], nsize(n) - nr * ISSIZE, nsize(n) - idx * ISSIZE);
+static int iorder_init(struct node *n, int32_t size) {
+        if (n->order == NULL) {
+                struct iorder *o = mem_alloc(sizeof *o + iorder_cap(size) * sizeof o->idx[0]);
+                if (UNLIKELY(o == NULL)) {
+                        return ERROR(-ENOMEM);
+                }
+                rcu_assign_pointer(n->order, o);
+        }
+        n->order->nr   = 0;
+        n->order->dead = 0;
+        return 0;
 }
 
 static bool internal_valid(const void *data, int32_t size) {
@@ -11439,23 +11469,51 @@ static bool internal_valid(const void *data, int32_t size) {
 }
 
 static bool internal_invariant(const struct node *n) {
-        const struct heads *hb = n->heads;
-        return internal_valid(n->data, nsize(n)) &&
-                (hb == NULL || !hb->valid ||
-                 (inr(n) <= hb->cap &&
-                  FORALL(i, inr(n), hb->h[i] == heads_head(hb, n->data + islot(n, i)->koff, ikend(n, i) - islot(n, i)->koff))));
+        const struct heads  *hb   = n->heads;
+        const struct iorder *o    = n->order;
+        int32_t              nr   = iheader(n)->nr;
+        int32_t              live = 0;
+        int32_t              dead = 0;
+        uint8_t              seen[nr + 1]; /* VLA. */
+        if (!internal_valid(n->data, nsize(n)) || o == NULL || o->nr > nr) {
+                return false;
+        }
+        memset(seen, 0, sizeof seen);
+        for (int32_t i = 0; i < nr; ++i) {
+                if (islot(n, i)->addr != 0) {
+                        ++live;
+                } else {
+                        dead += ISSIZE + iklen(n, i);
+                }
+        }
+        for (int32_t i = 0; i < o->nr; ++i) {
+                int32_t x = o->idx[i];
+                if (x >= nr || islot(n, x)->addr == 0 || seen[x]++ != 0) {
+                        return false;
+                }
+                if (hb != NULL && hb->valid &&
+                    (i >= hb->cap || hb->h[i] != heads_head(hb, n->data + islot(n, x)->koff, iklen(n, x)))) {
+                        return false;
+                }
+        }
+        return live == o->nr && dead == o->dead && (nr == 0 || islot(n, nr - 1)->addr != 0);
 }
 
-static int32_t internal_free(const struct node *n) {
-        return nsize(n) - iend(n) - inr(n) * ISSIZE;
+static int32_t igap(const struct node *n) { /* Between the keys and the slots. */
+        return nsize(n) - iheader(n)->end - iheader(n)->nr * ISSIZE;
+}
+
+static int32_t internal_free(const struct node *n) { /* As if compacted. */
+        return igap(n) + n->order->dead;
 }
 
 static int32_t internal_nr(const struct node *n) {
-        return inr(n);
+        const struct iorder *o = rcu_dereference(n->order);
+        return LIKELY(o != NULL) ? READ_ONCE(o->nr) : 0; /* NULL only for a racing reader. */
 }
 
 static bool internal_can_merge(const struct node *n0, const struct node *n1) {
-        return internal_free(n0) >= iend(n1) - IHSIZE + inr(n1) * ISSIZE;
+        return internal_free(n0) >= nsize(n1) - IHSIZE - internal_free(n1);
 }
 
 static int internal_can_insert(const struct slot *s) {
@@ -11466,31 +11524,107 @@ static bool internal_can_fit(const struct node *n, const struct rec_batch *del, 
         return internal_free(n) >= add->klen - del->klen + (add->nr - del->nr) * ISSIZE;
 }
 
-/* Moves the keys from the given index on by delta bytes. */
-static void ishift(struct node *n, int32_t idx, int32_t delta) {
-        if (delta != 0) {
-                move(n->data, idx < inr(n) ? islot(n, idx)->koff : iend(n), iend(n), delta);
-                for (int32_t i = idx; i < inr(n); ++i) {
-                        islot(n, i)->koff += delta;
+static void ilog(struct node *n, enum ext_id id, int32_t start, int32_t end, struct cap *cap) { /* The slots [start, end). */
+        ext_merge(&cap->ext[id], nsize(n) - end * ISSIZE, nsize(n) - start * ISSIZE);
+}
+
+/* Slides the remaining keys and slots over the cleared ones. Those before the first cleared slot do not move. */
+static void internal_compact(struct node *n, struct cap *cap) {
+        struct iheader *ih    = iheader(n);
+        struct iorder  *o     = n->order;
+        int32_t         nr    = ih->nr;
+        int32_t         to    = 0;
+        int32_t         end   = IHSIZE;
+        int32_t         first = -1;
+        int32_t         start = 0;
+        int32_t         words = nr / 64 + 1;
+        uint64_t        hole[words]; /* VLA: the cleared slots... */
+        uint16_t        sum[words];  /* ... and their number below each word. */
+        memset(hole, 0, sizeof hole);
+        for (int32_t i = 0; i < nr; ++i) {
+                struct islot slot = *islot(n, i);
+                int32_t      klen = iklen(n, i); /* The next slot is not overwritten yet. */
+                if (slot.addr == 0) {
+                        hole[i / 64] |= 1ull << (i % 64);
+                        if (first < 0) {
+                                first = to;
+                                start = end;
+                        }
+                        continue;
+                } else if (first >= 0) {
+                        memmove(n->data + end, n->data + slot.koff, klen);
+                        *islot(n, to) = (struct islot){ .koff = end, .addr = slot.addr };
                 }
-                iheader(n)->end += delta;
+                ++to;
+                end += klen;
+        }
+        for (int32_t w = 0, count = 0; w < words; ++w) {
+                sum[w] = count;
+                count += __builtin_popcountll(hole[w]);
+        }
+        for (int32_t i = 0; i < o->nr; ++i) {
+                int32_t x = o->idx[i];
+                o->idx[i] = x - sum[x / 64] - __builtin_popcountll(hole[x / 64] & ((1ull << (x % 64)) - 1));
+        }
+        ASSERT(first >= 0 && to == o->nr);
+        ih->nr  = to;
+        ih->end = end;
+        o->dead = 0;
+        ext_merge(&cap->ext[HDR], SOF(struct header), IHSIZE);
+        ext_merge(&cap->ext[KEY], start, end);
+        ilog(n, DIR, first, to, cap);
+        NINC(n, compact);
+}
+
+static void iadd(struct node *n, int32_t idx, const struct t2_rec *rec, struct cap *cap) {
+        struct iheader *ih   = iheader(n);
+        struct iorder  *o    = n->order;
+        int32_t         klen = buf_len(rec->key);
+        struct islot    slot = {};
+        ASSERT(buf_len(rec->val) <= SOF(slot.addr)); /* Without the high zeroes, see addr_buf(). */
+        if (UNLIKELY(igap(n) < klen + ISSIZE)) {
+                internal_compact(n, cap);
+        }
+        ASSERT(igap(n) >= klen + ISSIZE && o->nr < iorder_cap(nsize(n)));
+        slot.koff = ih->end; /* After compaction. */
+        memcpy(&slot.addr, rec->val->addr, buf_len(rec->val));
+        ASSERT(slot.addr != 0);
+        memcpy(n->data + slot.koff, rec->key->addr, klen);
+        *islot(n, ih->nr) = slot;
+        memmove(&o->idx[idx + 1], &o->idx[idx], (o->nr - idx) * sizeof o->idx[0]);
+        o->idx[idx] = ih->nr;
+        ++o->nr;
+        ext_merge(&cap->ext[HDR], SOF(struct header), IHSIZE);
+        ext_merge(&cap->ext[KEY], ih->end, ih->end + klen);
+        ilog(n, DIR, ih->nr, ih->nr + 1, cap);
+        ++ih->nr;
+        ih->end += klen;
+}
+
+static void idel(struct node *n, int32_t idx, struct cap *cap) {
+        struct iheader *ih = iheader(n);
+        struct iorder  *o  = n->order;
+        int32_t         x  = o->idx[idx];
+        o->dead += ISSIZE + iklen(n, x);
+        --o->nr;
+        memmove(&o->idx[idx], &o->idx[idx + 1], (o->nr - idx) * sizeof o->idx[0]);
+        if (x + 1 < ih->nr) {
+                islot(n, x)->addr = 0;
+                ilog(n, VAL, x, x + 1, cap); /* Far from the slots that iadd() logs. */
+        } else {
+                do {
+                        o->dead -= ISSIZE + iklen(n, ih->nr - 1);
+                        ih->end  = islot(n, ih->nr - 1)->koff;
+                        --ih->nr;
+                } while (ih->nr > 0 && islot(n, ih->nr - 1)->addr == 0);
+                ext_merge(&cap->ext[HDR], SOF(struct header), IHSIZE);
         }
 }
 
-static void iset(struct node *n, int32_t idx, int32_t koff, const struct t2_rec *rec) {
-        struct islot *slot = islot(n, idx);
-        ASSERT(buf_len(rec->val) == SOF(slot->addr));
-        slot->koff = koff;
-        memcpy(&slot->addr, rec->val->addr, sizeof slot->addr);
-        memcpy(n->data + koff, rec->key->addr, buf_len(rec->key));
-}
-
 static int internal_insert(struct slot *s, struct cap *cap) {
-        int          idx  = s->idx;
-        struct node *n    = s->node;
-        int32_t      nr   = inr(n);
-        int32_t      koff = idx < nr ? islot(n, idx)->koff : iend(n);
-        ASSERT(0 <= idx && idx <= nr);
+        int          idx = s->idx;
+        struct node *n   = s->node;
+        ASSERT(0 <= idx && idx <= n->order->nr);
         ASSERT(internal_invariant(n));
         NINC(n, insert);
         nrec(n, '+');
@@ -11498,58 +11632,41 @@ static int internal_insert(struct slot *s, struct cap *cap) {
                 NINC(n, nospc);
                 return -ENOSPC;
         }
-        ishift(n, idx, buf_len(s->rec.key));
-        memmove(islot(n, nr), islot(n, nr - 1), (nr - idx) * ISSIZE);
-        iheader(n)->nr = nr + 1;
-        iset(n, idx, koff, &s->rec);
-        ilog(n, idx, nr + 1, koff, iend(n), cap);
-        heads_insert(n, idx, nr, s->rec.key->addr, buf_len(s->rec.key));
-        update_utmost(n, nr + 1, idx);
+        iadd(n, idx, &s->rec, cap);
+        heads_insert(n, idx, n->order->nr - 1, s->rec.key->addr, buf_len(s->rec.key));
+        update_utmost(n, n->order->nr, idx);
         ASSERT(internal_invariant(n));
         EXPENSIVE_ASSERT(is_sorted(n));
         return 0;
 }
 
 static void internal_delete(struct slot *s, struct cap *cap) {
-        int          idx  = s->idx;
-        struct node *n    = s->node;
-        int32_t      nr   = inr(n);
-        int32_t      koff = islot(n, idx)->koff;
-        int32_t      klen = ikend(n, idx) - koff;
-        ASSERT(0 <= idx && idx < nr);
+        int          idx = s->idx;
+        struct node *n   = s->node;
+        ASSERT(0 <= idx && idx < n->order->nr);
         ASSERT(internal_invariant(n));
         NINC(n, delete);
         nrec(n, '-');
-        memmove(islot(n, nr - 2), islot(n, nr - 1), (nr - idx - 1) * ISSIZE);
-        iheader(n)->nr = nr - 1;
-        ishift(n, idx, -klen); /* After the move, to leave the freed slot, which is not logged, unchanged. */
-        ilog(n, idx, nr - 1, koff, iend(n), cap);
-        heads_delete(n, idx, nr);
-        update_utmost(n, nr - 1, idx);
+        idel(n, idx, cap);
+        heads_delete(n, idx, n->order->nr + 1);
+        update_utmost(n, n->order->nr, idx);
         ASSERT(internal_invariant(n));
         EXPENSIVE_ASSERT(is_sorted(n));
 }
 
 static int internal_replace(struct slot *s, struct cap *cap) {
-        int          idx   = s->idx;
-        struct node *n     = s->node;
-        int32_t      koff  = islot(n, idx)->koff;
-        int32_t      delta = buf_len(s->rec.key) - (ikend(n, idx) - koff);
-        ASSERT(0 <= idx && idx < inr(n));
+        int          idx = s->idx;
+        struct node *n   = s->node;
+        ASSERT(0 <= idx && idx < n->order->nr);
         ASSERT(internal_invariant(n));
-        if (UNLIKELY(internal_free(n) < delta)) {
+        if (UNLIKELY(internal_free(n) < buf_len(s->rec.key) - iklen(n, n->order->idx[idx]))) {
                 NINC(n, nospc);
                 return -ENOSPC;
         }
-        ishift(n, idx + 1, delta);
-        iset(n, idx, koff, &s->rec);
-        if (delta != 0) {
-                ilog(n, idx, inr(n), koff, iend(n), cap);
-        } else {
-                ilog(n, idx, idx + 1, koff, ikend(n, idx), cap);
-        }
+        idel(n, idx, cap);
+        iadd(n, idx, &s->rec, cap);
         heads_set(n, idx, s->rec.key->addr, buf_len(s->rec.key));
-        update_utmost(n, inr(n), idx);
+        update_utmost(n, n->order->nr, idx);
         ASSERT(internal_invariant(n));
         EXPENSIVE_ASSERT(is_sorted(n));
         return 0;
@@ -11557,47 +11674,108 @@ static int internal_replace(struct slot *s, struct cap *cap) {
 
 static void internal_get(struct slot *s) {
         struct node  *n    = s->node;
-        struct islot *slot = islot(n, s->idx);
+        int32_t       x    = n->order->idx[s->idx];
+        struct islot *slot = islot(n, x);
         s->rec.key->addr = n->data + slot->koff;
-        s->rec.key->len  = ikend(n, s->idx) - slot->koff;
+        s->rec.key->len  = iklen(n, x);
         s->rec.val->addr = &slot->addr;
         s->rec.val->len  = SOF(slot->addr);
         NINC(n, recget);
 }
 
 static int32_t internal_nr_nolock(const struct node *n) {
-        return min_32(inr(n), (nsize(n) - IHSIZE) / ISSIZE);
+        return min_32(internal_nr(n), iorder_cap(nsize(n)));
+}
+
+static void ikey_clip(const struct node *n, int32_t x, uint32_t mask, struct t2_buf *key) { /* Of the x-th slot. */
+        const struct iheader *ih   = iheader(n);
+        int32_t               koff = islot_clip(n, x, mask)->koff;
+        key->addr = n->data + koff;
+        key->len  = (x + 1 < ih->nr ? islot_clip(n, x + 1, mask)->koff : ih->end) - koff;
+        buf_clip(key, mask, n->data);
 }
 
 static void internal_get_nolock(struct slot *s) {
-        struct node  *n    = s->node;
-        uint32_t      mask = nsize(n) - 1;
-        struct islot *slot = islot_clip(n, s->idx, mask);
-        int32_t       koff = slot->koff & mask;
-        s->rec.key->addr = n->data + koff;
-        s->rec.key->len  = ikend_clip(n, s->idx, mask) - koff;
-        buf_clip(s->rec.key, mask, n->data);
-        s->rec.val->addr = &slot->addr;
-        s->rec.val->len  = SOF(slot->addr);
+        struct node *n    = s->node;
+        uint32_t     mask = nsize(n) - 1;
+        int32_t      x    = iorder_at(n, s->idx, mask);
+        ikey_clip(n, x, mask, s->rec.key);
+        s->rec.val->addr = &islot_clip(n, x, mask)->addr;
+        s->rec.val->len  = SOF(taddr_t);
+}
+
+struct isort {
+        uint64_t head;
+        void    *key;
+        uint16_t klen;
+        uint16_t idx;
+};
+
+static int isort_cmp(const void *a0, const void *a1) {
+        const struct isort *s0 = a0;
+        const struct isort *s1 = a1;
+        return (s0->head > s1->head) - (s0->head < s1->head) ?: mcmp(s0->key, s0->klen, s1->key, s1->klen);
 }
 
 static int internal_load(struct node *n, const struct t2_node_type *nt) { /* n->ntype is not set yet. */
-        struct iheader *ih = n->data;
-        return LIKELY(internal_valid(ih, 1 << nt->shift)) ? 0 :
-                ERROR_INFO(-EBADMSG, "Corrupt internal node: nr: %i, end: %i.", ih->nr, ih->end);
+        struct iheader *ih       = n->data;
+        int32_t         size     = 1 << nt->shift;
+        void           *terminus = n->data + size;
+        int32_t         end      = ih->end;
+        struct iorder  *o;
+        struct isort   *sort;
+        int             result;
+        if (UNLIKELY(!internal_valid(ih, size))) {
+                return ERROR_INFO(-EBADMSG, "Corrupt internal node: nr: %i, end: %i.", ih->nr, ih->end);
+        }
+        result = iorder_init(n, size);
+        if (UNLIKELY(result != 0)) {
+                return result;
+        }
+        sort = mem_alloc((ih->nr + 1) * sizeof sort[0]);
+        if (UNLIKELY(sort == NULL)) {
+                return ERROR(-ENOMEM);
+        }
+        o = n->order;
+        for (int32_t i = ih->nr - 1; i >= 0; --i) {
+                struct islot *slot = islot_with(terminus, i);
+                int32_t       klen = end - slot->koff;
+                void         *key  = n->data + slot->koff;
+                if (LIKELY(slot->addr != 0)) {
+                        sort[o->nr++] = (struct isort){ .head = hhead(key, klen), .key = key, .klen = klen, .idx = i };
+                } else {
+                        o->dead += ISSIZE + klen;
+                }
+                end = slot->koff;
+        }
+        qsort(sort, o->nr, sizeof sort[0], &isort_cmp);
+        for (int32_t i = 0; i < o->nr; ++i) {
+                if (UNLIKELY(i > 0 && isort_cmp(&sort[i - 1], &sort[i]) == 0)) {
+                        result = ERROR_INFO(-EBADMSG, "Duplicate internal key: %i of %i.", i, o->nr);
+                        o->nr = 0;
+                        break;
+                }
+                o->idx[i] = sort[i].idx;
+        }
+        mem_free(sort);
+        return result;
 }
 
 static bool internal_check(struct node *n) {
         return ncheck(n);
 }
 
-static void internal_make(struct node *n, struct cap *cap) {
+static int internal_make(struct node *n, struct cap *cap) {
+        int result = iorder_init(n, nsize(n));
         ASSERT(nsize(n) <= INTERNAL_MAX_SIZE);
-        iheader(n)->nr  = 0;
-        iheader(n)->end = IHSIZE;
-        ext_merge(&cap->ext[HDR], 0, IHSIZE);
-        ASSERT(internal_invariant(n));
-        NINC(n, make);
+        if (LIKELY(result == 0)) {
+                iheader(n)->nr  = 0;
+                iheader(n)->end = IHSIZE;
+                ext_merge(&cap->ext[HDR], 0, IHSIZE);
+                ASSERT(internal_invariant(n));
+                NINC(n, make);
+        }
+        return result;
 }
 
 static void internal_print(struct node *n) {
@@ -11606,14 +11784,17 @@ static void internal_print(struct node *n) {
 
 static void internal_fini(struct node *n) {
         SET0(iheader(n));
+        if (n->order != NULL) {
+                n->order->nr = 0;
+        }
 }
 
 static int ikeycmp(struct node *n, int32_t idx, int32_t prefix, void *key, int32_t klen, uint32_t mask) {
-        int32_t start = islot_clip(n, idx, mask)->koff;
-        int32_t koff  = (start + prefix) & mask;
-        int32_t ksize = min_32((ikend_clip(n, idx, mask) - start - prefix) & mask, mask + 1 - koff);
+        struct t2_buf k;
+        ikey_clip(n, iorder_at(n, idx, mask), mask, &k);
         CINC(heads_miss);
-        return mcmp(n->data + koff, ksize, key + prefix, klen - prefix);
+        prefix = min_32(prefix, k.len); /* Shorter only when racing. */
+        return mcmp(k.addr + prefix, k.len - prefix, key + prefix, klen - prefix);
 }
 
 /*
@@ -11628,7 +11809,7 @@ static bool internal_search(struct node *n, struct path *p, struct slot *out) {
         uint32_t         mask  = nsize(n) - 1;
         struct radixmap *m     = n->radix;
         bool             found = false;
-        int32_t          nr    = inr(n);
+        int32_t          nr    = internal_nr_nolock(n);
         int32_t          l     = -1;
         int32_t          delta = nr + 1;
         int32_t          plen  = 0;
@@ -15324,7 +15505,7 @@ static void traverse_ut() {
         buf_init_str(&cpy, copy);
         n.mod = mod;
         utest("prepare");
-        NCALL(&n, make(&n, &m));
+        UT_NOFAIL(NCALL(&n, make(&n, &m)));
         ht_insert(&mod->ht, &n, ht_bucket(&mod->ht, n.addr));
         for (int i = 0; i < 20; ++i, key0[0] += 2) {
                 struct path p = { .rec = &s.rec };
@@ -16194,9 +16375,14 @@ static void nf_heap_same(struct node *n, struct node *m) {
 }
 
 static void nf_internal_same(struct node *n, struct node *m) {
-        NF_ASSERT(inr(n) == inr(m) && iend(n) == iend(m));
-        NF_ASSERT(memcmp(n->data + IHSIZE, m->data + IHSIZE, iend(n) - IHSIZE) == 0);
-        NF_ASSERT(memcmp(islot(n, inr(n) - 1), islot(m, inr(m) - 1), inr(n) * ISSIZE) == 0);
+        int32_t nr = iheader(n)->nr;
+        NF_ASSERT(internal_invariant(n));
+        NF_ASSERT(iheader(n)->nr == iheader(m)->nr && iheader(n)->end == iheader(m)->end);
+        NF_ASSERT(memcmp(n->data + IHSIZE, m->data + IHSIZE, iheader(n)->end - IHSIZE) == 0);
+        NF_ASSERT(memcmp(islot(n, nr - 1), islot(m, nr - 1), nr * ISSIZE) == 0);
+        NF_ASSERT(n->order->nr == m->order->nr && n->order->dead == m->order->dead);
+        NF_ASSERT(memcmp(n->order->idx, m->order->idx, n->order->nr * sizeof n->order->idx[0]) == 0);
+        mem_free(n->order);
 }
 
 /*
@@ -16211,13 +16397,14 @@ static void nf_replay(struct nf_node *x) {
                 n.typedata = NULL;
                 n.radix    = NULL;
                 n.heads    = NULL;
+                n.order    = NULL;
                 for (int32_t i = 0; i < x->log_nr; ++i) {
                         memcpy(n.data + x->log[i].off, x->log[i].data, x->log[i].len);
                         if (nf.ops->replay != NULL) {
                                 nf.ops->replay(&n);
                         }
                 }
-                NF_ASSERT(nf.ops->load(&n, nf.nt) == 0);
+                NF_ASSERT(SAFE_ALLOC(nf.ops->load(&n, nf.nt)) == 0);
                 (nf.ops == &heap_ops ? nf_heap_same : nf_internal_same)(&n, &x->n);
         }
         mem_free(x->image);
@@ -16251,14 +16438,14 @@ static void nf_make(struct nf_node *x) {
         h->ntype = nf.nt->id;
         h->level = nf.level;
         cap_init(&x->cap, nsize(&x->n));
-        nf.ops->make(&x->n, &x->cap);
-        NF_ASSERT(nf.ops->load(&x->n, nf.nt) == 0);
+        NF_ASSERT(SAFE_ALLOC(nf.ops->make(&x->n, &x->cap)) == 0);
+        NF_ASSERT(SAFE_ALLOC(nf.ops->load(&x->n, nf.nt)) == 0);
         nf_sync(x);
         NF_ASSERT(nf.ops->check(&x->n));
         NF_ASSERT(nf.ops->nr(&x->n) == 0);
         NF_ASSERT(0 < nf.ops->free(&x->n) && nf.ops->free(&x->n) < nsize(&x->n));
         if (nf.level > 0) { /* As in a tree, the first key of an internal node is empty. */
-                struct nf_rec first = { .klen = 0, .vlen = sizeof(taddr_t) };
+                struct nf_rec first = { .klen = 0, .vlen = sizeof(taddr_t), .val = { 1 } }; /* 0 is not an address. */
                 NF_ASSERT(nf_insert(x, &first));
         }
 }
@@ -16269,6 +16456,7 @@ static void nf_fini(struct nf_node *x) {
         NF_ASSERT(!nf.ops->check(&x->n));
         mem_free(x->n.radix);
         mem_free((void *)((uintptr_t)x->n.heads & ~HEADS_SKIP));
+        mem_free(x->n.order);
         mem_free(x->n.data);
 }
 
