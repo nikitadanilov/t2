@@ -11966,7 +11966,7 @@ struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) { /* Replay
                         int result = lock(n, WRITE);
                         if (LIKELY(result == 0)) {
                                 if (UNLIKELY(n->flags & HEARD_BANSHEE)) { /* Evicted before it was locked, see put_final(). */
-                                        unlock(n, WRITE);
+                                        unlock_unsafe(n, true); /* Replayed, but not loaded: see cache_load(). */
                                         put(n);
                                         return t2_apply(mod, txr);
                                 }
