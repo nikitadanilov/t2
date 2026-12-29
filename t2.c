@@ -13191,7 +13191,7 @@ static int wal_buf_replay(struct wal_te *en, void *space, void *scratch, int len
         bool                   footer = false;
         ASSERT((en->flags & (FORCE|STEAL)) == 0); /* Redo-Noundo */
         if (wal_rtype(&h->h) == COMPRS) {
-                if (len != en->buf_size || h->data.nob < SOF(*h) || h->data.nob > en->buf_size) {
+                if (h->data.nob < SOF(*h) || h->data.nob > len) { /* The last group in the file can be short. */
                         LOG(en->mod, "Wrong compressed buffer: %i %i", len, h->data.nob);
                         return ERROR(-EIO);
                 }
@@ -17628,6 +17628,42 @@ static void wal_ut_replay_alloc(void) {
         t2_fini(mod);
 }
 
+/* Only the compressed bytes of a group are written: the last one in a file is shorter than the buffer. */
+static void wal_ut_short_group(void) {
+        enum { RAW = SOF(struct wal_header) + SOF(struct wal_rec_header) };
+        struct t2         *mod     = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        struct wal_te     *en      = COF(mod->te, struct wal_te, base);
+        ZSTD_CCtx         *cctx    = ZSTD_createCCtx();
+        uint8_t            raw[RAW] = {};
+        void              *group   = SAFE_ALLOC(mem_alloc(BUF_SIZE));
+        void              *scratch = SAFE_ALLOC(mem_alloc(BUF_SIZE));
+        struct t2_ll_buf   accum   = {};
+        struct wal_header *h       = group;
+        int                nob;
+        ASSERT(cctx != NULL && group != NULL && scratch != NULL);
+        *(struct wal_rec_header *)(raw + SOF(*h)) = (struct wal_rec_header) {
+                .head  = wal_head(FOOTER, BUF_SIZE - RAW),
+                .magix = REC_MAGIX,
+                .lsn   = 1
+        };
+        nob = wal_compress(cctx, group + SOF(*h), BUF_SIZE - SOF(*h), raw + SOF(*h), RAW - SOF(*h), 1);
+        ASSERT(!ZSTD_isError(nob));
+        nob += SOF(*h);
+        *h = (struct wal_header) {
+                .h    = { .head = wal_head(COMPRS, sizeof(struct hdata)), .magix = REC_MAGIX, .lsn = 1 },
+                .data = { .start = 1, .end = 1, .nob = nob, .crc = crc32(crc32(0L, Z_NULL, 0), raw + SOF(*h), RAW - SOF(*h)) }
+        };
+        ll_buf_init(&accum);
+        ASSERT(wal_buf_replay(en, group, scratch, BUF_SIZE, &accum) == 0);
+        ASSERT(wal_buf_replay(en, group, scratch, nob, &accum) == 0);
+        ASSERT(wal_buf_replay(en, group, scratch, nob - 1, &accum) == -EIO);
+        ll_buf_fini(mod, &accum);
+        ZSTD_freeCCtx(cctx);
+        mem_free(scratch);
+        mem_free(group);
+        t2_fini(mod);
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -17667,6 +17703,8 @@ static void wal_open_ut() {
         }
         utest("small-log");
         wal_ut_small_log();
+        utest("short-group");
+        wal_ut_short_group();
         utest("replay-alloc");
         wal_ut_replay_alloc();
         utest("no-groups");
