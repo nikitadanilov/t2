@@ -2270,7 +2270,7 @@ static bool is_stable(const struct node *n) {
 
 static uint64_t node_seq(const struct node *n) {
         uint64_t seq = READ_ONCE(n->seq);
-        read_fence(); /* TODO: issue barriers per path validity check, not per level. */
+        read_fence(); /* Before the node is read. */
         return seq & ~(uint64_t)1;
 }
 
@@ -2288,10 +2288,8 @@ static void node_seq_increase_end(struct node *n) {
         nrec(n, ')');
 }
 
-static bool node_seq_is_valid(const struct node *n, uint64_t expected) {
-        uint64_t seq;
-        read_fence();
-        seq = READ_ONCE(n->seq);
+static bool node_seq_is_valid(const struct node *n, uint64_t expected) { /* The caller issues read_fence(). */
+        uint64_t seq = READ_ONCE(n->seq);
         nrec((void *)n, seq == expected ? '=' : '?');
         return seq == expected;
 }
@@ -3579,12 +3577,13 @@ static enum policy_id policy_select(const struct path *p, int idx) {
 
 /* @tree */
 
-static bool page_seq_is_valid(const struct page *g) {
-        return node_seq_is_valid(g->node, g->seq + !!(g->lm == WRITE));
+static bool page_seq_is_valid(const struct page *g) { /* ->lm is set by planning, before the node is locked. */
+        return node_seq_is_valid(g->node, g->seq + !!(g->taken == WRITE));
 }
 
+/* Checks that the path is descending before locking it. Only a hint, without a barrier: path_is_valid() follows. */
 static bool rung_precheck(const struct rung *r, int idx) {
-        struct node *n = r->page.node; /* Check that the path is descending before locking it. */
+        struct node *n = r->page.node;
         return page_seq_is_valid(&r->page) && (idx > 0 ? level(n) + 1 == level((r - 1)->page.node) : true);
 }
 
@@ -3920,7 +3919,7 @@ static bool rung_is_valid(const struct path *p, int i) {
         struct page       *left     = brother((struct rung *)r, LEFT);
         struct page       *right    = brother((struct rung *)r, RIGHT);
         bool               is_valid = page_seq_is_valid(&r->page) && brother_is_valid(left) && brother_is_valid(right);
-        ASSERT(is_valid && r->page.lm == WRITE ? rung_validity_invariant(p, i) : true);
+        ASSERT(is_valid && r->page.taken == WRITE ? rung_validity_invariant(p, i) : true);
         return is_valid;
 }
 
@@ -3974,6 +3973,7 @@ static void path_add(struct path *p, struct node *n, uint64_t flags) {
 }
 
 static bool path_is_valid(const struct path *p) {
+        read_fence(); /* One for all nodes: after they were read, before their sequence numbers are. */
         return p->rung[0].page.node->addr == p->tree->root && FORALL(i, p->used + 1, rung_is_valid(p, i));
 }
 
@@ -4745,6 +4745,7 @@ static int cookie_node_complete(struct path *p, struct node *n) {
         switch (p->opt) {
         case LOOKUP:
                 result = found ? val_copy(r, n, &s) : -ENOENT;
+                read_fence();
                 if (!page_seq_is_valid(&rung->page)) { /* No need to run full path_is_valid(). */
                         result = -ESTALE;
                 }
@@ -4779,6 +4780,7 @@ static int cookie_node_complete(struct path *p, struct node *n) {
                         }
                 } else {
                         result = p->opt == INSERT ? -EEXIST : -ENOENT;
+                        read_fence();
                         if (!page_seq_is_valid(&rung->page)) { /* As for LOOKUP: n could change under the search. */
                                 result = -ESTALE;
                         }
