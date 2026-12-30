@@ -1426,6 +1426,7 @@ static void wal_print   (struct t2_te *engine);
 static void wal_pulse   (struct t2 *mod);
 static void wal_compression_set(struct t2_te *engine, int level);
 static lsn_t wal_lsn(struct t2_te *engine);
+static bool wal_is_valid(const struct t2_te *engine);
 static void wal_tx_attach(struct t2 *mod, struct t2_tx *tx, int32_t nob, struct t2_txrec *txr, int32_t nr);
 static int  wal_ll_reserve(struct t2_te *engine, struct t2_tx *trax, int32_t nodes);
 static void wal_ll_add    (struct t2_te *engine, struct t2_tx *trax, int16_t user, const struct t2_buf *rec);
@@ -1580,6 +1581,12 @@ enum {
 };
 
 enum {
+        SB_SHIFT    = 15, /* 32KB */
+        SB_SIZE     = 1 << SB_SHIFT,
+        WAL_BUF_MIN = 2 * SB_SIZE /* mkfs logs the entire super-block in one group. */
+};
+
+enum {
         DEFAULT_CSHIFT                  =         22,
         DEFAULT_MIN_RADIX_LEVEL         =          2,
         DEFAULT_SHEPHERD_SHIFT          =          3,
@@ -1620,6 +1627,13 @@ const double DEFAULT_WAL_SYNC_AGE  = 0.1;
 #define ENABLED(swtch) do { if (swtch) { DECIDE(flags, "Enabled:  " #swtch "\n"); } } while (0)
 #define SWITCH(swtch) DECIDE(flags, "%s " #swtch "\n", (swtch) ? "Enabled: " : "Disabled:")
 
+static bool conf_is_valid(const struct t2_conf *conf) {
+        return  conf->hshift > 0 && conf->cshift > 0 && conf->ishift >= 0 && conf->min_radix_level >= 0 && conf->scan_run >= 0 &&
+                /* Each queue feeds a non-empty set of queues of the next level, see sh_init(). */
+                0 <= conf->cache_shepherd_shift && conf->cache_shepherd_shift <= conf->cache_briard_shift &&
+                conf->cache_briard_shift <= conf->cache_buhund_shift && conf->cache_shepherd_shift + conf->cache_briard_shift <= 32;
+}
+
 struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
         struct t2 *mod;
         if (param->no_te != (param->conf.te == NULL && param->te_type == NULL)) {
@@ -1633,6 +1647,42 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
              param->wal_threshold_paged != 0 || param->wal_threshold_page != 0 || param->wal_threshold_log_syncd != 0 || param->wal_threshold_log_sync)) {
                 CONFLICT(flags, "wal parameters set, but transaction engine is not wal or pre-configured.");
         }
+        if (param->conf.storage != NULL) {
+                if (param->storage_type != NULL || param->file_storage_path != NULL || param->file_storage_frag_nr != 0) {
+                        CONFLICT(flags, "Both storage and storage parameters are specified.");
+                }
+        } else {
+                SETIF0DEFAULT(flags, param, storage_type, "file", "s");
+                if (!strcmp(param->storage_type, "file")) {
+                        struct t2_storage *storage;
+                        SETIF0DEFAULT(flags, param, file_storage_path, "./pages/p", "s");
+                        storage = file_storage_prep(param->file_storage_path, param->file_storage_frag_nr);
+                        if (storage == NULL) {
+                                CONFLICT(flags, "file_storage_frag_nr is not supported.");
+                        }
+                        SET(flags, param, conf.storage, storage, "p", "file storage");
+                } else {
+                        CONFLICT(flags, "only \"file\" storage type is supported.");
+                }
+        }
+        SETIF0DEFAULT(flags, param, conf.cshift,                DEFAULT_CSHIFT,          "d");
+        SETIF0       (flags, param, conf.hshift,                param->conf.cshift,      "d", "sized to cache");
+        SETIF0       (flags, param, conf.ishift,                param->conf.cshift,      "d", "sized to cache");
+        SETIF0DEFAULT(flags, param, conf.min_radix_level,       DEFAULT_MIN_RADIX_LEVEL, "d");
+        SETIF0DEFAULT(flags, param, conf.cache_shepherd_shift,  DEFAULT_SHEPHERD_SHIFT,  "d");
+        SETIF0DEFAULT(flags, param, conf.cache_briard_shift,    DEFAULT_BRIARD_SHIFT,    "d");
+        SETIF0DEFAULT(flags, param, conf.cache_buhund_shift,    DEFAULT_BUHUND_SHIFT,    "d");
+        SETIF0DEFAULT(flags, param, conf.cache_direct,          DEFAULT_DIRECT,          "d");
+        if (param->conf.cache_buhund_shift < param->conf.cache_briard_shift) {
+                CONFLICT(flags, "buhund shift is less than briard shift.");
+        }
+        if (param->conf.cache_briard_shift < param->conf.cache_shepherd_shift) {
+                CONFLICT(flags, "briard shift is less than shepherd shift.");
+        }
+        if (!conf_is_valid(&param->conf)) {
+                CONFLICT(flags, "invalid cache parameters.");
+        }
+        /* Last: wal_prep() deletes the old log. */
         if (param->conf.te != NULL) {
                 if (param->te_type != NULL) {
                         CONFLICT(flags, "Both te type and te are specified.");
@@ -1666,6 +1716,15 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         if (param->wal_log_size & (param->wal_log_size - 1)) {
                                 CONFLICT(flags, "wal_log_size is not a power of 2.");
                         }
+                        if (param->wal_log_size < param->wal_log_nr) {
+                                CONFLICT(flags, "wal_log_size is less than wal_log_nr.");
+                        }
+                        if (param->wal_buf_size & (param->wal_buf_size - 1)) {
+                                CONFLICT(flags, "wal_buf_size is not a power of 2.");
+                        }
+                        if (param->wal_buf_size < WAL_BUF_MIN) {
+                                CONFLICT(flags, "wal_buf_size is too small for the super-block.");
+                        }
                         if (param->wal_directio && !HAS_O_DIRECT) {
                                 CONFLICT(flags, "O_DIRECT requested, but not supported.");
                         }
@@ -1683,38 +1742,6 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         CONFLICT(flags, "only \"wal\" te type is supported.");
                 }
         }
-        if (param->conf.storage != NULL) {
-                if (param->storage_type != NULL || param->file_storage_path != NULL || param->file_storage_frag_nr != 0) {
-                        CONFLICT(flags, "Both storage and storage parameters are specified.");
-                }
-        } else {
-                SETIF0DEFAULT(flags, param, storage_type, "file", "s");
-                if (!strcmp(param->storage_type, "file")) {
-                        struct t2_storage *storage;
-                        SETIF0DEFAULT(flags, param, file_storage_path, "./pages/p", "s");
-                        storage = file_storage_prep(param->file_storage_path, param->file_storage_frag_nr);
-                        if (storage == NULL) {
-                                CONFLICT(flags, "file_storage_frag_nr is not supported.");
-                        }
-                        SET(flags, param, conf.storage, storage, "p", "file storage");
-                } else {
-                        CONFLICT(flags, "only \"file\" storage type is supported.");
-                }
-        }
-        if (param->conf.cache_buhund_shift < param->conf.cache_briard_shift) {
-                CONFLICT(flags, "buhund shift is less than briard shift.");
-        }
-        if (param->conf.cache_briard_shift < param->conf.cache_shepherd_shift) {
-                CONFLICT(flags, "briard shift is less than shepherd shift.");
-        }
-        SETIF0DEFAULT(flags, param, conf.cshift,                DEFAULT_CSHIFT,          "d");
-        SETIF0       (flags, param, conf.hshift,                param->conf.cshift,      "d", "sized to cache");
-        SETIF0       (flags, param, conf.ishift,                param->conf.cshift,      "d", "sized to cache");
-        SETIF0DEFAULT(flags, param, conf.min_radix_level,       DEFAULT_MIN_RADIX_LEVEL, "d");
-        SETIF0DEFAULT(flags, param, conf.cache_shepherd_shift,  DEFAULT_SHEPHERD_SHIFT,  "d");
-        SETIF0DEFAULT(flags, param, conf.cache_briard_shift,    DEFAULT_BRIARD_SHIFT,    "d");
-        SETIF0DEFAULT(flags, param, conf.cache_buhund_shift,    DEFAULT_BUHUND_SHIFT,    "d");
-        SETIF0DEFAULT(flags, param, conf.cache_direct,          DEFAULT_DIRECT,          "d");
         ENABLED(DEBUG);
         ENABLED(COUNTERS);
         ENABLED(EXPENSIVE_ASSERTS_ON);
@@ -1755,8 +1782,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         struct cache        *c;
         struct pool         *p;
         ASSERT(cacheline_size() / MAX_CACHELINE * MAX_CACHELINE == cacheline_size());
-        if (conf->hshift <= 0 || conf->cshift <= 0 || conf->ishift < 0 || conf->min_radix_level < 0 || conf->cache_shepherd_shift < 0 || conf->cache_briard_shift < 0 ||
-            conf->cache_shepherd_shift + conf->cache_briard_shift > 32 || conf->scan_run < 0) {
+        if (!conf_is_valid(conf) || (conf->te != NULL && !wal_is_valid(conf->te))) {
                 return EPTR(-EINVAL);
         }
         mod = mem_alloc(sizeof *mod);
@@ -6316,8 +6342,6 @@ static int iocache_get(struct iocache *ioc, struct node *n) {
 /* @seg */
 
 enum {
-        SB_SHIFT    = 15, /* 32KB */
-        SB_SIZE     = 1 << SB_SHIFT,
         SB_ADDR     = 0ull | (SB_SHIFT - TADDR_MIN_SHIFT),
         SB_TREE_ID  = 0,
         SB_NTYPE_ID = MAX_NODE_TYPE - 3,
@@ -6893,10 +6917,9 @@ static void ll_buf_init(struct t2_ll_buf *lb) {
 }
 
 static void ll_buf_fini(struct t2 *mod, struct t2_ll_buf *lb) {
-        struct ll *ll = &mod->ll;
-        for (int32_t i = 0; i < ARRAY_SIZE(lb->user); i++) {
-                if (ll->user[i] != NULL) {
-                        ll->user[i]->fini(&lb->user[i]);
+        for (int32_t i = 0; mod != NULL && i < ARRAY_SIZE(lb->user); i++) { /* wal_prep() can fail before ->mod is set. */
+                if (mod->ll.user[i] != NULL) {
+                        mod->ll.user[i]->fini(&lb->user[i]);
                 }
         }
         NOFAIL(pthread_mutex_destroy(&lb->lock));
@@ -13926,6 +13949,11 @@ static void *wal_worker(void *arg) {
         return NULL;
 }
 
+static bool wal_is_valid(const struct t2_te *engine) {
+        const struct wal_te *en = COF(engine, struct wal_te, base);
+        return engine->post != &wal_post || (en->buf_size >= WAL_BUF_MIN && en->log_shift <= en->log_size_shift);
+}
+
 static int wal_init(struct t2_te *engine, struct t2 *mod) {
         struct wal_te *en = COF(engine, struct wal_te, base);
         int            result;
@@ -13962,6 +13990,10 @@ static void wal_pulse(struct t2 *mod) {
 }
 
 static void wal_compression_set(struct t2_te *engine, int level) {
+}
+
+static bool wal_is_valid(const struct t2_te *engine) {
+        return true;
 }
 
 
@@ -18018,6 +18050,74 @@ static void wal_ut_short_group(void) {
         t2_fini(mod);
 }
 
+static struct t2 *wal_ut_public(int sh, int br, int bu, int buf_size, int log_nr, int log_size) {
+        return t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
+                                                              .cache_shepherd_shift = sh, .cache_briard_shift = br, .cache_buhund_shift = bu,
+                                                              .ttypes = ttypes, .ntypes = ntypes, .make = true },
+                                                    .te_type = "wal", .wal_logname = logname, .wal_nr_bufs = 4, .wal_workers = 2,
+                                                    .wal_log_nr = log_nr, .wal_buf_size = buf_size, .wal_log_size = log_size });
+}
+
+/* t2_init() with the final parameters. */
+static struct t2 *wal_ut_direct(int sh, int br, int bu, int buf_size, int log_shift, int log_size) {
+        struct t2_te *te  = wal_prep(logname, NR_BUFS, buf_size, FLAGS, WAL_WORKERS, log_shift, WAL_LOG_SLEEP, WAL_AGE_LIMIT, WAL_SYNC_AGE,
+                                     WAL_SYNC_NOB, log_size, 1, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD,
+                                     WAL_THRESHOLD_LOG_SYNC, WAL_READY_LO, WAL_DIRECTIO, WAL_CRC);
+        struct t2    *mod = t2_init(&(struct t2_conf) { .storage = ut_storage, .te = te, .hshift = HT_SHIFT, .cshift = CA_SHIFT, .ishift = CA_SHIFT,
+                                                        .cache_shepherd_shift = sh, .cache_briard_shift = br, .cache_buhund_shift = bu,
+                                                        .ttypes = ttypes, .ntypes = ntypes });
+        ASSERT(EISERR(mod));
+        for (int i = 0; i < (1 << log_shift); ++i) {
+                close(COF(te, struct wal_te, base)->fd[i]);
+        }
+        te->destroy(te);
+        return mod;
+}
+
+static int64_t wal_ut_log_size(void) {
+        char        name[256];
+        struct stat st;
+        snprintf(name, sizeof name, "%s.%04x", logname, 0);
+        return stat(name, &st) == 0 ? st.st_size : 0;
+}
+
+static void wal_ut_parameters(void) {
+        static const struct { int8_t sh, br, bu; bool ok; } shift[] = {
+                { 0, 1, 1, false }, { 0, 0, 1, false }, { 0, 0, 0, true }, { 1, 2, 0, true }, { 2, 1, 3, false }, { 1, 1, 1, true }
+        };
+        static const struct { int buf_size, log_nr, log_size; bool ok; } log[] = {
+                { SB_SIZE, 1, 128, false }, { 2 * SB_SIZE, 1, 128, true }, { 3 * SB_SIZE, 1, 128, false },
+                { 2 * SB_SIZE, 256, 128, false }, { 2 * SB_SIZE, 128, 128, true }
+        };
+        struct t2 *mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        t2_fini(mod);
+        for (int i = 0; i < 2; ++i) { /* First check that nothing is deleted when the parameters are refused. */
+                for (int j = 0; j < ARRAY_SIZE(shift) + ARRAY_SIZE(log); ++j) {
+                        int  k  = j - ARRAY_SIZE(shift);
+                        bool ok = k < 0 ? shift[j].ok : log[k].ok;
+                        if (ok == (i == 0)) {
+                                continue;
+                        }
+                        mod = k < 0 ? wal_ut_public(shift[j].sh, shift[j].br, shift[j].bu, BUF_SIZE, 1, 128) :
+                                wal_ut_public(1, 1, 1, log[k].buf_size, log[k].log_nr, log[k].log_size);
+                        if (ok) {
+                                ASSERT(EISOK(mod));
+                                t2_fini(mod);
+                        } else {
+                                ASSERT(EISERR(mod) && ERRCODE(mod) == -EINVAL);
+                                ASSERT(wal_ut_log_size() > 0);
+                        }
+                }
+        }
+        ASSERT(ERRCODE(wal_ut_direct(3, 1, 1, BUF_SIZE,    0, 128)) == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(3, 3, 1, BUF_SIZE,    0, 128)) == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, SB_SIZE,     0, 128)) == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, 2 * SB_SIZE, 3, 4))   == -EINVAL);
+        eclear();
+        mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        t2_fini(mod);
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -18050,6 +18150,8 @@ static void wal_open_ut() {
         ASSERT(!wal_ut_log_exists());
         mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t2_fini(mod);
+        utest("parameters");
+        wal_ut_parameters();
         utest("small-cache");
         for (int shift = 8; shift < 12; ++shift) {
                 mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, shift, ttypes, ntypes);
