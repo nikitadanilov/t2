@@ -2255,6 +2255,15 @@ static void rec_get(struct slot *s, int32_t idx) {
         NCALL(s->node, get(s));
 }
 
+static void rec_get_nolock(struct slot *s, int32_t idx) { /* For racing readers: the record is within the node. */
+        s->idx = idx;
+        NCALL(s->node, get_nolock(s));
+}
+
+static int32_t nr_nolock(const struct node *n) {
+        return NCALL(n, nr_nolock(n));
+}
+
 static bool is_stable(const struct node *n) {
         return (n->seq & 1) == 0;
 }
@@ -3028,10 +3037,9 @@ static int internal_parent_rec(struct path *p, int idx) {
         nkey = *s.rec.key;
         maxlen = leaf ? 0 : buf_len(&nkey);
         r->keyout = nkey;
-        for (int32_t i = 0; i < nr(n); ++i) {
+        for (int32_t i = 0, cnt = nr_nolock(n); i < cnt; ++i) {
                 struct t2_buf key;
-                rec_get(&s, i);
-                buf_clip_node(s.rec.key, n);
+                rec_get_nolock(&s, i);
                 key = *s.rec.key;
                 if (leaf) {
                         int32_t common = buf_lcp(&key, &nkey);
@@ -3449,12 +3457,13 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                         struct rec_batch move = {};
                         struct rec_batch add;
                         int32_t          pos  = r->pos + 1;
+                        int32_t          cnt  = nr_nolock(left);
                         s.node = left;
                         rec_todo(p, idx, &s);
                         one = (struct rec_batch) { .nr = 1, .klen = buf_len(s.rec.key), .vlen = buf_len(s.rec.val) };
                         one = shift_slack(left, one);
-                        for (move.nr = 1; pos + move.nr <= nr(left); ++move.nr) {
-                                rec_get(&s, nr(left) - move.nr);
+                        for (move.nr = 1; pos + move.nr <= cnt; ++move.nr) {
+                                rec_get_nolock(&s, cnt - move.nr);
                                 move.klen += buf_len(s.rec.key);
                                 move.vlen += buf_len(s.rec.val);
                                 r->pd.u.sh.moved = move.nr;
@@ -3462,8 +3471,7 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                 if (NCALL(right, can_fit(right, &none, &add))) {
                                         if (NCALL(left, can_fit(left, &move, &one))) {
                                                 r->keyout = *s.rec.key;
-                                                rec_get(&s, nr(left) - move.nr - 1); /* The new record can be last. */
-                                                buf_clip_node(s.rec.key, left);
+                                                rec_get_nolock(&s, cnt - move.nr - 1); /* The new record can be last. */
                                                 shift_sep(&r->keyout, s.rec.key, p->rec->key);
                                                 ptr_buf(right, &r->valout);
                                                 (r - 1)->flags |= MUSTPL;
@@ -3473,15 +3481,14 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                         break;
                                 }
                         }
-                        if (pos + r->pd.u.sh.moved == nr(left)) {
+                        if (pos + r->pd.u.sh.moved == cnt) {
                                 add = move; /* The slack is in one. */
                                 add.klen += one.klen;
                                 add.vlen += one.vlen;
                                 if (NCALL(right, can_fit(right, &none, &add))) {
                                         rec_todo(p, idx, &s);
                                         r->keyout = *s.rec.key;
-                                        rec_get(&s, pos - 1);
-                                        buf_clip_node(s.rec.key, left);
+                                        rec_get_nolock(&s, pos - 1);
                                         shift_sep(&r->keyout, s.rec.key, NULL);
                                         ptr_buf(right, &r->valout);
                                         r->flags |= SELFSH;
@@ -4096,8 +4103,7 @@ static int delete_plan_insert(struct path *p) {
                                 struct node *b = brother(&p->rung[m], RIGHT)->node;
                                 if (b != NULL && nr(b) > 1) {
                                         SLOT_DEFINE(s, b);
-                                        rec_get(&s, 1);
-                                        buf_clip_node(s.rec.key, b);
+                                        rec_get_nolock(&s, 1);
                                         if (!insert || buf_len(s.rec.key) > buf_len(&key)) {
                                                 key = *s.rec.key;
                                                 insert = true;
@@ -4137,8 +4143,7 @@ static int delete_plan_keys(struct path *p, int top) { /* Reserve the buffers fo
                 if (right != NULL && nr(right) > 1) { /* The new first key of the right brother. */
                         SLOT_DEFINE(s, right);
                         int         result;
-                        rec_get(&s, 1);
-                        buf_clip_node(s.rec.key, right);
+                        rec_get_nolock(&s, 1);
                         result = scratch_reserve(p, i, buf_len(s.rec.key));
                         if (result != 0) {
                                 return result;
