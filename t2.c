@@ -839,10 +839,9 @@ enum rung_flags {
         DELDEX = 1ull << 3,
         SELFSH = 1ull << 4,
         MUSTPL = 1ull << 5,
-        UNROOT = 1ull << 6,
-        DELEMP = 1ull << 7,
-        LEFSEP = 1ull << 8,
-        NOREFS = 1ull << 9  /* The brothers are not referenced, see neighbour(). */
+        DELEMP = 1ull << 6,
+        LEFSEP = 1ull << 7,
+        NOREFS = 1ull << 8  /* The brothers are not referenced, see neighbour(). */
 };
 
 enum policy_id {
@@ -2609,6 +2608,9 @@ static struct node *alloc(struct t2_tree *t, int8_t level, struct cap *cap) {
         COUNTERS_ASSERT(CVAL(rcu) == 0);
         if (EISOK(addr)) {
                 n = allocat(t->id, level, mod, ntype, addr, cap);
+                if (UNLIKELY(EISERR(n))) {
+                        SCALL(mod, free, addr);
+                }
         } else {
                 n = EPTR(addr);
         }
@@ -3048,20 +3050,23 @@ static int internal_parent_rec(struct path *p, int idx) {
         return scratch_reserve(p, idx, maxlen);
 }
 
-static int newnode(struct path *p, int idx) {
+static int newnode(struct path *p, int idx) { /* On error, leaves no error pointers in the path: it is still locked. */
        struct rung *r = &p->rung[idx];
+       struct node *n;
        ASSERT(r->allocated.node == NULL);
-       r->allocated.node = alloc(p->tree, level(r->page.node), &r->allocated.cap);
-       if (EISERR(r->allocated.node)) {
-               return ERROR(ERRCODE(r->allocated.node));
+       n = alloc(p->tree, level(r->page.node), &r->allocated.cap);
+       if (EISERR(n)) {
+               return ERROR(ERRCODE(n));
        }
+       r->allocated.node = n;
        r->allocated.lm = WRITE;
        if (idx == 0) { /* Hodie natus est radici frater. */
                if (LIKELY(p->used + 1 < MAX_TREE_HEIGHT)) {
-                       struct node *root = p->newroot.node = alloc(p->tree, level(r->page.node) + 1, &p->newroot.cap);
+                       struct node *root = alloc(p->tree, level(r->page.node) + 1, &p->newroot.cap);
                        if (EISERR(root)) {
                                return ERROR(ERRCODE(root));
                        } else {
+                               p->newroot.node = root;
                                p->newroot.lm = p->sb.lm = WRITE;
                                p->sb.node = root->mod->seg.sb;
                                return +1; /* Done. */
@@ -3734,7 +3739,7 @@ static void path_fini(struct path *p, bool reset) {
         p->rc   = 0;
         p->used = -1;
         if (UNLIKELY(p->newroot.node != NULL)) {
-                if (p->rung[0].flags & UNROOT) {
+                if (UNLIKELY(nr(p->newroot.node) == 0)) { /* Unused, see root_add(). */
                         dealloc(p->newroot.node);
                         NINC(p->newroot.node, allocated_unused);
                 }
@@ -3880,7 +3885,7 @@ static void path_txadd(struct path *p) {
                                 u.nr += txadd(&r->allocated, txr, u.nr, &u.nob);
                         }
                 }
-                if (!(p->rung[0].flags & UNROOT)) {
+                if (UNLIKELY(p->newroot.node != NULL && nr(p->newroot.node) > 0)) { /* As for ALUSED. */
                         u.nr += txadd_code(p->newroot.node, txr, u.nr, T2_TXR_ALLOC, &u.nob);
                         u.nr += txadd(&p->newroot,          txr, u.nr, &u.nob);
                 }
@@ -4237,7 +4242,6 @@ static int root_add(struct path *p) {
         struct t2_buf ptr;
         SLOT_DEFINE(s, oldroot);
         if (UNLIKELY(buf_len(&p->rung[0].keyout) == 0 && buf_len(&p->rung[0].valout) == 0)) {
-                p->rung[0].flags |= UNROOT;
                 return 0; /* Nothing to do. */
         }
         s.node = p->newroot.node;
@@ -4300,14 +4304,10 @@ static int delete_balance(struct path *p) {
                         break;
                 }
         }
-        if (UNLIKELY(p->newroot.node != NULL)) {
-                if (idx < 0) {
-                        ASSERT(p->rung[0].flags & ALUSED);
-                        result = root_add(p);
-                        CINC(delete_root);
-                } else {
-                        p->rung[0].flags |= UNROOT;
-                }
+        if (UNLIKELY(p->newroot.node != NULL && idx < 0)) {
+                ASSERT(p->rung[0].flags & ALUSED);
+                result = root_add(p);
+                CINC(delete_root);
         }
         /* TODO: Reduce the height of the tree when the root has a single child. */
         return result;
@@ -4319,7 +4319,6 @@ static int delete_complete(struct path *p, struct node *n) {
         if (!keep(n)) {
                 result = delete_balance(p);
         }
-        ASSERT(p->newroot.node == NULL || (p->rung[0].flags & (ALUSED | UNROOT)));
         cookie_complete(p, n);
         path_txadd(p);
         return result;
@@ -17122,6 +17121,71 @@ static void cookie_ut() {
         utestdone();
 }
 
+/*
+ * Fails memory allocations of tree operations at random. An operation either succeeds or returns -ENOMEM and does not
+ * change the tree.
+ */
+static void oom_ut() {
+        enum { OOM_KEYS = 2000, OOM_OPS = 400000 };
+        struct t2      *mod;
+        struct t2_tree *t;
+        uint8_t        *present;
+        int64_t         total;
+        int             failed = 0;
+        if (!usuite("oom")) {
+                return;
+        }
+        utest("init");
+        mod     = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        present = SAFE_ALLOC(mem_alloc(OOM_KEYS));
+        ASSERT(EISOK(mod) && present != NULL);
+        t = SAFE_ALLOC(t2_tree_create(&ttype, NULL));
+        ASSERT(EISOK(t));
+        total = SAFE_ALLOC(tree_check(t)); /* Creation inserts a record. */
+        utest("ops");
+        for (int i = 0; i < OOM_OPS; ++i) {
+                uint64_t id   = rand() % OOM_KEYS;
+                int32_t  klen = SOF(id) + ht_hash(id) % 40;
+                char     key[64] = {};
+                char     scr[64];
+                char     val[64];
+                char     out[64];
+                bool     grow   = (i / (OOM_OPS / 8)) % 2 == 0; /* Grow and shrink, so that the root is split many times. */
+                bool     insert = rand() % 8 < (grow ? 6 : 1);
+                int      expect = present[id] == insert ? (insert ? -EEXIST : -ENOENT) : 0;
+                int      rate   = 1 + rand() % 4;
+                int      result;
+                *(uint64_t *)key = __builtin_bswap64(id * 0x100000001ull);
+                fill(val, SOF(val));
+                if (insert) {
+                        int32_t vlen = 1 + rand() % (SOF(val) - 1);
+                        val[0] = vlen;
+                        result = FAIL_ALLOC(rate, t2_insert_ptr(t, key, scr, klen, val, vlen, NULL));
+                } else {
+                        result = FAIL_ALLOC(rate, t2_delete_ptr(t, key, scr, klen, NULL));
+                }
+                ASSERT(result == expect || result == -ENOMEM);
+                if (result == 0) {
+                        present[id] = insert;
+                        total += insert ? +1 : -1;
+                }
+                failed += result == -ENOMEM;
+                result = SAFE_ALLOC(t2_lookup_ptr(t, key, scr, klen, out, SOF(out)));
+                ASSERT(result == (present[id] ? 0 : -ENOENT));
+                ASSERT(insert && expect == 0 && result == 0 ? memcmp(out, val, val[0]) == 0 : true);
+                if (i % (OOM_OPS / 100) == 0) {
+                        ASSERT(SAFE_ALLOC(tree_check(t)) == total);
+                }
+        }
+        printf(" %i failed ", failed);
+        ASSERT(SAFE_ALLOC(tree_check(t)) == total && failed > 0);
+        utest("fini");
+        mem_free(present);
+        t2_tree_close(t);
+        t2_fini(mod);
+        utestdone();
+}
+
 static void error_ut() {
         if (!usuite("error"))
                 return;
@@ -19133,6 +19197,7 @@ static void ut() {
         cursor_ut();
         cookie_ut();
         error_ut();
+        oom_ut();
         prefix_ut();
         seq_ut();
         mt_ut();
