@@ -13074,6 +13074,12 @@ static void wal_quiesce(struct t2_te *engine) {
                 WITH_LOCK_VOID(wal_buf_start(en), &en->curlock);
                 wal_buf_drain(en);
         }
+        if (!en->directio) { /* Nothing else would sync the last groups: the clock of wal_should_sync_log() is stopped. */
+                while (en->log_syncing) {
+                        wal_cond_wait(en, &en->logwait);
+                }
+                wal_log_sync(en);
+        }
         wal_snapshot(en);
         wal_snapshot(en);
         wal_unlock(en);
@@ -18204,6 +18210,30 @@ static void wal_ut_tree_create(void) {
         t2_fini(mod);
 }
 
+/* Buffered io: a shutdown does not wait until the log is old enough to be synced. */
+static void wal_ut_buffered_fini(void) {
+        for (int i = 0; i < 2; ++i) {
+                struct t2_te   *te  = wal_prep(logname, NR_BUFS, BUF_SIZE, FLAGS|(i == 0 ? MAKE : 0), WAL_WORKERS, 0, WAL_LOG_SLEEP, WAL_AGE_LIMIT,
+                                               1000000ull * BILLION, WAL_SYNC_NOB, WAL_LOG_SIZE, 1, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED,
+                                               WAL_THRESHOLD_LOG_SYNCD, WAL_THRESHOLD_LOG_SYNC, WAL_READY_LO, false, WAL_CRC);
+                struct t2      *mod = T2_INIT_MAKE(ut_storage, te, HT_SHIFT, CA_SHIFT, ttypes, ntypes, i == 0);
+                struct t2_tx   *tx  = t2_tx_make(mod);
+                struct t2_tree *t   = i == 0 ? WITH_TX(mod, tx, t2_tree_create(&ttype, tx)) : t2_tree_open(&ttype, SB_TREE_ID + 1);
+                uint64_t        key = 1;
+                uint64_t        scr;
+                ASSERT(EISOK(t));
+                if (i == 0) {
+                        t2_tx_wait(mod, tx, true);
+                        ASSERT(WITH_TX(mod, tx, t2_insert_ptr(t, &key, &scr, SOF(key), &key, SOF(key), tx)) == 0);
+                } else {
+                        ASSERT(tree_check(t) == 2);
+                }
+                t2_tx_done(mod, tx);
+                t2_tree_close(t);
+                t2_fini(mod);
+        }
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -18247,6 +18277,8 @@ static void wal_open_ut() {
         wal_ut_small_log();
         utest("tree-create");
         wal_ut_tree_create();
+        utest("buffered-fini");
+        wal_ut_buffered_fini();
         utest("short-group");
         wal_ut_short_group();
         utest("replay-alloc");
