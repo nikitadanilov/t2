@@ -13925,7 +13925,8 @@ static int wal_ll_reserve(struct t2_te *engine, struct t2_tx *trax, int32_t node
 
 static void wal_ll_add(struct t2_te *engine, struct t2_tx *trax, int16_t user, const struct t2_buf *rec) {
         struct wal_tx *tx = COF(trax, struct wal_tx, base);
-        ASSERT(IS_IN(user, tx->ll.user) && rec->len <= T2_LL_REC_MAX);
+        ASSERT(IS_IN(user, tx->ll.user) && 0 < rec->len && rec->len <= T2_LL_REC_MAX);
+        ASSERT(tx->ll.user[user].len == 0); /* One record of a user until the transaction is closed. */
         tx->ll.user[user] = *rec;
 }
 

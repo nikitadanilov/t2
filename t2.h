@@ -313,7 +313,7 @@ int           t2_tx_wait (struct t2 *mod, struct t2_tx *tx, bool force);
 void          t2_tx_done (struct t2 *mod, struct t2_tx *tx);
 
 int  t2_ll_reserve(struct t2 *mod, struct t2_tx *tx, int32_t nodes); /* Reserves ring nodes for the tx's records. */
-void t2_ll_add    (struct t2 *mod, struct t2_tx *tx, int16_t user, const struct t2_buf *rec); /* Before a change. */
+void t2_ll_add    (struct t2 *mod, struct t2_tx *tx, int16_t user, const struct t2_buf *rec); /* Before a change. One for a user, until the tx is closed. */
 
 void    t2_release(struct t2_node *n);
 void    t2_lsnset (struct t2_node *n, lsn_t lsn);
