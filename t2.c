@@ -1426,6 +1426,7 @@ static void wal_print   (struct t2_te *engine);
 static void wal_pulse   (struct t2 *mod);
 static void wal_compression_set(struct t2_te *engine, int level);
 static lsn_t wal_lsn(struct t2_te *engine);
+static bool wal_is(const struct t2_te *engine);
 static bool wal_is_valid(const struct t2_te *engine);
 static void wal_tx_attach(struct t2 *mod, struct t2_tx *tx, int32_t nob, struct t2_txrec *txr, int32_t nr);
 static int  wal_ll_reserve(struct t2_te *engine, struct t2_tx *trax, int32_t nodes);
@@ -1782,6 +1783,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         struct cache        *c;
         struct pool         *p;
         ASSERT(cacheline_size() / MAX_CACHELINE * MAX_CACHELINE == cacheline_size());
+        ASSERT(conf->te == NULL || !DEFAULT_TE || wal_is(conf->te)); /* See TXCALL(). */
         if (!conf_is_valid(conf) || (conf->te != NULL && !wal_is_valid(conf->te))) {
                 return EPTR(-EINVAL);
         }
@@ -13960,9 +13962,13 @@ static void *wal_worker(void *arg) {
         return NULL;
 }
 
+static bool wal_is(const struct t2_te *engine) {
+        return engine->post == &wal_post;
+}
+
 static bool wal_is_valid(const struct t2_te *engine) {
         const struct wal_te *en = COF(engine, struct wal_te, base);
-        return engine->post != &wal_post || (en->buf_size >= WAL_BUF_MIN && en->log_shift <= en->log_size_shift);
+        return !wal_is(engine) || (en->buf_size >= WAL_BUF_MIN && en->log_shift <= en->log_size_shift);
 }
 
 static int wal_init(struct t2_te *engine, struct t2 *mod) {
@@ -14003,10 +14009,13 @@ static void wal_pulse(struct t2 *mod) {
 static void wal_compression_set(struct t2_te *engine, int level) {
 }
 
+static bool wal_is(const struct t2_te *engine) {
+        return false;
+}
+
 static bool wal_is_valid(const struct t2_te *engine) {
         return true;
 }
-
 
 #endif /* TRANSACTIONS */
 
