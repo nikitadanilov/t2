@@ -12398,11 +12398,18 @@ struct wal_header {
                 lsn_t             end;
                 struct wal_layout layout;
                 int32_t           nob;
-                uint32_t          crc;
+                uint32_t          crc;  /* Of the records, see t2_param::wal_crc. */
+                uint32_t          hcrc; /* Of the header: recovery trusts its lsn, start and end. */
         } data;
 } PACKED;
 
 SASSERT(offsetof(struct wal_header, data) == offsetof(struct wal_header, h.data));
+
+static uint32_t wal_header_crc(const struct wal_header *h) {
+        struct wal_header copy = *h;
+        copy.data.hcrc = 0;
+        return crc32(crc32(0L, Z_NULL, 0), (void *)&copy, sizeof copy);
+}
 
 enum { DIRECTIO_ALIGNMENT = 512 };
 
@@ -12671,6 +12678,7 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                         .crc    = crc
                 }
         };
+        header->data.hcrc = wal_header_crc(header);
         if (en->directio) {
                 nob = (nob + DIRECTIO_ALIGNMENT - 1) / DIRECTIO_ALIGNMENT * DIRECTIO_ALIGNMENT;
         }
@@ -13019,6 +13027,7 @@ static void wal_snapshot(struct wal_te *en) {
         wal_unlock(en);
         en->snapbuf->data.start = start;
         en->snapbuf->data.end   = max_synced;
+        en->snapbuf->data.hcrc  = wal_header_crc(en->snapbuf);
         ASSERT(wal_rec_invariant((void *)en->snapbuf));
         CINC(wal_snapshot);
         rc1 = wal_pwrite(en->fd[idx], en->snapbuf, en->snapbuf_size, (en->log_size << en->buf_size_shift) >> en->log_shift);
@@ -13557,6 +13566,7 @@ static int wal_layout_write(struct wal_te *en, lsn_t start, lsn_t end, struct rb
         }
         en->snapbuf->data.start = start;
         en->snapbuf->data.end   = end;
+        en->snapbuf->data.hcrc  = wal_header_crc(en->snapbuf);
         for (int i = 0; i < (1 << en->log_shift); ++i) {
                 if (!has[i]) {
                         ssize_t rc = wal_pwrite(en->fd[i], en->snapbuf, en->snapbuf_size, 0);
@@ -13575,7 +13585,7 @@ static int wal_layout_check(struct wal_te *en, const int64_t *size) {
                 struct wal_header        hdr;
                 const struct wal_layout *l = &hdr.data.layout;
                 if (size[i] == 0 || pread(en->fd[i], &hdr, sizeof hdr, 0) != sizeof hdr ||
-                    hdr.h.magix != REC_MAGIX || !wal_is_header(&hdr)) {
+                    hdr.h.magix != REC_MAGIX || !wal_is_header(&hdr) || hdr.data.hcrc != wal_header_crc(&hdr)) {
                         continue; /* A crash while the log was being created, or a corrupt log, see wal_index_build(). */
                 }
                 if (memcmp(l, &en->layout, sizeof *l) != 0) {
@@ -13698,6 +13708,11 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
                                 LOG(en->mod, "Wrong record in log %04x+%"PRId64": %016"PRIx64" != %016"PRIx64
                                     " or %016"PRIx32" != %016"PRIx32" and %016"PRIx32" != %016"PRIx32".",
                                     i, off, hdr.h.magix, REC_MAGIX, wal_rtype(&hdr.h), (int32_t)HEADER, wal_rtype(&hdr.h), (int32_t)COMPRS);
+                                return ERROR(-EIO);
+                        }
+                        if (hdr.data.hcrc != wal_header_crc(&hdr)) {
+                                LOG(en->mod, "Corrupt header in log %04x+%"PRId64": %08x != %08x.",
+                                    i, off, hdr.data.hcrc, wal_header_crc(&hdr));
                                 return ERROR(-EIO);
                         }
                         lsn = hdr.h.lsn;
@@ -18475,6 +18490,22 @@ static void wal_ut_layout_refused(int log_shift, lsn_t log_size, int buf_size) {
         eclear();
 }
 
+static void wal_ut_layout_flip(off_t off) { /* The low bit of ->start. */
+        char              name[256];
+        int               fd;
+        ssize_t           nob;
+        struct wal_header h = {};
+        snprintf(name, sizeof name, "%s.%04x", logname, 0);
+        fd = open(name, O_RDWR);
+        ASSERT(fd >= 0);
+        nob = pread(fd, &h, sizeof h, off);
+        ASSERT(nob == sizeof h && h.h.magix == REC_MAGIX);
+        h.data.start ^= 1;
+        nob = pwrite(fd, &h, sizeof h, off);
+        ASSERT(nob == sizeof h);
+        close(fd);
+}
+
 /* A log is opened only with its own database and with the parameters it was created with. */
 static void wal_ut_layout(void) {
         enum { SHIFT = 2, LOG = 128, BUF = BUF_SIZE / 2 };
@@ -18510,6 +18541,13 @@ static void wal_ut_layout(void) {
                 t2_fini(mod);
                 wal_ut_layout_refused(SHIFT, LOG, BUF);
                 file_storage.filename = saved;
+                for (int j = 0; j < 2; ++j) { /* The header at offset 0 and the snapshot. */
+                        wal_ut_layout_flip(j * LOG / LAYOUT_FILES * BUF);
+                        mod = wal_ut_layout_open(SHIFT, LOG, BUF, false);
+                        ASSERT(EISERR(mod) && ERRCODE(mod) == -EIO);
+                        wal_ut_layout_flip(j * LOG / LAYOUT_FILES * BUF);
+                }
+                eclear();
                 mod = wal_ut_layout_open(SHIFT, LOG, BUF, false);
                 ASSERT(EISOK(mod));
                 tx = t2_tx_make(mod);
