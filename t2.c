@@ -1721,6 +1721,9 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         SETIF0DEFAULT(flags, param, wal_ready_lo,             DEFAULT_WAL_READY_LO,              "d");
                         SETIF0DEFAULT(flags, param, wal_directio,             DEFAULT_WAL_DIRECTIO,              "d");
                         SETIF0DEFAULT(flags, param, wal_crc,                  DEFAULT_WAL_CRC,                   "d");
+                        if (param->wal_flags & ~(KEEP|FILL)) { /* MAKE is set by t2_conf::make, the rest are not implemented. */
+                                CONFLICT(flags, "unsupported wal_flags.");
+                        }
                         if (param->wal_log_nr & (param->wal_log_nr - 1)) {
                                 CONFLICT(flags, "wal_log_nr is not a power of 2.");
                         }
@@ -18298,12 +18301,12 @@ static void wal_ut_short_group(void) {
         t2_fini(mod);
 }
 
-static struct t2 *wal_ut_public(int sh, int br, int bu, int buf_size, int log_nr, int log_size) {
+static struct t2 *wal_ut_public(int sh, int br, int bu, int buf_size, int log_nr, int log_size, int flags) {
         return t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
                                                               .cache_shepherd_shift = sh, .cache_briard_shift = br, .cache_buhund_shift = bu,
                                                               .ttypes = ttypes, .ntypes = ntypes, .make = true },
                                                     .te_type = "wal", .wal_logname = logname, .wal_nr_bufs = 4, .wal_workers = 2,
-                                                    .wal_log_nr = log_nr, .wal_buf_size = buf_size, .wal_log_size = log_size });
+                                                    .wal_log_nr = log_nr, .wal_buf_size = buf_size, .wal_log_size = log_size, .wal_flags = flags });
 }
 
 /* t2_init() with the final parameters. */
@@ -18333,9 +18336,16 @@ static void wal_ut_parameters(void) {
         static const struct { int8_t sh, br, bu; bool ok; } shift[] = {
                 { 0, 1, 1, false }, { 0, 0, 1, false }, { 0, 0, 0, true }, { 1, 2, 0, true }, { 2, 1, 3, false }, { 1, 1, 1, true }
         };
-        static const struct { int buf_size, log_nr, log_size; bool ok; } log[] = {
-                { SB_SIZE, 1, 128, false }, { 2 * SB_SIZE, 1, 128, true }, { 3 * SB_SIZE, 1, 128, false },
-                { 2 * SB_SIZE, 256, 128, false }, { 2 * SB_SIZE, 128, 128, true }
+        static const struct { int buf_size, log_nr, log_size, flags; bool ok; } log[] = {
+                {     SB_SIZE,   1, 128, 0,     false },
+                { 2 * SB_SIZE,   1, 128, 0,     true  },
+                { 3 * SB_SIZE,   1, 128, 0,     false },
+                { 2 * SB_SIZE, 256, 128, 0,     false },
+                { 2 * SB_SIZE, 128, 128, 0,     true  },
+                { 2 * SB_SIZE,   1, 128, FORCE, false },
+                { 2 * SB_SIZE,   1, 128, STEAL, false },
+                { 2 * SB_SIZE,   1, 128, MAKE,  false },
+                { 2 * SB_SIZE,   1, 128, KEEP,  true  }
         };
         struct t2 *mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t2_fini(mod);
@@ -18346,8 +18356,8 @@ static void wal_ut_parameters(void) {
                         if (ok == (i == 0)) {
                                 continue;
                         }
-                        mod = k < 0 ? wal_ut_public(shift[j].sh, shift[j].br, shift[j].bu, BUF_SIZE, 1, 128) :
-                                wal_ut_public(1, 1, 1, log[k].buf_size, log[k].log_nr, log[k].log_size);
+                        mod = k < 0 ? wal_ut_public(shift[j].sh, shift[j].br, shift[j].bu, BUF_SIZE, 1, 128, 0) :
+                                wal_ut_public(1, 1, 1, log[k].buf_size, log[k].log_nr, log[k].log_size, log[k].flags);
                         if (ok) {
                                 ASSERT(EISOK(mod));
                                 t2_fini(mod);

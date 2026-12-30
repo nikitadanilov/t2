@@ -762,7 +762,7 @@ static void t_mount(struct benchmark *b) {
                         .no_te       = !transactions,
                         .te_type     = transactions ? "wal" : NULL,
                         .wal_logname = transactions ? logname : 0,
-                        .wal_flags   = transactions ? wal_flags : 0,
+                        .wal_flags   = transactions ? wal_flags & ~MAKE : 0,
                         .wal_compression = wal_compression,
                         .wal_log_nr      = transactions ? wal_log_nr : 0
                 });
