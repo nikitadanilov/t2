@@ -955,6 +955,9 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t alloc_fresh;
         int64_t traverse;
         int64_t traverse_restart;
+        int64_t plan_alloc; /* Planning left RCU to allocate... */
+        int64_t plan_load;  /* ... or load a node... */
+        int64_t plan_stale; /* ... and found the path changed. */
         int64_t delete_empty;
         int64_t delete_merge;
         int64_t delete_cousin;
@@ -1234,7 +1237,7 @@ static bool node_seq_is_valid(const struct node *n, uint64_t expected);
 static taddr_t child_search(struct node *n, struct path *p, int32_t *pos);
 static taddr_t child_get(const struct node *n, int32_t pos);
 static taddr_t internal_addr(const struct slot *s);
-static struct node *internal_child(const struct node *n, int32_t pos, bool peek);
+static struct node *internal_child(struct path *p, const struct node *n, int32_t pos, bool peek);
 static struct node *internal_child_nolock(const struct node *n, int32_t pos);
 static int32_t utmost_nolock(const struct node *n, enum dir d);
 static int leaf_search(struct node *n, struct path *p, struct slot *s);
@@ -1299,6 +1302,10 @@ static void rcu_unlock();
 static void rcu_leave(struct path *p, struct node *extra);
 static bool rcu_try(struct path *p, struct node *extra);
 static bool rcu_enter(struct path *p, struct node *extra);
+static void plan_leave(struct path *p, bool load);
+static void ut_plan_gap(struct path *p, bool load);
+static void ut_plan_enter(struct path *p, int result);
+static int plan_enter(struct path *p);
 static int simple_insert(struct slot *s, struct cap *cap);
 static void simple_delete(struct slot *s, struct cap *cap);
 static void simple_get(struct slot *s);
@@ -3055,32 +3062,40 @@ static int internal_parent_rec(struct path *p, int idx) {
         return scratch_reserve(p, idx, maxlen);
 }
 
-static int newnode(struct path *p, int idx) { /* On error, leaves no error pointers in the path: it is still locked. */
-       struct rung *r = &p->rung[idx];
-       struct node *n;
-       ASSERT(r->allocated.node == NULL);
-       n = alloc(p->tree, level(r->page.node), &r->allocated.cap);
-       if (EISERR(n)) {
-               return ERROR(ERRCODE(n));
-       }
-       r->allocated.node = n;
-       r->allocated.lm = WRITE;
-       if (idx == 0) { /* Hodie natus est radici frater. */
-               if (LIKELY(p->used + 1 < MAX_TREE_HEIGHT)) {
-                       struct node *root = alloc(p->tree, level(r->page.node) + 1, &p->newroot.cap);
-                       if (EISERR(root)) {
-                               return ERROR(ERRCODE(root));
-                       } else {
-                               p->newroot.node = root;
-                               p->newroot.lm = p->sb.lm = WRITE;
-                               p->sb.node = root->mod->seg.sb;
-                               return +1; /* Done. */
-                       }
-               } else {
-                       return ERROR(-E2BIG);
-               }
-       }
-       return 0;
+static int newnode_alloc(struct path *p, int idx, int8_t lev) { /* On error, leaves no error pointers in the path. */
+        struct rung *r = &p->rung[idx];
+        struct node *n;
+        ASSERT(r->allocated.node == NULL);
+        n = alloc(p->tree, lev, &r->allocated.cap);
+        if (EISERR(n)) {
+                return ERROR(ERRCODE(n));
+        }
+        r->allocated.node = n;
+        r->allocated.lm = WRITE;
+        if (idx == 0) { /* Hodie natus est radici frater. */
+                if (LIKELY(p->used + 1 < MAX_TREE_HEIGHT)) {
+                        struct node *root = alloc(p->tree, lev + 1, &p->newroot.cap);
+                        if (EISERR(root)) {
+                                return ERROR(ERRCODE(root));
+                        } else {
+                                p->newroot.node = root;
+                                p->newroot.lm = p->sb.lm = WRITE;
+                                p->sb.node = root->mod->seg.sb;
+                                return +1; /* Done. */
+                        }
+                } else {
+                        return ERROR(-E2BIG);
+                }
+        }
+        return 0;
+}
+
+static int newnode(struct path *p, int idx) {
+        int8_t lev = level(p->rung[idx].page.node);
+        int    result;
+        plan_leave(p, false);
+        result = newnode_alloc(p, idx, lev);
+        return plan_enter(p) ?: result;
 }
 
 static int split_right_plan_insert(struct path *p, int idx) {
@@ -3668,9 +3683,10 @@ static void path_dirty(struct path *p) {
         dirty(&p->sb, hastx);
 }
 
-static int path_lock(struct path *p) {
+static int path_lock(struct path *p) { /* Ends planning: called under RCU and leaves it. */
         /* Top to bottom, left to right. */
         int result = 0;
+        rcu_leave(p, NULL);
         if (UNLIKELY(p->sb.node != NULL)) {
                 result = page_lock(&p->sb);
                 if (result != 0) {
@@ -4020,7 +4036,7 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
         }
         ASSERT(r->page.lm == NONE || r->page.lm == mode);
         neighbour_mode(p, &r->page, mode);
-        down = nolock ? internal_child_nolock(r->page.node, r->pos + d) : internal_child(r->page.node, r->pos + d, peekp);
+        down = nolock ? internal_child_nolock(r->page.node, r->pos + d) : internal_child(p, r->page.node, r->pos + d, peekp);
         while (down != NULL && EISOK(down)) {
                 struct page *sibling;
                 r = &p->rung[++i];
@@ -4038,9 +4054,43 @@ static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mod
                         break;
                 }
                 SASSERT(LEFT == -RIGHT);
-                down = nolock ? internal_child_nolock(down, utmost_nolock(down, -d)) : internal_child(down, utmost_nolock(down, -d), peekp);
+                down = nolock ? internal_child_nolock(down, utmost_nolock(down, -d)) : internal_child(p, down, utmost_nolock(down, -d), peekp);
         }
         return down;
+}
+
+/*
+ * Planning.
+ *
+ * ->*_prep() are called under RCU and read the nodes without locks: a node can change under them, so they use
+ * get_nolock() and the result is validated, once path_lock() has locked the nodes. RCU protects page images: without it,
+ * a concurrent copy-on-write (see lock()) could free the image that is being read.
+ *
+ * Planning leaves RCU to allocate a node (which can wait for an RCU grace period, see pool_get()) or to load one. The
+ * nodes of the path are pinned meanwhile and the path is validated on return. If it is valid, the pointers to the images
+ * found earlier can still be used: an image is retired by pageout_done() under the node lock, after the copying has
+ * changed ->seq under the same lock. Had the image been retired too early for the new critical section to delay its
+ * freeing, the section would see the changed ->seq.
+ */
+static void plan_leave(struct path *p, bool load) {
+        if (load) {
+                CINC(plan_load);
+        } else {
+                CINC(plan_alloc);
+        }
+        rcu_leave(p, NULL);
+        ut_plan_gap(p, load);
+}
+
+static int plan_enter(struct path *p) {
+        int result = 0;
+        rcu_lock();
+        if (UNLIKELY(EXISTS(i, p->used + 1, p->rung[i].page.node->flags & HEARD_BANSHEE) || !path_is_valid(p))) {
+                CINC(plan_stale);
+                result = -ESTALE; /* Restart, see traverse_complete(). */
+        }
+        ut_plan_enter(p, result);
+        return result;
 }
 
 static int insert_prep(struct path *p) {
@@ -4664,8 +4714,7 @@ static int traverse(struct path *p) {
                                         path_reset(p);
                                 }
                         } else if (p->opt == INSERT) {
-                                rcu_leave(p, NULL);
-                                result = PREPARE(p, insert_prep(p));
+                                result = PREPARE(p, insert_prep(p)); /* Leaves RCU. */
                                 if (LIKELY(result == DONE)) {
                                         result = p->rc ?: COMPLETE(insert_complete(p, n));
                                         break;
@@ -4673,8 +4722,7 @@ static int traverse(struct path *p) {
                                         break;
                                 }
                         } else if (p->opt == DELETE) {
-                                rcu_leave(p, NULL);
-                                result = PREPARE(p, delete_prep(p));
+                                result = PREPARE(p, delete_prep(p)); /* Leaves RCU. */
                                 if (LIKELY(result == DONE)) {
                                         result = p->rc ?: COMPLETE(delete_complete(p, n));
                                         break;
@@ -4706,8 +4754,7 @@ static int traverse(struct path *p) {
                                         path_reset(p); /* Also drops the brothers found by neighbour(). */
                                         continue;
                                 }
-                                rcu_leave(p, NULL);
-                                result = PREPARE(p, next_prep(p));
+                                result = PREPARE(p, next_prep(p)); /* Leaves RCU. */
                                 if (LIKELY(result == DONE)) {
                                         result = COMPLETE(next_complete(p, n));
                                         break;
@@ -7736,6 +7783,9 @@ static void counters_print(uint64_t flags) {
                 printf("alloc.fresh:         %10"PRId64"\n", GVAL(alloc_fresh));
                 printf("traverse:            %10"PRId64"\n", GVAL(traverse));
                 printf("traverse.restart:    %10"PRId64"\n", GVAL(traverse_restart));
+                printf("plan.alloc:          %10"PRId64"\n", GVAL(plan_alloc));
+                printf("plan.load:           %10"PRId64"\n", GVAL(plan_load));
+                printf("plan.stale:          %10"PRId64"\n", GVAL(plan_stale));
                 printf("delete.empty:        %10"PRId64"\n", GVAL(delete_empty));
                 printf("delete.merge:        %10"PRId64"\n", GVAL(delete_merge));
                 printf("delete.cousin:       %10"PRId64"\n", GVAL(delete_cousin));
@@ -8825,9 +8875,24 @@ static taddr_t child_get(const struct node *n, int32_t pos) { /* Also without a 
         }
 }
 
-static struct node *internal_child(const struct node *n, int32_t pos, bool peekp) {
-        taddr_t addr = child_get(n, pos);
-        return LIKELY(addr != 0) ? (peekp ? look : tryget)(n->mod, addr) : EPTR(-ESTALE);
+static struct node *internal_child(struct path *p, const struct node *n, int32_t pos, bool peekp) { /* NULL: not cached. */
+        taddr_t      addr = child_get(n, pos);
+        struct node *child;
+        if (UNLIKELY(addr == 0)) {
+                return EPTR(-ESTALE);
+        }
+        child = look(n->mod, addr);
+        if (UNLIKELY(child == NULL && !peekp)) {
+                plan_leave(p, true);
+                child = tryget(n->mod, addr);
+                if (UNLIKELY(plan_enter(p) != 0)) {
+                        if (EISOK(child)) {
+                                put(child);
+                        }
+                        child = EPTR(-ESTALE);
+                }
+        }
+        return child;
 }
 
 static int32_t utmost_nolock(const struct node *n, enum dir d) {
@@ -15264,6 +15329,54 @@ static bool ut_mem_alloc_fail() {
         __e;                                    \
 })
 
+static __thread struct plan_ut { /* See plan_ut(). */
+        struct node *other;
+        int          rate;
+        int          stale; /* Expected result of plan_enter(). */
+        int          nr[2]; /* Unrelated node copied, node of the path copied. */
+        int          load;
+} *plan_gap;
+
+static void ut_plan_copy(struct node *n) { /* What a writer and pageout do, when the writer finds PAGING. */
+        int32_t size = taddr_ssize(n->addr);
+        void   *area = SAFE_ALLOC(mem_alloc_align(size, size));
+        void   *old  = NULL;
+        ASSERT(area != NULL);
+        node_lock(n);
+        if (!(n->flags & PAGING)) { /* Otherwise, pageout frees the image. */
+                old = n->data;
+                memcpy(area, old, size);
+                n->data = area;
+        } else {
+                mem_free(area);
+        }
+        n->seq += 2;
+        node_unlock(n);
+        if (old != NULL) {
+                urcu_memb_synchronize_rcu();
+                memset(old, 0xa5, size);
+                mem_free(old);
+        }
+}
+
+static void ut_plan_gap(struct path *p, bool load) {
+        struct plan_ut *u = plan_gap;
+        if (u != NULL) {
+                u->stale = 0;
+                u->load += load;
+                if (rand() % u->rate == 0) {
+                        bool own = rand() % 2;
+                        u->stale = own ? -ESTALE : 0;
+                        ++u->nr[own];
+                        ut_plan_copy(own ? p->rung[rand() % (p->used + 1)].page.node : u->other);
+                }
+        }
+}
+
+static void ut_plan_enter(struct path *p, int result) {
+        ASSERT(plan_gap == NULL || result == plan_gap->stale);
+}
+
 #define UT_NOFAIL(expr)                                                                 \
 ({                                                                                      \
         int result = (expr);                                                            \
@@ -17130,6 +17243,90 @@ static void cookie_ut() {
 #endif
         utest("stacktrace");
         stacktrace(); /* Test it here. */
+        utestdone();
+}
+
+/*
+ * Copies a node, as by copy-on-write, and frees the old image each time planning leaves RCU. A copied node of the path
+ * restarts the operation, another node does not.
+ */
+static void plan_ut() {
+        enum { PLAN_KEYS = 20000, PLAN_OPS = 200000 };
+        struct t2      *mod;
+        struct t2_tree *t;
+        struct t2_tree *o;
+        uint8_t        *present;
+        struct plan_ut  u     = { .rate = 2 };
+        int64_t         total;
+        uint32_t        id[2];
+        if (!usuite("plan")) {
+                return;
+        }
+        utest("init");
+        mod     = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        present = SAFE_ALLOC(mem_alloc(PLAN_KEYS));
+        ASSERT(EISOK(mod) && present != NULL);
+        t = SAFE_ALLOC(t2_tree_create(&ttype, NULL));
+        o = SAFE_ALLOC(t2_tree_create(&ttype, NULL));
+        ASSERT(EISOK(t) && EISOK(o));
+        total   = SAFE_ALLOC(tree_check(t));
+        u.other = SAFE_ALLOC(get(mod, o->root));
+        ASSERT(EISOK(u.other));
+        utest("ops");
+        for (int i = 0; i < PLAN_OPS; ++i) {
+                uint64_t id      = rand() % PLAN_KEYS;
+                int32_t  klen    = SOF(id) + ht_hash(id) % 40;
+                char     key[64] = {};
+                char     scr[64];
+                char     val[64] = {};
+                bool     insert  = rand() % 8 < ((i / (PLAN_OPS / 4)) % 2 == 0 ? 7 : 1);
+                int      result;
+                *(uint64_t *)key = __builtin_bswap64(id * 0x100000001ull);
+                plan_gap = &u;
+                result = SAFE_ALLOC(insert ? t2_insert_ptr(t, key, scr, klen, val, 1 + rand() % SOF(val), NULL) :
+                                    t2_delete_ptr(t, key, scr, klen, NULL));
+                plan_gap = NULL;
+                ASSERT(result == (present[id] == insert ? (insert ? -EEXIST : -ENOENT) : 0));
+                if (result == 0) {
+                        present[id] = insert;
+                        total += insert ? +1 : -1;
+                }
+                if (i % (PLAN_OPS / 50) == 0) {
+                        ASSERT(SAFE_ALLOC(tree_check(t)) == total);
+                }
+        }
+        ASSERT(SAFE_ALLOC(tree_check(t)) == total && u.nr[0] > 0 && u.nr[1] > 0);
+        utest("reopen");
+        put(u.other);
+        id[0] = t->id;
+        id[1] = o->id;
+        t2_tree_close(o);
+        t2_tree_close(t);
+        t2_fini(mod);
+        mod = T2_INIT_MAKE(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes, false);
+        ASSERT(EISOK(mod));
+        t = t2_tree_open(&ttype, id[0]);
+        o = t2_tree_open(&ttype, id[1]);
+        ASSERT(EISOK(t) && EISOK(o));
+        u = (struct plan_ut) { .rate = 2, .other = SAFE_ALLOC(get(mod, o->root)) };
+        utest("load"); /* The right brothers are not cached. */
+        for (uint64_t i = 0; i < PLAN_KEYS; ++i) {
+                uint64_t key[8] = { __builtin_bswap64(i * 0x100000001ull) };
+                char     scr[64];
+                int      result;
+                plan_gap = &u;
+                result = SAFE_ALLOC(t2_delete_ptr(t, key, scr, SOF(i) + ht_hash(i) % 40, NULL));
+                plan_gap = NULL;
+                ASSERT(result == (present[i] ? 0 : -ENOENT));
+                total -= present[i];
+        }
+        ASSERT(SAFE_ALLOC(tree_check(t)) == total && u.nr[0] > 0 && u.nr[1] > 0 && u.load > 0);
+        utest("fini");
+        put(u.other);
+        mem_free(present);
+        t2_tree_close(o);
+        t2_tree_close(t);
+        t2_fini(mod);
         utestdone();
 }
 
@@ -19258,6 +19455,7 @@ static void ut() {
         cursor_ut();
         cookie_ut();
         error_ut();
+        plan_ut();
         pool_ut();
         oom_ut();
         prefix_ut();
@@ -19316,6 +19514,12 @@ int main(int argc, char **argv) {
 
 static bool ut_mem_alloc_fail() {
         return false;
+}
+
+static void ut_plan_gap(struct path *p, bool load) {
+}
+
+static void ut_plan_enter(struct path *p, int result) {
 }
 
 #endif /* UT */
