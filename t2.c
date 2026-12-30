@@ -410,11 +410,9 @@ enum {
         TADDR_MIN_SHIFT = 9
 };
 
-struct ewma {
-        uint32_t count;
+struct ewma { /* Halves every epoch, see kmod(). */
+        uint32_t val; /* As of the epoch cur. */
         uint32_t cur;
-        uint32_t last;
-        uint32_t avg;
 };
 
 struct freelist {
@@ -1399,7 +1397,6 @@ static void node_type_register(struct t2 *mod, struct t2_node_type *ntype);
 static void node_type_degister(struct t2_node_type *ntype);
 static struct t2_buf *ptr_buf(struct node *n, struct t2_buf *b);
 static struct t2_buf *addr_buf(taddr_t *addr, struct t2_buf *b);
-static uint32_t kval(struct ewma *a);
 static int txadd_code(struct node *n, struct t2_txrec *txr, int pos, int32_t code, int32_t *nob);
 static int txadd(struct page *g, struct t2_txrec *txr, int pos, int32_t *nob);
 static struct t2_tx *wal_make(struct t2_te *te);
@@ -1506,8 +1503,8 @@ static void cache_sync(struct t2 *mod);
 static void cache_pulse(struct t2 *mod);
 static int pageout(struct node *n, struct pageout_ctx *ctx);
 static void kmod(struct ewma *a, uint32_t t, int32_t nr);
-static uint64_t kavg(struct ewma *a, uint32_t t);
-static uint32_t krate(struct ewma *a, uint32_t t);
+static uint64_t kavg(const struct ewma *a, uint32_t t);
+static uint32_t krate(const struct ewma *a, uint32_t t);
 static void ref_add(struct node *n);
 static void ref_del(struct node *n);
 static void ref_print(void);
@@ -8476,27 +8473,25 @@ static void pool_clean(struct t2 *mod) {
 
 /* @avg */
 
-static uint32_t kval(struct ewma *a) {
-        return a->count + (a->avg >> (a->cur - a->last));
+static int32_t kage(const struct ewma *a, uint32_t t, int32_t max) { /* Epochs since the last update, at most max. */
+        return max_32(min_32(t - a->cur, max), 0); /* Threads can disagree about the current epoch, see bolt(). */
 }
 
 static void kmod(struct ewma *a, uint32_t t, int32_t nr) {
-        if (t == a->cur) {
-                a->count += nr;
-        } else {
-                a->avg   = kval(a);
-                a->last  = a->cur;
+        int32_t age = kage(a, t, 31);
+        if (UNLIKELY(age > 0)) {
+                a->val >>= age;
                 a->cur   = t;
-                a->count = nr;
         }
+        a->val += nr;
 }
 
-static uint64_t kavg(struct ewma *a, uint32_t t) { /* Typical unit: quarter of nano-Kelvin (of nabi-Kelvin, technically). */
-        return ((uint64_t)kval(a) << (63 - BOLT_EPOCH_SHIFT)) >> min_32(t - a->cur, 63);
+static uint64_t kavg(const struct ewma *a, uint32_t t) { /* Typical unit: quarter of nano-Kelvin (of nabi-Kelvin, technically). */
+        return ((uint64_t)a->val << (63 - BOLT_EPOCH_SHIFT)) >> kage(a, t, 63);
 }
 
-static uint32_t krate(struct ewma *a, uint32_t t) {
-        return kval(a) >> min_32(t - a->cur, 31);
+static uint32_t krate(const struct ewma *a, uint32_t t) {
+        return a->val >> kage(a, t, 31);
 }
 
 /* @buf */
