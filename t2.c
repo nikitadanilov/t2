@@ -11172,11 +11172,12 @@ static int hsort_cmp(const void *a0, const void *a1) {
 }
 
 /* The sequence comes from the disk and the log: check everything. n->ntype is not set yet. */
-static int heap_walk(struct node *n, int32_t size, struct hsort *sort, int32_t *nr, int32_t *end, int32_t *used, int32_t *out) {
+static int heap_walk(struct node *n, int32_t size, struct hsort *sort, int32_t *nr, int32_t *end, int32_t *used, int32_t *out, uint64_t *sum) {
         int32_t cnt = 0;
         int32_t off = HHSIZE;
         hindex_cut(n, 0);
         *nr   = 0;
+        *sum  = 0;
         *used = HHSIZE + HEND;
         while (true) {
                 struct hitem *it = n->data + off;
@@ -11193,6 +11194,7 @@ static int heap_walk(struct node *n, int32_t size, struct hsort *sort, int32_t *
                                 sort[*nr] = (struct hsort){ .head = hhead(it->data, it->klen), .it = it };
                         }
                         ++*nr;
+                        *sum  += (uint64_t)off * off;
                         *used += hlen(it) + HRSIZE;
                 }
                 hindex_add(n, cnt, off);
@@ -11210,11 +11212,12 @@ static int heap_rebuild(struct node *n, int32_t size) {
         int32_t         end;
         int32_t         used;
         int32_t         cnt;
+        uint64_t        sum;
         int             result;
         if (sort == NULL) {
                 return ERROR(-ENOMEM);
         }
-        result = heap_walk(n, size, sort, &nr, &end, &used, &cnt);
+        result = heap_walk(n, size, sort, &nr, &end, &used, &cnt, &sum);
         if (result == 0 && end + HEND + nr * HRSIZE > size - htail(cnt)) {
                 result = ERROR_INFO(-EBADMSG, "Corrupt heap node: nr: %i, end: %i.", nr, end);
         }
@@ -11243,13 +11246,14 @@ static int heap_rebuild(struct node *n, int32_t size) {
 static int heap_validate(struct node *n, int32_t size) { /* Checks everything that updates rely on. */
         struct hheader *oh   = n->data;
         void           *dir  = n->data + size - oh->tail * HWORD;
-        int32_t         sum  = HHSIZE + HEND;
+        uint64_t        got  = 0;
+        uint64_t        sum;
         int32_t         nr;
         int32_t         end;
         int32_t         used;
         int32_t         cnt;
         int             result;
-        result = heap_walk(n, size, NULL, &nr, &end, &used, &cnt);
+        result = heap_walk(n, size, NULL, &nr, &end, &used, &cnt, &sum);
         if (UNLIKELY(result != 0)) {
                 return result;
         }
@@ -11263,15 +11267,15 @@ static int heap_validate(struct node *n, int32_t size) { /* Checks everything th
                      end + HEND + nr * HRSIZE > size - oh->tail * HWORD)) {
                 return ERROR_INFO(-EBADMSG, "Corrupt heap header: used: %i, tail: %i.", oh->used, oh->tail);
         }
+        /*
+         * The directory must have the live items, each once. Compare the sums of the squares of the offsets: unlike the total
+         * length, they differ when an entry refers to another item, to a hole or inside of an item. The order is not checked.
+         */
         for (int32_t i = 0; i < nr; ++i) {
-                int32_t       off = hat_with(dir, i)->off;
-                struct hitem *it  = n->data + off;
-                if (UNLIKELY(off < HHSIZE || off + HISIZE > end || off + hlen(it) > end)) {
-                        return ERROR_INFO(-EBADMSG, "Corrupt heap record %i at %i.", i, off);
-                }
-                sum += hlen(it) + HRSIZE;
+                uint64_t off = hat_with(dir, i)->off;
+                got += off * off;
         }
-        return LIKELY(sum == used) ? 0 : ERROR_INFO(-EBADMSG, "Corrupt heap directory: %i (%i).", sum, used);
+        return LIKELY(got == sum) ? 0 : ERROR_INFO(-EBADMSG, "Corrupt heap directory: %"PRIx64" (%"PRIx64").", got, sum);
 }
 
 static int heap_load(struct node *n, const struct t2_node_type *nt) {
@@ -16937,6 +16941,36 @@ static void nf_cache_load(void) {
         put(n);
 }
 
+static void nf_heap_directory(void) { /* Entries that keep the total length of the records. */
+        enum { NR = 8, HOLE = NR };
+        struct nf_node *x = SAFE_ALLOC(mem_alloc(sizeof *x));
+        struct node     n;
+        int32_t         off[NR + 1];
+        ASSERT(x != NULL);
+        nf_make(x);
+        for (int32_t i = 0; i < NR + 1; ++i) {
+                struct nf_rec r = { .klen = 4, .vlen = 4, .key = { 'k', 'e', 'y', 'a' + i }, .val = { i } };
+                NF_ASSERT(nf_insert(x, &r));
+        }
+        for (int32_t i = 0; i < NR + 1; ++i) {
+                off[i] = hat(&x->n, i)->off;
+        }
+        nf_delete(x, HOLE);
+        n = x->n;
+        n.typedata = NULL;
+        for (int32_t i = 0; i < NR; ++i) {
+                for (int32_t j = -1; j < NR + 1; ++j) {
+                        hat(&n, i)->off = j < 0 ? off[i] + HISIZE : off[j];
+                        NF_ASSERT(SAFE_ALLOC(heap_load(&n, nf.nt)) == (i == j ? 0 : -EBADMSG));
+                        hindex_fini(&n);
+                }
+                hat(&n, i)->off = off[i];
+        }
+        eclear();
+        nf_fini(x);
+        mem_free(x);
+}
+
 static void node_format_ut() {
         if (!usuite("node-format"))
                 return;
@@ -16958,6 +16992,8 @@ static void node_format_ut() {
         nf.nt    = &nf_types[4];
         nf.ops   = nf.nt->ops;
         nf.level = 0;
+        utest("heap-directory");
+        nf_heap_directory();
         if (nf_native()) {
                 utest("cache-load");
                 nf_cache_load();
