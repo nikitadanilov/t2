@@ -381,6 +381,12 @@ static inline void read_fence(void) { /* Orders loads. Only a compiler barrier o
 
 #define PACKED __attribute__((packed))
 
+#if defined(URCU_HLIST_PPREV) /* See build. */
+#define HLIST_PREV(node) ((node)->pprev)
+#else
+#define HLIST_PREV(node) ((node)->prev)
+#endif
+
 /* @types */
 
 struct node;
@@ -2694,7 +2700,7 @@ static bool put_final(struct node *n) {
                 }
         }
         ht_delete(n);
-        n->hash.prev = NULL; /* Unlinked, see put_locked(). */
+        HLIST_PREV(&n->hash) = NULL; /* Unlinked, see put_locked(). */
         node_state_print(n, 'P');
         call_rcu_memb(&n->rcu, &free_callback);
         return true;
@@ -2705,7 +2711,7 @@ static void put_locked(struct node *n) {
         node_state_print(n, 'p');
         ref_del(n);
         if (--n->ref == 0) {
-                if (UNLIKELY(n->hash.prev == NULL)) {
+                if (UNLIKELY(HLIST_PREV(&n->hash) == NULL)) {
                         /*
                          * A lockless reader pinned the node while it was being evicted. Unlinking it again would drop
                          * from the table the node that has since taken its place in the chain.

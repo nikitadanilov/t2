@@ -529,6 +529,12 @@ if [ "$builddocs" = 1 ] ; then
     exit
 fi
 
+# Newer userspace-rcu has cds_hlist_node::pprev instead of ::prev, see HLIST_PREV(). Its headers do not have the version.
+if echo '#include <urcu/hlist.h>
+void *prev(struct cds_hlist_node *n); void *prev(struct cds_hlist_node *n) { return n->pprev; }' | $CC $CFLAGS -x c -c - -o /dev/null 2>/dev/null ;then
+    cadd '#define URCU_HLIST_PPREV (1)'
+fi
+
 for o in $options ;do
     case $o in
        (*profile*)
