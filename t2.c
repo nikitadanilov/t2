@@ -1276,6 +1276,8 @@ static struct node *allocat(uint32_t id, int8_t level, struct t2 *mod, struct t2
 static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mode mode, bool peekp);
 static void path_add(struct path *p, struct node *n, uint64_t flags);
 static bool can_insert(const struct node *n, const struct t2_rec *r);
+static int rec_insert(struct node *n, int32_t idx, struct t2_rec *r, struct cap *cap);
+static void rec_delete(struct node *n, int32_t idx, struct cap *cap);
 static bool keep(const struct node *n);
 static int dealloc(struct node *n);
 static uint8_t level(const struct node *n);
@@ -2193,34 +2195,38 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
                 if (EISOK(root)) {
                         uint64_t      zerodata0 = 0;
                         struct t2_buf zero0     = { .len = 0, .addr = &zerodata0 };
-                        lock(mod->seg.sb, WRITE);
-                        lock(root, WRITE);
-                        result = seg_root_add(&mod->seg, root->addr, &gsb.cap, &t->id);
+                        lock(root, WRITE); /* Cannot fail: the node is unreachable. */
+                        /* The first record is logged together with the root: the tree is created entirely or not at all. */
+                        result = rec_insert(root, 0, &(struct t2_rec) { .key = &zero, .val = &zero, .scr = &zero0 }, &groot.cap);
                         if (LIKELY(result == 0)) {
-                                if (TRANSACTIONS && tx != NULL) {
-                                        struct t2_txrec      txr[2 * M_NR + 1];
-                                        struct t2_tx_updates u = { .txr = txr };
-                                        struct t2_te   *te  = mod->te;
-                                        u.nr  = txadd_code(root, txr, 0, T2_TXR_ALLOC, &u.nob);
-                                        u.nr += txadd(&groot, txr, u.nr, &u.nob);
-                                        u.nr += txadd(&gsb,   txr, u.nr, &u.nob);
-                                        TXCALL(te, post(te, tx, 1, &u));
+                                result = lock(mod->seg.sb, WRITE);
+                                if (LIKELY(result == 0)) {
+                                        result = seg_root_add(&mod->seg, root->addr, &gsb.cap, &t->id);
+                                        if (LIKELY(result == 0)) {
+                                                if (TRANSACTIONS && tx != NULL) {
+                                                        struct t2_txrec      txr[2 * M_NR + 1];
+                                                        struct t2_tx_updates u = { .txr = txr };
+                                                        struct t2_te   *te  = mod->te;
+                                                        u.nr  = txadd_code(root, txr, 0, T2_TXR_ALLOC, &u.nob);
+                                                        u.nr += txadd(&groot, txr, u.nr, &u.nob);
+                                                        u.nr += txadd(&gsb,   txr, u.nr, &u.nob);
+                                                        TXCALL(te, post(te, tx, 1, &u));
+                                                }
+                                                t->root = root->addr;
+                                                dirty(&groot, tx != NULL); /* Without an engine, ->post() does not dirty it. */
+                                                dirty(&gsb, true);
+                                        }
+                                        unlock(mod->seg.sb, WRITE);
                                 }
-                                t->root = root->addr;
-                                dirty(&groot, true);
-                                dirty(&gsb, true);
+                                if (UNLIKELY(result != 0)) {
+                                        rec_delete(root, 0, &groot.cap);
+                                }
                         }
-                        unlock(mod->seg.sb, WRITE);
                         unlock(root, WRITE);
                         if (UNLIKELY(result != 0)) { /* The allocation was not logged: nor is its undoing. */
                                 dealloc(root);
                         }
                         put(root);
-                        if (result == 0) {
-                                t2_tx_close(mod, tx); /* TODO: Should be the same transaction. */
-                                result = t2_tx_open(mod, tx) ?:
-                                         insert(t, &(struct t2_rec) { .key = &zero, .val = &zero, .scr = &zero0 }, tx);
-                        }
                 } else {
                         result = ERROR((uintptr_t)root);
                 }
@@ -18138,6 +18144,66 @@ static void wal_ut_parameters(void) {
         t2_fini(mod);
 }
 
+static int wal_ut_trees(struct t2 *mod) {
+        int nr = 0;
+        for (uint32_t id = SB_TREE_ID + 1; id < MAX_TREE_NR; ++id) {
+                nr += seg_root_get(&mod->seg, id) != 0;
+        }
+        return nr;
+}
+
+/* A failed creation leaves nothing behind, and creation needs only one reservation. */
+static void wal_ut_tree_create(void) {
+        enum { LOG = 8, NR = 100, TX = LOG + 1 };
+        struct t2_te   *te = wal_prep(logname, NR_BUFS, BUF_SIZE, FLAGS|MAKE, WAL_WORKERS, 0, 0.001, BILLION / 1000, BILLION / 1000,
+                                      1, LOG, 1, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD, WAL_THRESHOLD_LOG_SYNC,
+                                      WAL_READY_LO, WAL_DIRECTIO, WAL_CRC);
+        ASSERT(EISOK(te));
+        struct t2      *mod = T2_INIT(ut_storage, te, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        struct t2_tx   *tx[TX];
+        struct t2_tree *t;
+        uint32_t        id;
+        int             nr = 0;
+        int             done = 0;
+        int             result;
+        do {
+                ASSERT(nr < TX);
+                tx[nr] = t2_tx_make(mod);
+                result = t2_tx_open(mod, tx[nr]);
+        } while (++nr, result == 0);
+        ASSERT(result == -EAGAIN && nr > 1);
+        t = t2_tree_create(&ttype, tx[0]);
+        ASSERT(EISOK(t));
+        id = t2_tree_id(t);
+        ASSERT(tree_check(t) == 1);
+        t2_tree_close(t);
+        for (int i = 0; i < nr; ++i) {
+                if (i != nr - 1) {
+                        t2_tx_close(mod, tx[i]);
+                }
+                t2_tx_done(mod, tx[i]);
+        }
+        t2_fini(mod);
+        mod   = T2_INIT_MAKE(ut_storage, wprep(FLAGS), HT_SHIFT, CA_SHIFT, ttypes, ntypes, false);
+        t     = t2_tree_open(&ttype, id);
+        ASSERT(EISOK(t) && tree_check(t) == 1 && wal_ut_trees(mod) == 1);
+        t2_tree_close(t);
+        tx[0] = t2_tx_make(mod);
+        for (int i = 0; i < NR; ++i) {
+                t = WITH_TX(mod, tx[0], FAIL_ALLOC(1 + i % 8, t2_tree_create(&ttype, tx[0])));
+                ASSERT(EISOK(t) || ERRCODE(t) == -ENOMEM);
+                if (EISOK(t)) {
+                        ++done;
+                        t2_tree_close(t);
+                }
+                ASSERT(wal_ut_trees(mod) == 1 + done);
+        }
+        ASSERT(0 < done && done < NR);
+        t2_tx_done(mod, tx[0]);
+        eclear();
+        t2_fini(mod);
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -18179,6 +18245,8 @@ static void wal_open_ut() {
         }
         utest("small-log");
         wal_ut_small_log();
+        utest("tree-create");
+        wal_ut_tree_create();
         utest("short-group");
         wal_ut_short_group();
         utest("replay-alloc");
