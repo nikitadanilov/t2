@@ -25,6 +25,7 @@
 #include <sys/uio.h>
 #include <sys/time.h>
 #include <sys/resource.h>
+#include <sys/random.h>
 #include <dlfcn.h>
 #include <zstd.h>
 #define _LGPL_SOURCE
@@ -609,6 +610,7 @@ struct t2_node_type {
 };
 
 struct seg {
+        uint64_t            id; /* Of the database, random. */
         struct node         *sb;
         struct t2_node_type  sb_ntype;
 };
@@ -1812,6 +1814,9 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         mod->te              = conf->te;
         mod->min_radix_level = conf->min_radix_level;
         c->direct            = conf->cache_direct;
+        if (conf->make) { /* Before the log is started. */
+                NOFAIL(getentropy(&mod->seg.id, sizeof mod->seg.id));
+        }
         next_stage(mod, true, FIELDS);
         for (struct t2_node_type **nt = conf->ntypes; *nt != NULL; ++nt) {
                 node_type_register(mod, *nt);
@@ -6364,7 +6369,7 @@ enum {
         SB_ADDR     = 0ull | (SB_SHIFT - TADDR_MIN_SHIFT),
         SB_TREE_ID  = 0,
         SB_NTYPE_ID = MAX_NODE_TYPE - 3,
-        SB_VER      = 1,
+        SB_VER      = 2,
         SB_LL_SHIFT = 11, /* 2048 * 512 == 1MB */
         SB_LL_SIZE  = 1 << SB_LL_SHIFT,
         SB_LL_NTYPE = SB_NTYPE_ID + 1
@@ -6387,6 +6392,7 @@ struct sb {
         uint8_t                ll_shift;
         uint8_t                version;
         uint8_t                pad[2];
+        uint64_t               id;
         uint64_t               ctime;
         uint64_t               flags;
         taddr_t                root[MAX_TREE_NR];
@@ -6426,6 +6432,7 @@ static int sb_make(struct node *n, struct cap *cap) {
                 .ll_start = taddr_make(SB_SIZE, TADDR_MIN_SHIFT),
                 .ll_shift = SB_LL_SHIFT,
                 .version  = SB_VER,
+                .id       = n->mod->seg.id,
                 .ctime    = time(NULL),
                 .flags    = 0,
                 .root     = {},
@@ -6527,7 +6534,9 @@ static int seg_init(struct seg *s, struct t2 *mod, bool make) {
         result = make ? seg_make_node(mod, SB_TREE_ID, 0, &s->sb_ntype, SB_ADDR) : 0;
         if (result == 0) {
                 s->sb = get(mod, SB_ADDR);
-                if (EISERR(s->sb)) {
+                if (EISOK(s->sb)) {
+                        s->id = seg_sb(s->sb)->id;
+                } else {
                         result = ERRCODE(s->sb);
                         s->sb = NULL;
                 }
@@ -12149,6 +12158,14 @@ struct wal_buf {
         int64_t                                lltail; /* Where ll_buf_end() placed them. */
 };
 
+struct wal_layout { /* Where the groups are, and whose. In every header. */
+        uint64_t id; /* See struct sb. */
+        uint8_t  log_shift;
+        uint8_t  log_size_shift;
+        uint8_t  buf_size_shift;
+        uint8_t  pad[5];
+} PACKED;
+
 struct wal_prec { /* The boundaries recorded in buffer lsn, see wal_log_sync(). */
         lsn_t lsn;
         lsn_t start;
@@ -12212,6 +12229,7 @@ struct wal_te {
         bool                                   crc;
         int                                    compression; /* zstd level of log buffers, 0: none. */
         struct t2                             *mod;
+        struct wal_layout                      layout;
         int                                    snapshot_hand;
         struct wal_header                     *snapbuf;
         int                                    snapbuf_size;
@@ -12353,10 +12371,11 @@ static void wal_space_put(struct wal_buf *buf) {
 struct wal_header {
         struct wal_rec_header h;
         struct hdata {
-                lsn_t    start;
-                lsn_t    end;
-                int32_t  nob;
-                uint32_t crc;
+                lsn_t             start;
+                lsn_t             end;
+                struct wal_layout layout;
+                int32_t           nob;
+                uint32_t          crc;
         } data;
 } PACKED;
 
@@ -12622,10 +12641,11 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                         .ll    = buf->lltail
                 },
                 .data = {
-                        .start = bstart,
-                        .end   = bend,
-                        .nob   = nob,
-                        .crc   = crc
+                        .start  = bstart,
+                        .end    = bend,
+                        .layout = en->layout,
+                        .nob    = nob,
+                        .crc    = crc
                 }
         };
         if (en->directio) {
@@ -13492,10 +13512,66 @@ static void wal_directio_enable(struct wal_te *en) {
         }
 }
 
-struct rbuf;
+struct rbuf {
+        int     idx;
+        int64_t off;
+        lsn_t   lsn;
+        lsn_t   start;
+        lsn_t   end;
+};
+
 static int wal_recovery_clean(struct wal_te *en, struct rbuf *index, int nr, lsn_t end);
 
+/*
+ * The place of a header depends on the layout, except for offset 0. Until the first group is written there, keep a
+ * snapshot in it, so that wal_layout_check() finds the layout of every file. Files in the index already have it.
+ */
+static int wal_layout_write(struct wal_te *en, lsn_t start, lsn_t end, struct rbuf *index, int nr) {
+        bool *has = alloca(sizeof has[0] << en->log_shift);
+        memset(has, 0, sizeof has[0] << en->log_shift);
+        for (int i = 0; i < nr; ++i) {
+                has[index[i].idx] |= index[i].off == 0;
+        }
+        en->snapbuf->data.start = start;
+        en->snapbuf->data.end   = end;
+        for (int i = 0; i < (1 << en->log_shift); ++i) {
+                if (!has[i]) {
+                        ssize_t rc = wal_pwrite(en->fd[i], en->snapbuf, en->snapbuf_size, 0);
+                        if (UNLIKELY(rc != en->snapbuf_size)) {
+                                LOG(en->mod, "Cannot write log layout %s.%04x: %zi/%i.", en->logname, i, rc, errno);
+                                return ERROR(rc < 0 ? -errno : -EIO);
+                        }
+                }
+        }
+        return 0;
+}
+
+/* Only reads: a refused log can be opened again with the right parameters. */
+static int wal_layout_check(struct wal_te *en, const int64_t *size) {
+        for (int i = 0; i < (1 << en->log_shift); ++i) {
+                struct wal_header        hdr;
+                const struct wal_layout *l = &hdr.data.layout;
+                if (size[i] == 0 || pread(en->fd[i], &hdr, sizeof hdr, 0) != sizeof hdr ||
+                    hdr.h.magix != REC_MAGIX || !wal_is_header(&hdr)) {
+                        continue; /* A crash while the log was being created, or a corrupt log, see wal_index_build(). */
+                }
+                if (memcmp(l, &en->layout, sizeof *l) != 0) {
+                        LOG(en->mod, "Log %s.%04x does not match: database: %016"PRIx64" != %016"PRIx64", files: %u != %u, "
+                            "groups: %u != %u, group size: %u != %u.", en->logname, i, l->id, en->layout.id,
+                            1u << (l->log_shift & 31),      1u << en->layout.log_shift,
+                            1u << (l->log_size_shift & 31), 1u << en->layout.log_size_shift,
+                            1u << (l->buf_size_shift & 31), 1u << en->layout.buf_size_shift);
+                        return ERROR(-EINVAL);
+                }
+        }
+        return 0;
+}
+
 static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end, struct rbuf *index, int nr) {
+        int result = wal_layout_write(en, start, end, index, nr);
+        if (UNLIKELY(result != 0)) {
+                return ERROR(result);
+        }
         wal_lock(en);
         en->replaying = false;
         en->max_persistent = en->max_synced = en->max_written = en->max_inflight = end;
@@ -13503,11 +13579,10 @@ static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end, struct r
         en->start_persistent = en->start = en->start_synced = en->start_written = en->max_paged = start;
         if (index != NULL) {
                 /*
-                 * A group after the end can be the only evidence of the end. Record the interval before zeroing such
+                 * A group after the end can be the only evidence of the end. Record the interval before erasing such
                  * groups, or a crash would make the next recovery stop earlier. The files are not in O_DIRECT mode yet.
                  */
                 bool directio = en->directio;
-                int  result;
                 en->directio = false;
                 wal_snapshot(en);
                 en->directio = directio;
@@ -13528,14 +13603,6 @@ static int wal_recovery_done(struct wal_te *en, lsn_t start, lsn_t end, struct r
         wal_unlock(en);
         return 0;
 }
-
-struct rbuf {
-        int     idx;
-        int64_t off;
-        lsn_t   lsn;
-        lsn_t   start;
-        lsn_t   end;
-};
 
 static int rbuf_cmp(const void *a0, const void *a1) {
         const struct rbuf *r0 = a0;
@@ -13594,7 +13661,7 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
                         struct wal_header hdr;
                         lsn_t             lsn;
                         result = pread(en->fd[i], &hdr, sizeof hdr, off);
-                        if (off == 0 && IS0(&hdr)) { /* Log never wrapped around. */
+                        if (off == 0 && IS0(&hdr)) { /* A crash while the log was being created. */
                                 continue;
                         }
                         if (result != sizeof hdr) {
@@ -13664,22 +13731,21 @@ static int wal_index_build(struct wal_te *en, int *nr, struct rbuf *index, int64
 }
 
 static int wal_recovery_clean(struct wal_te *en, struct rbuf *index, int nr, lsn_t end) {
-        bool zeroed = false;
-        /* Zero out unrecovered records, lest they confuse the next recovery. */
+        bool erased = false;
+        /* Replace unrecovered records with the snapshot just written, lest they confuse the next recovery. */
         for (int i = 0; i < nr; ++i) {
                 const struct rbuf *r = &index[i];
-                const struct wal_header zero = {};
                 if (r->lsn >= end) {
-                        int result = pwrite(en->fd[r->idx], &zero, sizeof zero, r->off);
-                        if (result != sizeof zero) {
-                                LOG(en->mod, "Cannot zero buffer.");
+                        int result = pwrite(en->fd[r->idx], en->snapbuf, sizeof *en->snapbuf, r->off);
+                        if (result != sizeof *en->snapbuf) {
+                                LOG(en->mod, "Cannot erase buffer.");
                                 rbuf_print(r);
                                 return ERROR(result < 0 ? -errno : -EIO);
                         }
-                        zeroed = true;
+                        erased = true;
                 }
         }
-        if (zeroed) {
+        if (erased) {
                 wal_sync_all(en);
         }
         return 0;
@@ -13691,6 +13757,13 @@ static int wal_recover_log(struct wal_te *en) {
         int          result;
         struct rbuf *index;
         int64_t     *size = alloca(sizeof size[0] * (1 << en->log_shift));
+        en->layout = (struct wal_layout) {
+                .id             = en->mod->seg.id,
+                .log_shift      = en->log_shift,
+                .log_size_shift = en->log_size_shift,
+                .buf_size_shift = en->buf_size_shift
+        };
+        en->snapbuf->data.layout = en->layout;
         for (int i = 0; i < (1 << en->log_shift); ++i) {
                 struct stat st;
                 result = fstat(en->fd[i], &st);
@@ -13703,6 +13776,10 @@ static int wal_recover_log(struct wal_te *en) {
         }
         if (buf_nr == 0 || (en->flags & MAKE)) {
                 return wal_recovery_done(en, 1, 1, NULL, 0);
+        }
+        result = wal_layout_check(en, size);
+        if (UNLIKELY(result != 0)) {
+                return ERROR(result);
         }
         index = mem_alloc(sizeof index[0] * buf_nr);
         if (index != NULL) {
@@ -18270,6 +18347,97 @@ static void wal_ut_buffered_fini(void) {
         }
 }
 
+enum { LAYOUT_FILES = 4 };
+
+static struct t2 *wal_ut_layout_open(int log_shift, lsn_t log_size, int buf_size, bool make) {
+        struct t2_te *te = wal_prep(logname, 4, buf_size, FLAGS|KEEP|(make ? MAKE : 0), WAL_WORKERS, log_shift, WAL_LOG_SLEEP, WAL_AGE_LIMIT,
+                                    WAL_SYNC_AGE, WAL_SYNC_NOB, log_size, 1, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD,
+                                    WAL_THRESHOLD_LOG_SYNC, WAL_READY_LO, WAL_DIRECTIO, WAL_CRC);
+        ASSERT(EISOK(te));
+        return t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .te = te, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
+                                                              .ttypes = ttypes, .ntypes = ntypes, .make = make } });
+}
+
+static uint32_t wal_ut_layout_crc(void) {
+        uint32_t crc = crc32(0L, Z_NULL, 0);
+        void    *buf = SAFE_ALLOC(mem_alloc(BUF_SIZE));
+        ASSERT(buf != NULL);
+        for (int i = 0; i < LAYOUT_FILES; ++i) {
+                char    name[256];
+                int     fd;
+                ssize_t nob;
+                snprintf(name, sizeof name, "%s.%04x", logname, i);
+                fd = open(name, O_RDONLY);
+                ASSERT(fd >= 0);
+                while ((nob = read(fd, buf, BUF_SIZE)) > 0) {
+                        crc = crc32(crc, buf, nob);
+                }
+                ASSERT(nob == 0);
+                close(fd);
+        }
+        mem_free(buf);
+        return crc;
+}
+
+static void wal_ut_layout_refused(int log_shift, lsn_t log_size, int buf_size) {
+        uint32_t   crc = wal_ut_layout_crc();
+        struct t2 *mod = wal_ut_layout_open(log_shift, log_size, buf_size, false);
+        ASSERT(EISERR(mod) && ERRCODE(mod) == -EINVAL);
+        ASSERT(wal_ut_layout_crc() == crc);
+        eclear();
+}
+
+/* A log is opened only with its own database and with the parameters it was created with. */
+static void wal_ut_layout(void) {
+        enum { SHIFT = 2, LOG = 128, BUF = BUF_SIZE / 2 };
+        const char     *saved = file_storage.filename;
+        struct t2      *mod;
+        struct t2_tx   *tx;
+        struct t2_tree *t;
+        uint32_t        id = 0;
+        SASSERT(LAYOUT_FILES == 1 << SHIFT);
+        mod = wal_ut_layout_open(SHIFT, LOG, BUF, true);
+        ASSERT(EISOK(mod));
+        tx = t2_tx_make(mod);
+        for (int i = 0; i < 4; ++i) {
+                /* The first iteration has files without groups, the last has a log that wrapped around. */
+                for (int j = 0; j < (i == 3 ? 2 * LOG : i); ++j) {
+                        t = WITH_TX(mod, tx, t2_tree_create(&ttype, tx));
+                        ASSERT(EISOK(t));
+                        t2_tx_wait(mod, tx, true);
+                        id = t2_tree_id(t);
+                        t2_tree_close(t);
+                }
+                t2_tx_done(mod, tx);
+                t2_fini(mod);
+                wal_ut_layout_refused(0,         LOG,     BUF);
+                wal_ut_layout_refused(SHIFT - 1, LOG,     BUF);
+                wal_ut_layout_refused(SHIFT + 1, LOG,     BUF);
+                wal_ut_layout_refused(SHIFT,     LOG / 2, BUF);
+                wal_ut_layout_refused(SHIFT,     LOG * 2, BUF);
+                wal_ut_layout_refused(SHIFT,     LOG,     BUF / 2);
+                wal_ut_layout_refused(SHIFT,     LOG,     BUF * 2);
+                file_storage.filename = "./pages/wq";
+                mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+                t2_fini(mod);
+                wal_ut_layout_refused(SHIFT, LOG, BUF);
+                file_storage.filename = saved;
+                mod = wal_ut_layout_open(SHIFT, LOG, BUF, false);
+                ASSERT(EISOK(mod));
+                tx = t2_tx_make(mod);
+        }
+        t = t2_tree_open(&ttype, id);
+        ASSERT(EISOK(t) && tree_check(t) == 1);
+        t2_tree_close(t);
+        t2_tx_done(mod, tx);
+        t2_fini(mod);
+        for (int i = 0; i < 2 * LAYOUT_FILES; ++i) {
+                char name[256];
+                snprintf(name, sizeof name, "%s.%04x", logname, i);
+                unlink(name);
+        }
+}
+
 /* Opens and closes with different states of the log. */
 static void wal_open_ut() {
         struct t2_te *te;
@@ -18315,6 +18483,8 @@ static void wal_open_ut() {
         wal_ut_tree_create();
         utest("buffered-fini");
         wal_ut_buffered_fini();
+        utest("layout");
+        wal_ut_layout();
         utest("short-group");
         wal_ut_short_group();
         utest("replay-alloc");
