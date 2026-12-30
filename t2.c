@@ -340,10 +340,6 @@ static inline void fence(void) {
         __asm__ __volatile__("mfence" ::: "memory");
 }
 
-static inline void read_fence(void) {
-        __asm__ __volatile__("lfence" ::: "memory");
-}
-
 static inline void write_fence(void) {
         __asm__ __volatile__("sfence" ::: "memory");
 }
@@ -354,15 +350,15 @@ static inline void fence(void) {
         __sync_synchronize();
 }
 
-static inline void read_fence(void) {
-        fence();
-}
-
 static inline void write_fence(void) {
         fence();
 }
 
 #endif
+
+static inline void read_fence(void) { /* Orders loads. Only a compiler barrier on x86, which does not reorder them. */
+        atomic_thread_fence(memory_order_acquire);
+}
 
 #define WITH_LOCK(exp, lock)                    \
 ({                                              \
@@ -2276,9 +2272,7 @@ static bool is_stable(const struct node *n) {
 }
 
 static uint64_t node_seq(const struct node *n) {
-        uint64_t seq = READ_ONCE(n->seq);
-        read_fence(); /* Before the node is read. */
-        return seq & ~(uint64_t)1;
+        return __atomic_load_n(&n->seq, __ATOMIC_ACQUIRE) & ~(uint64_t)1; /* Before the node is read. */
 }
 
 static void node_seq_increase_begin(struct node *n) {
@@ -4579,12 +4573,6 @@ static int traverse_complete(struct path *p, int result) {
  */
 enum { HINT_SHIFT = 4 }; /* One hint per 16 bytes of node: more than the fan-out. */
 
-#if defined(__x86_64__) || defined(__i386__)
-#define HINT_FENCE() BARRIER() /* Loads are not reordered with other loads. */
-#else
-#define HINT_FENCE() read_fence()
-#endif
-
 static int32_t hint_mask(const struct node *n) {
         return (taddr_ssize(n->addr) >> HINT_SHIFT) - 1;
 }
@@ -4610,11 +4598,11 @@ static struct node *hint_peek(struct path *p, struct t2 *mod) {
                         slot = &hint[r->pos & hint_mask(parent)];
                         n = READ_ONCE(*slot);
                         if (LIKELY(n != NULL && READ_ONCE(n->addr) == p->next)) {
-                                HINT_FENCE();
+                                read_fence();
                                 if (LIKELY((READ_ONCE(n->flags) & HEARD_BANSHEE) == 0)) {
-                                        HINT_FENCE();
+                                        read_fence();
                                         if (LIKELY(READ_ONCE(n->ntype) != NULL)) {
-                                                HINT_FENCE();
+                                                read_fence();
                                                 if (LIKELY(READ_ONCE(n->addr) == p->next)) {
                                                         __builtin_prefetch(n->data); /* As ht_lookup() does. */
                                                         CINC(hint_hit);
