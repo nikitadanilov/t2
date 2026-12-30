@@ -2588,8 +2588,16 @@ static struct node *get(struct t2 *mod, taddr_t addr) {
         COUNTERS_ASSERT(CVAL(rcu) == 0);
         if (EISOK(n)) {
                 int result = lock(n, WRITE);
-                if (LIKELY(result) == 0) {
-                        if (LIKELY(n->ntype == NULL)) {
+                if (UNLIKELY(result != 0)) { /* A loaded node, that is being written, see lock(). It stays in the cache. */
+                        put(n);
+                        return EPTR(result);
+                }
+                if (LIKELY(n->ntype == NULL)) {
+                        if (UNLIKELY(n->flags & HEARD_BANSHEE)) { /* Another thread failed to load it: use a new node. */
+                                unlock_unsafe(n, true);
+                                put(n);
+                                return get(mod, addr);
+                        } else {
                                 bool cached = false;
                                 result = nread(mod, n, addr, &cached);
                                 /*
@@ -2608,10 +2616,12 @@ static struct node *get(struct t2 *mod, taddr_t addr) {
                                         EXPENSIVE_ASSERT(is_sorted(n));
                                 }
                         }
-                        unlock_unsafe(n, result != 0);
                 }
                 if (UNLIKELY(result != 0)) {
-                        ndelete(n);
+                        ndelete(n); /* Under the lock: another thread must not load the node before it is unlinked. */
+                }
+                unlock_unsafe(n, result != 0);
+                if (UNLIKELY(result != 0)) {
                         put(n);
                         return EPTR(result);
                 }
@@ -17556,6 +17566,20 @@ static void retire_ut() {
         ASSERT(EISOK(t));
         n   = SAFE_ALLOC(get(mod, t->root));
         ASSERT(EISOK(n));
+        utest("get-failure");
+        {
+                struct cap   cap   = {};
+                struct node *spare = SAFE_ALLOC(alloc(t, 0, &cap)); /* Fill the pool: get() must fail in lock(). */
+                ASSERT(EISOK(spare));
+                dealloc(spare);
+                put(spare);
+                urcu_memb_barrier();
+                n->flags |= PAGING;
+                ASSERT(FAIL_ALLOC(1, ERRCODE(get(mod, n->addr))) == -ENOMEM);
+                ASSERT((n->flags & (HEARD_BANSHEE|NOCACHE)) == 0 && peek(mod, n->addr) == n && n->ref == 1);
+                n->flags &= ~PAGING;
+        }
+        eclear();
         utest("evict");
         rcu_lock();
         put(n);
