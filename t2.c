@@ -1227,6 +1227,7 @@ static uint32_t ht_hash(taddr_t addr);
 static void pool_clean(struct t2 *mod);
 static int64_t pool_used(struct t2 *mod);
 static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash);
+static void pool_unget(struct t2 *mod, taddr_t addr);
 static bool stress(struct freelist *free, int *pressure);
 static int val_copy(struct t2_rec *r, struct node *n, struct slot *s);
 static void buf_clip(struct t2_buf *b, uint32_t mask, void *origin);
@@ -2401,6 +2402,7 @@ static struct node *nalloc(struct t2 *mod, taddr_t addr, uint32_t hash) {
                 } else {
                         mem_free(n);
                         mem_free(data);
+                        pool_unget(mod, addr);
                         return EPTR(-ENOMEM);
                 }
         }
@@ -8408,6 +8410,7 @@ static struct node *free_get(struct freelist *free) {
         return n;
 }
 
+/* Returns NULL if the caller can allocate a new node. If it does not, it must call pool_unget(). */
 static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash) {
         int              idx  = taddr_sbits(addr);
         struct cache    *c    = &mod->cache;
@@ -8417,7 +8420,7 @@ static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash) {
         mutex_lock(&free->lock);
         if (LIKELY(free->avail == 0)) {
                 NOFAIL(pthread_cond_signal(&c->want));
-                while (UNLIKELY(free->nr == 0)) {
+                while (UNLIKELY(free->nr == 0 && free->avail == 0)) {
                         if (c->direct) {
                                 struct maxwell_data *md = &c->md; /* Hot nodes stay: see crit_temp(). */
                                 mutex_unlock(&free->lock);
@@ -8425,20 +8428,28 @@ static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash) {
                                 mutex_lock(&free->lock);
                                 CINC(scan_direct);
                         }
-                        if (free->nr == 0) { /* Nothing to evict: wait for write-back to free a node, see nfini(). */
+                        if (free->nr == 0 && free->avail == 0) { /* Wait for write-back to free a node, see nfini(). */
                                 atomic_fetch_add(&free->want, 1);
                                 NOFAIL(pthread_cond_wait(&free->got, &free->lock));
                                 CINC(alloc_wait);
                         }
                 }
-                n = free_get(free);
-        } else if (free->nr != 0) {
+        }
+        if (LIKELY(free->nr != 0)) {
                 n = free_get(free);
         } else {
                 --free->avail;
                 mutex_unlock(&free->lock);
         }
         return n;
+}
+
+static void pool_unget(struct t2 *mod, taddr_t addr) {
+        struct freelist *free = &mod->cache.pool.free[taddr_sbits(addr)];
+        mutex_lock(&free->lock);
+        ++free->avail;
+        NOFAIL(pthread_cond_signal(&free->got));
+        mutex_unlock(&free->lock);
 }
 
 static void pool_clean(struct t2 *mod) {
@@ -17121,6 +17132,55 @@ static void cookie_ut() {
         utestdone();
 }
 
+enum { POOL_UT_SHIFT = 14 };
+
+static void *pool_ut_wait(void *arg) {
+        struct t2      *mod  = arg;
+        taddr_t         addr = taddr_make(0x200000, POOL_UT_SHIFT);
+        struct node    *n;
+        t2_thread_register(mod, "ut");
+        n = SAFE_ALLOC(ninit(mod, addr));
+        ASSERT(EISOK(n));
+        ndelete(n);
+        put(n);
+        t2_thread_degister(mod);
+        return NULL;
+}
+
+/* A failed allocation of a node does not use up the capacity of the cache, and wakes up a thread waiting for it. */
+static void pool_ut() {
+        struct t2       *mod;
+        struct freelist *free;
+        int64_t          avail;
+        pthread_t        waiter;
+        if (!usuite("pool")) {
+                return;
+        }
+        utest("fail");
+        mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        ASSERT(EISOK(mod));
+        free  = &mod->cache.pool.free[taddr_sbits(taddr_make(0, POOL_UT_SHIFT))]; /* No other nodes of this size. */
+        avail = free->avail;
+        ASSERT(avail > 0 && free->nr == 0);
+        for (int i = 0; i < 10; ++i) {
+                struct node *n = FAIL_ALLOC(1, ninit(mod, taddr_make(0x100000, POOL_UT_SHIFT)));
+                ASSERT(EISERR(n) && ERRCODE(n) == -ENOMEM);
+                ASSERT(free->avail == avail);
+        }
+        utest("wait");
+        WITH_LOCK_VOID(free->avail = 0, &free->lock);
+        NOFAIL(pthread_create(&waiter, NULL, &pool_ut_wait, mod));
+        while (atomic_load(&free->want) == 0) {
+                usleep(1000);
+        }
+        pool_unget(mod, taddr_make(0, POOL_UT_SHIFT));
+        NOFAIL(pthread_join(waiter, NULL));
+        WITH_LOCK_VOID(free->avail = avail - 1, &free->lock);
+        utest("fini");
+        t2_fini(mod);
+        utestdone();
+}
+
 /*
  * Fails memory allocations of tree operations at random. An operation either succeeds or returns -ENOMEM and does not
  * change the tree.
@@ -19197,6 +19257,7 @@ static void ut() {
         cursor_ut();
         cookie_ut();
         error_ut();
+        pool_ut();
         oom_ut();
         prefix_ut();
         seq_ut();
