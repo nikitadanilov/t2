@@ -777,7 +777,7 @@ struct node {
         uint16_t                   dirty_nr;
 #endif
 #if SHADOW_CHECK_ON
-        void                      *shadow; /* A copy taken by page_lock(WRITE), see page_unlock(). */
+        void                      *shadow; /* A copy taken by page_modify(), see page_unlock(). */
 #endif
 #if NREC_ENABLED
         _Atomic(uint32_t)          hand;
@@ -815,7 +815,8 @@ static void nrec(struct node *n, char op) {
 enum lock_mode {
         NONE,
         READ,
-        WRITE
+        WRITE,
+        HOLD   /* Locked exclusively, but not modified: ->seq is even. See path_modify(). */
 };
 
 struct ext {
@@ -2366,29 +2367,39 @@ static void node_state_print(struct node *n, char state) {
         }
 }
 
+static int lock_upgrade(struct node *n) { /* HOLD to WRITE. On failure, the node is still in HOLD. */
+        if (n->flags&PAGING) { /* COW. Before the sequence is made odd: a failed allocation leaves it even. */
+                int32_t size = taddr_ssize(n->addr);
+                void *area = mem_alloc_align(size, size);
+                if (LIKELY(area != NULL)) {
+                        memcpy(area, n->data, size);
+                        n->data = area;
+                        n->flags &= ~PAGING;
+                        NINC(n, page_cow);
+                        node_state_print(n, 'K');
+                } else {
+                        return ERROR(-ENOMEM);
+                }
+        }
+        node_seq_increase_begin(n);
+        return 0;
+}
+
 static int lock(struct node *n, enum lock_mode mode) {
         int result = 0;
-        ASSERT(mode == NONE || mode == READ || mode == WRITE);
+        ASSERT(mode == NONE || mode == READ || mode == WRITE || mode == HOLD);
         COUNTERS_ASSERT(CVAL(rcu) == 0);
         if (LIKELY(mode == NONE)) {
                 ;
-        } else if (mode == WRITE) {
+        } else if (mode == WRITE || mode == HOLD) {
                 NOFAIL(pthread_rwlock_wrlock(&n->lock));
-                if (n->flags&PAGING) { /* COW. Before the sequence is made odd: a failed allocation leaves it even. */
-                        int32_t size = taddr_ssize(n->addr);
-                        void *area = mem_alloc_align(size, size);
-                        if (LIKELY(area != NULL)) {
-                                memcpy(area, n->data, size);
-                                n->data = area;
-                                n->flags &= ~PAGING;
-                                NINC(n, page_cow);
-                                node_state_print(n, 'K');
-                        } else {
+                if (mode == WRITE) {
+                        result = lock_upgrade(n);
+                        if (UNLIKELY(result != 0)) {
                                 NOFAIL(pthread_rwlock_unlock(&n->lock));
-                                return ERROR(-ENOMEM);
+                                return result;
                         }
                 }
-                node_seq_increase_begin(n);
                 CINC(wlock);
                 node_state_print(n, 'L');
         } else if (mode == READ) {
@@ -2400,14 +2411,16 @@ static int lock(struct node *n, enum lock_mode mode) {
 }
 
 static void unlock(struct node *n, enum lock_mode mode) {
-        ASSERT(mode == NONE || mode == READ || mode == WRITE);
+        ASSERT(mode == NONE || mode == READ || mode == WRITE || mode == HOLD);
         if (LIKELY(mode == NONE)) {
                 ;
-        } else if (mode == WRITE) {
+        } else if (mode == WRITE || mode == HOLD) {
                 node_state_print(n, 'U');
-                radixmap_update(n);
-                heads_update(n);
-                node_seq_increase_end(n);
+                if (LIKELY(mode == WRITE)) {
+                        radixmap_update(n);
+                        heads_update(n);
+                        node_seq_increase_end(n);
+                }
                 NOFAIL(pthread_rwlock_unlock(&n->lock));
                 CDEC(wlock);
         } else if (mode == READ) {
@@ -3710,23 +3723,31 @@ static void dirty(struct page *g, bool hastx) {
         }
 }
 
-static int page_lock(struct page *g) {
+static void page_lock(struct page *g) {
+        ASSERT(g->taken == NONE);
+        if (g->node != NULL) {
+                enum lock_mode mode = g->lm == WRITE ? HOLD : g->lm;
+                NOFAIL(lock(g->node, mode));
+                g->taken = mode;
+        }
+}
+
+static int page_modify(struct page *g, bool hastx) {
         struct node *n      = g->node;
         int          result = 0;
-        ASSERT(g->taken == NONE);
-        if (n != NULL) {
-                result = lock(n, g->lm);
+        if (n != NULL && g->lm == WRITE) {
+                ASSERT(g->taken == HOLD);
+                result = lock_upgrade(n);
                 if (LIKELY(result == 0)) {
-                        g->taken = g->lm;
+                        g->taken = WRITE;
 #if SHADOW_CHECK_ON
-                        if (g->lm == WRITE) {
-                                ASSERT(n->shadow == NULL);
-                                n->shadow = mem_alloc(nsize(n));
-                                if (LIKELY(n->shadow != NULL)) {
-                                        memcpy(n->shadow, n->data, nsize(n));
-                                }
+                        ASSERT(n->shadow == NULL);
+                        n->shadow = mem_alloc(nsize(n));
+                        if (LIKELY(n->shadow != NULL)) {
+                                memcpy(n->shadow, n->data, nsize(n));
                         }
 #endif
+                        dirty(g, hastx);
                 }
         }
         return result;
@@ -3755,50 +3776,39 @@ static void page_unlock(struct page *g) {
         unlock(g->node, g->taken);
 }
 
-static void path_dirty(struct path *p) {
-        bool hastx = p->tx != NULL;
-        for (int i = p->used; i >= 0; --i) {
+/*
+ * Called when the locked path is known to be valid. An abandoned plan must not change ->seq: that would invalidate the
+ * plans of the other threads, and in a large node, where planning is long, they could abandon each other's plans forever.
+ */
+static int path_modify(struct path *p) {
+        bool hastx  = p->tx != NULL;
+        int  result = 0;
+        for (int i = p->used; i >= 0 && LIKELY(result == 0); --i) {
                 struct rung *r = &p->rung[i];
-                dirty(&r->page, hastx);
-                dirty(&r->brother[0], hastx);
-                dirty(&r->brother[1], hastx);
-                dirty(&r->allocated, hastx);
+                result = page_modify(&r->page, hastx) ?: page_modify(&r->brother[0], hastx) ?:
+                        page_modify(&r->brother[1], hastx) ?: page_modify(&r->allocated, hastx);
         }
-        dirty(&p->newroot, hastx);
-        dirty(&p->sb, hastx);
+        return result ?: page_modify(&p->newroot, hastx) ?: page_modify(&p->sb, hastx);
 }
 
 static int path_lock(struct path *p) { /* Ends planning: called under RCU and leaves it. */
         /* Top to bottom, left to right. */
-        int result = 0;
         rcu_leave(p, NULL);
-        if (UNLIKELY(p->sb.node != NULL)) {
-                result = page_lock(&p->sb);
-                if (result != 0) {
-                        return result;
-                }
-        }
-        if (UNLIKELY(p->newroot.node != NULL)) {
-                result = page_lock(&p->newroot);
-                if (result != 0) {
-                        return result;
-                }
-        }
-        for (int i = 0; i <= p->used && LIKELY(result == 0); ++i) {
-                struct rung *r     = &p->rung[i];
-                struct page *left  = brother(r, LEFT);
-                struct page *right = brother(r, RIGHT);
+        page_lock(&p->sb);
+        page_lock(&p->newroot);
+        for (int i = 0; i <= p->used; ++i) {
+                struct rung *r = &p->rung[i];
                 ASSERT(i > 0 ? level(r->page.node) + 1 == level((r - 1)->page.node) : true);
-                result = page_lock(left) ?: page_lock(&r->page) ?: page_lock(&r->allocated) ?: page_lock(right);
-                if (result != 0) {
-                        return result;
-                }
+                page_lock(brother(r, LEFT));
+                page_lock(&r->page);
+                page_lock(&r->allocated);
+                page_lock(brother(r, RIGHT));
                 if (UNLIKELY(!rung_precheck(r, i))) {
                         NINC(r->page.node, precheck);
-                        result = -ESTALE;
+                        return -ESTALE;
                 }
         }
-        return result;
+        return 0;
 }
 
 static void path_fini(struct path *p, bool reset) {
@@ -4003,7 +4013,7 @@ static bool rung_validity_invariant(const struct path *p, int i) {
         const struct rung *r    = &p->rung[i];
         const struct node *n    = r->page.node;
         const struct rung *prev = &p->rung[i - 1];
-        return is_stable(n) == (r->page.lm != WRITE) &&
+        return is_stable(n) &&
                 (!is_leaf(n) ? r->pos < nr(n) : true) &&
                 (i == 0 ? p->tree->root == n->addr :
                  (prev->page.lm != WRITE) || (n->addr == child_get(prev->page.node, prev->pos) &&
@@ -4020,7 +4030,7 @@ static bool rung_is_valid(const struct path *p, int i) {
         struct page       *left     = brother((struct rung *)r, LEFT);
         struct page       *right    = brother((struct rung *)r, RIGHT);
         bool               is_valid = page_seq_is_valid(&r->page) && brother_is_valid(left) && brother_is_valid(right);
-        ASSERT(is_valid && r->page.taken == WRITE ? rung_validity_invariant(p, i) : true);
+        ASSERT(is_valid && r->page.taken == HOLD ? rung_validity_invariant(p, i) : true);
         return is_valid;
 }
 
@@ -4643,10 +4653,7 @@ static int traverse_complete(struct path *p, int result) {
                 rcu_lock();
                 return AGAIN;
         } else {
-                if (p->opt != NEXT) {
-                        path_dirty(p);
-                }
-                return DONE;
+                return path_modify(p) ?: DONE;
         }
 }
 
@@ -17622,6 +17629,32 @@ static void ut_sb_dirty(struct t2 *mod) { /* Without an engine, t2_tree_create()
         unlock(g.node, WRITE);
 }
 
+static void plan_abandon_ut(struct t2_tree *t) { /* Only an executed plan changes ->seq. */
+        struct t2_rec rec = { .key = &zero, .scr = &(struct t2_buf) { .addr = &(uint64_t){ 0 } } };
+        for (int modify = 0; modify < 2; ++modify) {
+                struct path  p = {};
+                struct node *n;
+                uint64_t     seq;
+                path_init(&p, t, &rec, NULL, INSERT);
+                n = SAFE_ALLOC(get(t->ttype->mod, t->root));
+                ASSERT(EISOK(n));
+                seq = n->seq;
+                rcu_lock();
+                path_add(&p, n, PINNED);
+                page_write(&p.rung[0].page, NULL);
+                NOFAIL(path_lock(&p));
+                ASSERT(path_is_valid(&p) && n->seq == seq);
+                if (modify) {
+                        NOFAIL(SAFE_ALLOC(path_modify(&p)));
+                        ASSERT(path_is_valid(&p) && n->seq == seq + 1);
+                }
+                ref(n);
+                path_fini(&p, true);
+                ASSERT(n->seq == seq + 2 * modify);
+                put(n);
+        }
+}
+
 static void plan_ut() {
         enum { PLAN_KEYS = 20000, PLAN_OPS = 200000 };
         struct t2      *mod;
@@ -17644,6 +17677,8 @@ static void plan_ut() {
         total   = SAFE_ALLOC(tree_check(t));
         u.other = SAFE_ALLOC(get(mod, o->root));
         ASSERT(EISOK(u.other));
+        utest("abandon");
+        plan_abandon_ut(t);
         utest("ops");
         for (int i = 0; i < PLAN_OPS; ++i) {
                 uint64_t id      = rand() % PLAN_KEYS;
