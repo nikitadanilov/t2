@@ -4914,6 +4914,15 @@ static int next(struct t2_cursor *c) {
         return traverse_result(c->tree, &r, NULL, NEXT);
 }
 
+/*
+ * A split balances the node before it inserts, see shift(). The record has to be smaller than a quarter of a leaf, and its
+ * key with a child address, than a quarter of an internal node.
+ */
+static bool rec_is_valid(struct t2_tree *t, const struct t2_rec *r) {
+        return  4 * (int64_t)rec_len(r) < 1ll << t->ttype->ntype(t, 0)->shift &&
+                4 * ((int64_t)buf_len(r->key) + SOF(taddr_t)) < 1ll << t->ttype->ntype(t, 1)->shift;
+}
+
 int t2_lookup(struct t2_tree *t, struct t2_rec *r) {
         ASSERT(thread_registered);
         eclear();
@@ -4930,6 +4939,7 @@ int t2_delete(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx) {
 int t2_insert(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx) {
         ASSERT(thread_registered);
         ASSERT(buf_len(r->key) > 0);
+        ASSERT(rec_is_valid(t, r));
         eclear();
         return insert(t, r, tx);
 }
@@ -4990,6 +5000,7 @@ int t2_insert_ptr(struct t2_tree *t, void *key, void *scr, int32_t ksize, void *
                 .scr = &cbuf
         };
         ASSERT(thread_registered);
+        ASSERT(rec_is_valid(t, &r));
         eclear();
         return insert(t, &r, tx);
 }
