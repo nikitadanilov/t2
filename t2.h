@@ -80,9 +80,6 @@ struct t2_param {
         bool           wal_directio;
         bool           wal_crc;
         int            wal_compression;
-        const char    *policy_leaf;
-        const char    *policy_twig;
-        const char    *policy_internal;
 };
 
 struct t2_tree_type {
