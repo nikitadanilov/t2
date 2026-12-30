@@ -2312,12 +2312,18 @@ static int32_t nr_nolock(const struct node *n) {
         return NCALL(n, nr_nolock(n));
 }
 
+/*
+ * Set in ->seq of an evicted node, see put_final(). node_seq() clears it, hence a retired node is never valid, whether it was
+ * reached before or after its eviction: the address can already have another node, with newer data.
+ */
+#define SEQ_RETIRED (1ull << 63)
+
 static bool is_stable(const struct node *n) {
         return (n->seq & 1) == 0;
 }
 
 static uint64_t node_seq(const struct node *n) {
-        return __atomic_load_n(&n->seq, __ATOMIC_ACQUIRE) & ~(uint64_t)1; /* Before the node is read. */
+        return __atomic_load_n(&n->seq, __ATOMIC_ACQUIRE) & ~(SEQ_RETIRED | 1); /* Before the node is read. */
 }
 
 static void node_seq_increase_begin(struct node *n) {
@@ -2693,6 +2699,7 @@ static bool put_final(struct node *n) {
                 busy = n->ref != 0;
                 if (LIKELY(!busy)) {
                         n->flags |= HEARD_BANSHEE;
+                        WRITE_ONCE(n->seq, n->seq | SEQ_RETIRED);
                 }
                 NOFAIL(pthread_rwlock_unlock(&n->lock));
                 if (UNLIKELY(busy)) {
@@ -3965,7 +3972,7 @@ static bool rung_validity_invariant(const struct path *p, int i) {
                 (i == p->used) == is_leaf(n);
 }
 
-static bool brother_is_valid(const struct page *g) { /* The nodes of the path are checked by rcu_try(). */
+static bool brother_is_valid(const struct page *g) { /* The flag is for deleted nodes, see ndelete(). */
         return g->node == NULL || (page_seq_is_valid(g) && !(g->node->flags & HEARD_BANSHEE));
 }
 
@@ -17421,6 +17428,13 @@ static void cookie_ut() {
  * Copies a node, as by copy-on-write, and frees the old image each time planning leaves RCU. A copied node of the path
  * restarts the operation, another node does not.
  */
+static void ut_sb_dirty(struct t2 *mod) { /* Without an engine, t2_tree_create() does not queue the super-block. */
+        struct page g = { .node = mod->seg.sb, .lm = WRITE };
+        lock_nofail(g.node);
+        dirty(&g, false);
+        unlock(g.node, WRITE);
+}
+
 static void plan_ut() {
         enum { PLAN_KEYS = 20000, PLAN_OPS = 200000 };
         struct t2      *mod;
@@ -17471,6 +17485,7 @@ static void plan_ut() {
         put(u.other);
         id[0] = t->id;
         id[1] = o->id;
+        ut_sb_dirty(mod);
         t2_tree_close(o);
         t2_tree_close(t);
         t2_fini(mod);
@@ -17517,6 +17532,48 @@ static void *pool_ut_wait(void *arg) {
 }
 
 /* A failed allocation of a node does not use up the capacity of the cache, and wakes up a thread waiting for it. */
+/* An evicted node is not valid, even though it is not modified and is protected by RCU. */
+static void retire_ut() {
+        struct t2      *mod;
+        struct t2_tree *t;
+        struct path     p[2] = {};
+        struct t2_rec   rec  = { .key = &zero, .scr = &(struct t2_buf) { .addr = &(uint64_t){ 0 } } };
+        struct node    *n;
+        uint32_t        id;
+        if (!usuite("retire")) {
+                return;
+        }
+        utest("init");
+        mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
+        t   = SAFE_ALLOC(t2_tree_create(&ttype, NULL));
+        ASSERT(EISOK(t));
+        id = t2_tree_id(t);
+        ut_sb_dirty(mod);
+        t2_tree_close(t);
+        t2_fini(mod);
+        mod = T2_INIT_MAKE(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes, false);
+        t   = t2_tree_open(&ttype, id);
+        ASSERT(EISOK(t));
+        n   = SAFE_ALLOC(get(mod, t->root));
+        ASSERT(EISOK(n));
+        utest("evict");
+        rcu_lock();
+        put(n);
+        path_init(&p[0], t, &rec, NULL, LOOKUP);
+        path_init(&p[1], t, &rec, NULL, LOOKUP);
+        path_add(&p[0], n, 0);
+        ASSERT(path_is_valid(&p[0]));
+        ASSERT(WITH_LOCK(put_final(n), ht_lock(&mod->ht, ht_bucket(&mod->ht, n->addr))));
+        path_add(&p[1], n, 0);
+        ASSERT(!path_is_valid(&p[0]));
+        ASSERT(!path_is_valid(&p[1]));
+        rcu_unlock();
+        utest("fini");
+        t2_tree_close(t);
+        t2_fini(mod);
+        utestdone();
+}
+
 static void pool_ut() {
         struct t2       *mod;
         struct freelist *free;
@@ -19878,6 +19935,7 @@ static void ut() {
         cookie_ut();
         error_ut();
         plan_ut();
+        retire_ut();
         pool_ut();
         oom_ut();
         prefix_ut();
