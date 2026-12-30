@@ -1438,6 +1438,7 @@ static void wal_compression_set(struct t2_te *engine, int level);
 static lsn_t wal_lsn(struct t2_te *engine);
 static bool wal_is(const struct t2_te *engine);
 static bool wal_is_valid(const struct t2_te *engine);
+static void wal_tx_unreserve(struct t2 *mod, struct t2_tx *tx);
 static void wal_tx_attach(struct t2 *mod, struct t2_tx *tx, int32_t nob, struct t2_txrec *txr, int32_t nr);
 static int  wal_ll_reserve(struct t2_te *engine, struct t2_tx *trax, int32_t nodes);
 static void wal_ll_add    (struct t2_te *engine, struct t2_tx *trax, int16_t user, const struct t2_buf *rec);
@@ -6801,6 +6802,12 @@ static void *ll_worker(void *arg) { /* Executes the records in [head, tail). */
                         int rc = pthread_cond_timedwait(&ll->wake, &ll->lock,
                                                         deadline(0, min_64(1ull << min_32(err >> 2, 30), BILLION), &slowdown));
                         ASSERT(rc == 0 || rc == ETIMEDOUT);
+                }
+                if (LIKELY(!ll->shutdown) && !ll_head_ready(ll)) {
+                        /* Do not sleep with log space reserved: in a small log nobody could add a record. */
+                        mutex_unlock(&ll->lock);
+                        wal_tx_unreserve(mod, tx);
+                        mutex_lock(&ll->lock);
                 }
                 while (LIKELY(!ll->shutdown) && !ll_head_ready(ll)) {
                         NOFAIL(pthread_cond_wait(&ll->wake, &ll->lock));
@@ -13914,13 +13921,12 @@ static void wal_close(struct t2_te *engine, struct t2_tx *trax) {
         SET0(&tx->ll.user); /* Records of a change that was not posted, e.g., of a duplicate insert. */
 }
 
-static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
-        struct wal_te *en = COF(engine, struct wal_te, base);
-        struct wal_tx *tx = COF(trax, struct wal_tx, base);
+static void wal_unreserve(struct wal_te *en, struct wal_tx *tx) {
         if (tx->reserved > 0) {
                 bool waiting;
                 mutex_lock(&en->curlock);
                 en->reserved -= tx->reserved;
+                tx->reserved = 0;
                 waiting = en->open_waiting > 0;
                 mutex_unlock(&en->curlock);
                 /*
@@ -13931,6 +13937,18 @@ static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
                         WITH_LOCK_VOID(NOFAIL(pthread_cond_broadcast(&en->logwait)), &en->lock);
                 }
         }
+}
+
+static void wal_tx_unreserve(struct t2 *mod, struct t2_tx *trax) {
+        if (mod->te != NULL) {
+                wal_unreserve(COF(mod->te, struct wal_te, base), COF(trax, struct wal_tx, base));
+        }
+}
+
+static void wal_done(struct t2_te *engine, struct t2_tx *trax) {
+        struct wal_te *en = COF(engine, struct wal_te, base);
+        struct wal_tx *tx = COF(trax, struct wal_tx, base);
+        wal_unreserve(en, tx);
         ll_tx_release(en->mod, &tx->ll);
         mem_free(tx);
 }
@@ -14142,6 +14160,9 @@ static void wal_pulse(struct t2 *mod) {
 }
 
 static void wal_compression_set(struct t2_te *engine, int level) {
+}
+
+static void wal_tx_unreserve(struct t2 *mod, struct t2_tx *trax) {
 }
 
 static bool wal_is(const struct t2_te *engine) {
@@ -19955,6 +19976,14 @@ static void ll_ut() {
                 NOFAIL(pthread_cond_wait(&ll->progress, &ll->lock));
         }
         mutex_unlock(&ll->lock);
+        { /* The idle worker returns its reservation. */
+                struct wal_te *en   = COF(mod->te, struct wal_te, base);
+                lsn_t          mine = COF(tx, struct wal_tx, base)->reserved;
+                for (int i = 0; i < 1000 && READ_ONCE(en->reserved) != mine; i++) {
+                        usleep(10000);
+                }
+                ASSERT(READ_ONCE(en->reserved) == mine);
+        }
         utest("check");
         uint64_t key = utll_key;
         uint64_t scr;
