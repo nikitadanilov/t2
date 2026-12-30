@@ -768,6 +768,7 @@ struct node {
         uint64_t                   cookie;
         pthread_rwlock_t           lock;
         struct rcu_head            rcu;
+        struct ewma                kelvin; /* Temperature. Every lookup updates it: far from the fields that lookups read. */
 #if COUNTERS
         uint16_t                   dirty_nr;
 #endif
@@ -911,13 +912,12 @@ enum {
 };
 
 struct header {
-        struct ewma kelvin;
-        int8_t      level;
-        uint8_t     pad8;
-        uint16_t    ntype;
-        uint32_t    magix;
-        uint32_t    csum;
-        uint32_t    treeid;
+        int8_t   level;
+        uint8_t  pad8;
+        uint16_t ntype;
+        uint32_t magix;
+        uint32_t csum;
+        uint32_t treeid;
 };
 
 struct msg_ctx {
@@ -2688,7 +2688,7 @@ static int dealloc(struct node *n) {
 }
 
 static uint64_t temperature(struct node *n) {
-        return kavg(&nheader(n)->kelvin, bolt(n));
+        return kavg(&n->kelvin, bolt(n));
 }
 
 static struct header *nheader(const struct node *n) {
@@ -3637,9 +3637,7 @@ static void page_unlock(struct page *g) {
                                 memcpy(shadow + start, g->node->data + start, end - start);
                         }
                 }
-                if (memcmp(shadow + sizeof(struct ewma), /* Skip temperature, it's not captured. */
-                           g->node->data + sizeof(struct ewma),
-                           nsize(g->node) - sizeof(struct ewma)) != 0) {
+                if (memcmp(shadow, g->node->data, nsize(g->node)) != 0) {
                         nprint(g->node);
                         IMMANENTISE("Shadow copy does not match.");
                 }
@@ -4481,7 +4479,7 @@ static uint64_t bolt(const struct node *n) {
 }
 
 static void touch(struct node *n) {
-        kmod(&nheader(n)->kelvin, bolt(n), 1);
+        kmod(&n->kelvin, bolt(n), 1);
         ++ci.touched;
 }
 
@@ -5297,7 +5295,7 @@ static int node_clean(struct node *n) {
          * node per wait: write-back may run far ahead of demand, and dropping every node written empties the cache.
          */
         if (stress(&c->pool.free[bits], &kpa)) {
-                bool cold = !is_hotter(krate(&nheader(n)->kelvin, bolt(n)), c->md.crittemp, c->md.critfrac, ++shepherd_hand);
+                bool cold = !is_hotter(krate(&n->kelvin, bolt(n)), c->md.crittemp, c->md.critfrac, ++shepherd_hand);
                 if (cold || (kpa >= PRESSURE_DROP_ALL && want_take(&c->pool.free[bits]))) {
                         node_state_print(n, cold ? 'N' : 'M');
                         NINC(n, direct_put);
@@ -6003,7 +6001,7 @@ static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md,
         n = COF(link, struct node, hash);                               \
         node_state_print(n, 's');                                       \
         if (md != NULL) { /* Record every node, busy or not, see crit_temp(). */ \
-                t = krate(&nheader(n)->kelvin, bolt(n));                \
+                t = krate(&n->kelvin, bolt(n));                \
                 md->window[md->pos++ & MASK(WINDOW_SHIFT)] = t;         \
         }                                                               \
         if (UNLIKELY((n->flags & HEARD_BANSHEE) || n->ref != 0)) {      \
@@ -6012,7 +6010,7 @@ static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md,
                 ;                                                       \
         } else {                                                        \
                 if (md == NULL) {                                       \
-                        t = krate(&nheader(n)->kelvin, bolt(n));        \
+                        t = krate(&n->kelvin, bolt(n));        \
                 }                                                       \
                 if (is_hotter(t, crit, frac, ++fracpos)) {              \
                         NINC(n, scan_skip_hot);                         \
@@ -8393,6 +8391,7 @@ static struct node *free_get(struct freelist *free) {
                 NCALLD(n, fini(n));
         }
         cookie_invalidate(&n->cookie);
+        SET0(&n->kelvin);
         n->seq   = 0;
         /* A stale hint can reach a recycled node: once it sees cleared flags, it must not see the old ntype. */
         WRITE_ONCE(n->ntype, NULL);
