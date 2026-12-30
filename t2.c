@@ -880,9 +880,9 @@ struct rung {
         struct t2_buf  scratch;
 };
 
-struct scratch { /* A per-thread buffer for the keys saved by a rung, see scratch_reserve(). */
+struct scratch { /* A per-thread buffer, see scratch_reserve() and compact_reserve(). */
         int32_t cap;
-        uint8_t data[];
+        alignas(8) uint8_t data[];
 };
 
 struct path {
@@ -1212,6 +1212,8 @@ static int scratch_reserve(struct path *p, int idx, int32_t len);
 static struct t2_buf *scratch_copy(struct rung *r, const struct t2_buf *key);
 static void key_save(struct rung *r, const struct t2_buf *key);
 static void scratch_fini(void);
+static int compact_reserve(const struct node *n);
+static void *compact_area(const struct node *n);
 static int32_t rec_len(const struct t2_rec *r);
 static int  ht_init(struct ht *ht, int shift);
 static void ht_fini(struct ht *ht);
@@ -1536,6 +1538,7 @@ static __thread volatile struct {
 } addr_check = {};
 static __thread int shepherd_hand;
 static __thread struct scratch *scratch[MAX_TREE_HEIGHT]; /* Allocated lazily, see scratch_reserve(). */
+static __thread struct scratch *compact_scratch; /* See compact_reserve(). */
 
 static struct node_type_ops simple_ops;
 static struct node_type_ops lazy_ops;
@@ -3283,6 +3286,30 @@ static void scratch_fini(void) {
                 mem_free(scratch[i]);
                 scratch[i] = NULL;
         }
+        mem_free(compact_scratch);
+        compact_scratch = NULL;
+}
+
+/*
+ * Work space for the compaction of a node, one per thread. Planning reserves it for every node that execution can insert
+ * in: by the time an insertion has to compact, other nodes can be modified already, so it must not fail.
+ */
+static int compact_reserve(const struct node *n) {
+        int32_t size = 2 * taddr_ssize(n->addr); /* Enough for 8 bytes per record, see odir_compact(). */
+        if (UNLIKELY(compact_scratch == NULL || compact_scratch->cap < size)) {
+                struct scratch *area = mem_alloc(sizeof *area + size);
+                if (UNLIKELY(area == NULL)) {
+                        return ERROR(-ENOMEM);
+                }
+                area->cap = size;
+                mem_free(compact_scratch);
+                compact_scratch = area;
+        }
+        return 0;
+}
+
+static void *compact_area(const struct node *n) { /* Not zeroed. */
+        return LIKELY(compact_reserve(n) == 0) ? compact_scratch->data : NULL;
 }
 
 static int split_right_exec_delete(struct path *p, int idx) {
@@ -3486,7 +3513,7 @@ static int shift_right_exec_insert(struct path *p, int idx) {
                         dst = left;
                         idx = pos;
                 }
-                rec_insert(dst->node, idx, p->rec, &dst->cap);
+                NOFAIL(rec_insert(dst->node, idx, p->rec, &dst->cap));
                 cap_normalise(&left->cap, nsize(left->node));
                 cap_normalise(&right->cap, nsize(right->node));
                 EXPENSIVE_ASSERT(is_sorted(dst->node));
@@ -4022,6 +4049,10 @@ static int insert_prep(struct path *p) {
         do {
                 struct rung *r = &p->rung[idx];
                 page_write(&r->page, p->tx);
+                result = compact_reserve(r->page.node);
+                if (UNLIKELY(result != 0)) {
+                        break;
+                }
                 if (can_insert(r->page.node, rec) && !(r->flags & MUSTPL)) {
                         break;
                 } else {
@@ -4145,6 +4176,9 @@ static int delete_prep(struct path *p) {
                         r->pd.id = policy_select(p, idx);
                         result = dispatch[r->pd.id].plan_delete(p, idx);
                 }
+        }
+        for (int i = 0; i <= p->used && LIKELY(result == 0); ++i) { /* A merge or a new separator can be at any level. */
+                result = compact_reserve(p->rung[i].page.node);
         }
         if (LIKELY(result == 0)) {
                 result = delete_plan_insert(p) ?: delete_plan_keys(p, top);
@@ -9410,15 +9444,12 @@ static int lazy_grow(struct node *n, int32_t idx) {
 static int lazy_compact(struct node *n, struct cap *cap) {
         int32_t      size    = nsize(n);
         struct ldir *d       = n->typedata;
-        void        *scratch = mem_alloc(size);
+        void        *scratch = compact_area(n);
         int32_t      vcur    = HSIZE;
         int32_t      kcur    = size;
         ASSERT(lazy_invariant(n));
         NINC(n, compact);
         if (scratch != NULL) {
-                if (SHADOW_CHECK_ON) {
-                        memcpy(scratch, n->data, size);
-                }
                 for (int32_t i = 0; i < d->nr; ++i) {
                         *(struct lrec *)(scratch + vcur) = (struct lrec){ .vlen = d->val[i].len, .klen = d->key[i].len };
                         kcur -= d->key[i].len;
@@ -9429,8 +9460,8 @@ static int lazy_compact(struct node *n, struct cap *cap) {
                         d->key[i].off = kcur;
                         vcur += d->val[i].len;
                 }
-                memcpy(n->data + HSIZE, scratch + HSIZE, size - HSIZE);
-                mem_free(scratch);  /* We could just replaced n->data with scratch, but let's keep ->data constant. */
+                memcpy(n->data + HSIZE, scratch + HSIZE, vcur - HSIZE);
+                memcpy(n->data + kcur, scratch + kcur, size - kcur);
                 d->vend = vcur;
                 d->kend = kcur;
                 ext_merge(&cap->ext[KEY], kcur, size);
@@ -10008,7 +10039,7 @@ static int ocmp(const void *a0, const void *a1) {
  */
 static int odir_compact(struct node *n, struct cap *cap) {
         int32_t   nr    = onr(n);
-        uint64_t *order = mem_alloc(max_32(nr, 1) * sizeof order[0]); /* Offset in the upper half, index in the lower. */
+        uint64_t *order = compact_area(n); /* Offset in the upper half, index in the lower. */
         int32_t   off   = OHSIZE;
         int32_t   moved = -1;  /* The first rewritten byte. */
         int32_t   lo    = nr;  /* The range of rewritten directory entries. */
@@ -10035,7 +10066,6 @@ static int odir_compact(struct node *n, struct cap *cap) {
                 }
                 off += len;
         }
-        mem_free(order);
         oholes_drop(n);
         oheader(n)->end = off;
         ext_merge(&cap->ext[HDR], SOF(struct header), OHSIZE);
@@ -10803,7 +10833,7 @@ static int heap_compact(struct node *n, struct cap *cap) {
         int32_t  cnt  = hcnt(n);
         int32_t  from = 0; /* The first moved item. */
         int32_t  len;
-        int16_t *idx  = mem_alloc(nsize(n) / HISIZE * sizeof idx[0]); /* Indices of the items in the directory. */
+        int16_t *idx  = compact_area(n); /* Indices of the items in the directory. */
         NINC(n, compact);
         if (UNLIKELY(idx == NULL)) {
                 return ERROR(-ENOMEM);
@@ -10824,7 +10854,6 @@ static int heap_compact(struct node *n, struct cap *cap) {
                         to += len;
                 }
         }
-        mem_free(idx);
         cnt = hnr(n);
         htail_set(n, cnt);
         hheader(n)->cnt = cnt;
@@ -15200,9 +15229,21 @@ static int ut_mem_alloc_fail_N = 0;
 
 static __thread int ut_mem_alloc_safe = 0;
 
+static __thread int ut_mem_alloc_fail_here = 0; /* As ut_mem_alloc_fail_N, but only for the calling thread. */
+
 static bool ut_mem_alloc_fail() {
-        return ut_mem_alloc_fail_N != 0 && ut_mem_alloc_safe == 0 && rand() % ut_mem_alloc_fail_N == 0;
+        return ut_mem_alloc_safe == 0 &&
+                ((ut_mem_alloc_fail_N    != 0 && rand() % ut_mem_alloc_fail_N    == 0) ||
+                 (ut_mem_alloc_fail_here != 0 && rand() % ut_mem_alloc_fail_here == 0));
 }
+
+#define FAIL_ALLOC(rate, expr) ({               \
+        typeof (expr) __e;                      \
+        ut_mem_alloc_fail_here = (rate);        \
+        __e = (expr);                           \
+        ut_mem_alloc_fail_here = 0;             \
+        __e;                                    \
+})
 
 #define SAFE_ALLOC(expr) ({                     \
         typeof (expr) __e;                      \
@@ -16257,6 +16298,7 @@ static void gdelete_ut() {
  *     - get() returns the records of the model;
  *     - search() finds every present key and, for an absent key, returns the index of the last smaller key (or -1);
  *     - free() decreases on insert and increases on delete;
+ *     - after compact_reserve(), insert() and replace() do not allocate (except for lazy);
  *     - can_merge() is true if and only if the records of another node fit, and then shifting them all succeeds;
  *     - for heap and internal, a replay of the captured updates over any image of the node written since the first of them, and the
  *       load after it, produce the same node;
@@ -16568,7 +16610,8 @@ static bool nf_insert(struct nf_node *x, struct nf_rec *r) {
         can = nf.ops->can_insert(&s);
         fit = nf.ops->can_fit(&x->n, &none, &one);
         NF_ASSERT(!!can == fit);
-        result = nf.ops->insert(&s, &x->cap);
+        NF_ASSERT(SAFE_ALLOC(compact_reserve(&x->n)) == 0);
+        result = FAIL_ALLOC(nf.ops != &lazy_ops, nf.ops->insert(&s, &x->cap)); /* lazy_grow() allocates. */
         NF_ASSERT(result == 0 || result == -ENOSPC);
         NF_ASSERT((result == 0) == !!can);
         if (result == 0) {
@@ -16602,7 +16645,8 @@ static void nf_replace(struct nf_node *x, int32_t idx) { /* Another value for th
                 r.val[i] = rand();
         }
         val = nf_val(&r);
-        result = nf.ops->replace(&s, &x->cap);
+        NF_ASSERT(SAFE_ALLOC(compact_reserve(&x->n)) == 0);
+        result = FAIL_ALLOC(1, nf.ops->replace(&s, &x->cap));
         NF_ASSERT(result == 0 || result == -ENOSPC);
         if (result == 0) {
                 x->rec[idx] = r;
