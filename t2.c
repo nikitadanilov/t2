@@ -1595,7 +1595,12 @@ enum {
 enum {
         SB_SHIFT    = 15, /* 32KB */
         SB_SIZE     = 1 << SB_SHIFT,
-        WAL_BUF_MIN = 2 * SB_SIZE /* mkfs logs the entire super-block in one group. */
+        WAL_BUF_MIN = 2 * SB_SIZE, /* mkfs logs the entire super-block in one group. */
+        /*
+         * The minimal size of the log, in reservations. A client that waits in t2_ll_reserve() holds one reservation. The
+         * logical log worker, which it waits for, needs another. There must be more, if many clients wait at once.
+         */
+        WAL_LOG_MIN = 4
 };
 
 enum {
@@ -1733,6 +1738,9 @@ struct t2 *t2_init_with(uint64_t flags, struct t2_param *param) {
                         }
                         if (param->wal_log_size < param->wal_log_nr) {
                                 CONFLICT(flags, "wal_log_size is less than wal_log_nr.");
+                        }
+                        if (param->wal_log_size / WAL_LOG_MIN < param->wal_reserve_quantum) {
+                                CONFLICT(flags, "wal_log_size is too small for wal_reserve_quantum.");
                         }
                         if (param->wal_buf_size & (param->wal_buf_size - 1)) {
                                 CONFLICT(flags, "wal_buf_size is not a power of 2.");
@@ -14121,7 +14129,8 @@ static bool wal_is(const struct t2_te *engine) {
 
 static bool wal_is_valid(const struct t2_te *engine) {
         const struct wal_te *en = COF(engine, struct wal_te, base);
-        return !wal_is(engine) || (en->buf_size >= WAL_BUF_MIN && en->log_shift <= en->log_size_shift);
+        return !wal_is(engine) || (en->buf_size >= WAL_BUF_MIN && en->log_shift <= en->log_size_shift &&
+                                   en->log_size / WAL_LOG_MIN >= en->reserve_quantum);
 }
 
 static int wal_init(struct t2_te *engine, struct t2 *mod) {
@@ -18322,18 +18331,19 @@ static void wal_ut_short_group(void) {
         t2_fini(mod);
 }
 
-static struct t2 *wal_ut_public(int sh, int br, int bu, int buf_size, int log_nr, int log_size, int flags) {
+static struct t2 *wal_ut_public(int sh, int br, int bu, int buf_size, int log_nr, int log_size, int flags, int quantum) {
         return t2_init_with(0, &(struct t2_param) { .conf = { .storage = ut_storage, .hshift = HT_SHIFT, .cshift = CA_SHIFT,
                                                               .cache_shepherd_shift = sh, .cache_briard_shift = br, .cache_buhund_shift = bu,
                                                               .ttypes = ttypes, .ntypes = ntypes, .make = true },
                                                     .te_type = "wal", .wal_logname = logname, .wal_nr_bufs = 4, .wal_workers = 2,
-                                                    .wal_log_nr = log_nr, .wal_buf_size = buf_size, .wal_log_size = log_size, .wal_flags = flags });
+                                                    .wal_log_nr = log_nr, .wal_buf_size = buf_size, .wal_log_size = log_size, .wal_flags = flags,
+                                                    .wal_reserve_quantum = quantum ?: 1 });
 }
 
 /* t2_init() with the final parameters. */
-static struct t2 *wal_ut_direct(int sh, int br, int bu, int buf_size, int log_shift, int log_size) {
+static struct t2 *wal_ut_direct(int sh, int br, int bu, int buf_size, int log_shift, int log_size, int quantum) {
         struct t2_te *te  = wal_prep(logname, NR_BUFS, buf_size, FLAGS, WAL_WORKERS, log_shift, WAL_LOG_SLEEP, WAL_AGE_LIMIT, WAL_SYNC_AGE,
-                                     WAL_SYNC_NOB, log_size, 1, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD,
+                                     WAL_SYNC_NOB, log_size, quantum, WAL_THRESHOLD_PAGE, WAL_THRESHOLD_PAGED, WAL_THRESHOLD_LOG_SYNCD,
                                      WAL_THRESHOLD_LOG_SYNC, WAL_READY_LO, WAL_DIRECTIO, WAL_CRC);
         struct t2    *mod = t2_init(&(struct t2_conf) { .storage = ut_storage, .te = te, .hshift = HT_SHIFT, .cshift = CA_SHIFT, .ishift = CA_SHIFT,
                                                         .cache_shepherd_shift = sh, .cache_briard_shift = br, .cache_buhund_shift = bu,
@@ -18357,16 +18367,18 @@ static void wal_ut_parameters(void) {
         static const struct { int8_t sh, br, bu; bool ok; } shift[] = {
                 { 0, 1, 1, false }, { 0, 0, 1, false }, { 0, 0, 0, true }, { 1, 2, 0, true }, { 2, 1, 3, false }, { 1, 1, 1, true }
         };
-        static const struct { int buf_size, log_nr, log_size, flags; bool ok; } log[] = {
-                {     SB_SIZE,   1, 128, 0,     false },
-                { 2 * SB_SIZE,   1, 128, 0,     true  },
-                { 3 * SB_SIZE,   1, 128, 0,     false },
-                { 2 * SB_SIZE, 256, 128, 0,     false },
-                { 2 * SB_SIZE, 128, 128, 0,     true  },
-                { 2 * SB_SIZE,   1, 128, FORCE, false },
-                { 2 * SB_SIZE,   1, 128, STEAL, false },
-                { 2 * SB_SIZE,   1, 128, MAKE,  false },
-                { 2 * SB_SIZE,   1, 128, KEEP,  true  }
+        static const struct { int buf_size, log_nr, log_size, flags, quantum; bool ok; } log[] = {
+                {     SB_SIZE,   1, 128, 0,     0,  false },
+                { 2 * SB_SIZE,   1, 128, 0,     0,  true  },
+                { 3 * SB_SIZE,   1, 128, 0,     0,  false },
+                { 2 * SB_SIZE, 256, 128, 0,     0,  false },
+                { 2 * SB_SIZE, 128, 128, 0,     0,  true  },
+                { 2 * SB_SIZE,   1, 128, FORCE, 0,  false },
+                { 2 * SB_SIZE,   1, 128, STEAL, 0,  false },
+                { 2 * SB_SIZE,   1, 128, MAKE,  0,  false },
+                { 2 * SB_SIZE,   1, 128, KEEP,  0,  true  },
+                { 2 * SB_SIZE,   1, 128, 0,     33, false },
+                { 2 * SB_SIZE,   1, 128, 0,     32, true  }
         };
         struct t2 *mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE|KEEP), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t2_fini(mod);
@@ -18377,8 +18389,8 @@ static void wal_ut_parameters(void) {
                         if (ok == (i == 0)) {
                                 continue;
                         }
-                        mod = k < 0 ? wal_ut_public(shift[j].sh, shift[j].br, shift[j].bu, BUF_SIZE, 1, 128, 0) :
-                                wal_ut_public(1, 1, 1, log[k].buf_size, log[k].log_nr, log[k].log_size, log[k].flags);
+                        mod = k < 0 ? wal_ut_public(shift[j].sh, shift[j].br, shift[j].bu, BUF_SIZE, 1, 128, 0, 0) :
+                                wal_ut_public(1, 1, 1, log[k].buf_size, log[k].log_nr, log[k].log_size, log[k].flags, log[k].quantum);
                         if (ok) {
                                 ASSERT(EISOK(mod));
                                 t2_fini(mod);
@@ -18388,10 +18400,11 @@ static void wal_ut_parameters(void) {
                         }
                 }
         }
-        ASSERT(ERRCODE(wal_ut_direct(3, 1, 1, BUF_SIZE,    0, 128)) == -EINVAL);
-        ASSERT(ERRCODE(wal_ut_direct(3, 3, 1, BUF_SIZE,    0, 128)) == -EINVAL);
-        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, SB_SIZE,     0, 128)) == -EINVAL);
-        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, 2 * SB_SIZE, 3, 4))   == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(3, 1, 1, BUF_SIZE,    0, 128, 1))  == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(3, 3, 1, BUF_SIZE,    0, 128, 1))  == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, SB_SIZE,     0, 128, 1))  == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, 2 * SB_SIZE, 3, 4, 1))    == -EINVAL);
+        ASSERT(ERRCODE(wal_ut_direct(1, 1, 1, 2 * SB_SIZE, 0, 128, 33)) == -EINVAL);
         eclear();
         mod = T2_INIT(ut_storage, wprep(FLAGS|MAKE), HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         t2_fini(mod);
