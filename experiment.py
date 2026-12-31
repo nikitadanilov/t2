@@ -221,11 +221,15 @@ def assign_colors_to_versions(versions):
         '#17becf'   # Cyan
     ]
 
-    # Map versions to colors deterministically
+    # Map versions to colors deterministically. Of the versions with the same preferred color, all but the first get
+    # colors that nobody prefers.
+    preferred = {version: color_list[ord(version[0]) % len(color_list)] for version in versions}
+    spare = [color for color in color_list if color not in preferred.values()]
     version_colors = {}
-    for idx, version in enumerate(sorted(versions)):
-        # Use modulo to ensure we stay within the color list length
-        color = color_list[ord(version[0]) % len(color_list)]
+    for version in sorted(versions):
+        color = preferred[version]
+        if color in version_colors.values() and spare:
+            color = spare.pop(0)
         version_colors[version] = color
     return version_colors
 

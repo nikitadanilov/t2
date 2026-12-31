@@ -168,7 +168,7 @@ function setup_prereq_t2() {
             run as_root apt update
             # google-perftools (google-pprof) is gone from Ubuntu 26.04, but libgoogle-perftools-dev remains.
             perftools=$(apt-cache show google-perftools >/dev/null 2>&1 && echo google-perftools || true)
-            run as_root apt install -y git python3-venv gcc make automake autoconf libtool g++ libunwind-dev $perftools libgoogle-perftools-dev zstd libzstd-dev liburing-dev libz-dev zlib1g-dev bpfcc-tools bpftrace "linux-headers-$(uname -r)"
+            run as_root apt install -y git python3-venv gcc make automake autoconf libtool g++ libunwind-dev $perftools libgoogle-perftools-dev zstd libzstd-dev liburing-dev libz-dev zlib1g-dev libleveldb-dev bpfcc-tools bpftrace "linux-headers-$(uname -r)"
             ensure_venv
             run "$VENV_PIP" install tqdm matplotlib numpy
     ;;  (darwin)
@@ -179,7 +179,7 @@ function setup_prereq_t2() {
             else
                 run brew update
             fi
-            run brew install git python automake autoconf libtool gcc gperftools zstd zlib
+            run brew install git python automake autoconf libtool gcc gperftools zstd zlib leveldb
             ensure_venv
             run "$VENV_PIP" install tqdm matplotlib numpy
     ;;  (*)
@@ -445,7 +445,7 @@ function install_library() { # Into $DESTDIR$PREFIX, with root privileges if it 
 
 function usage() {
     echo "Usage: ./build [-d|-f] [-u] [-b] [-c] [-A] [-g] [-R] [-i] [-D SYM] [-o OPTION] [-B BACKEND] [-x]"
-    echo "  -B BACKEND  Enable backend: bftree|rocksdb|lmdb|map (can be repeated)"
+    echo "  -B BACKEND  Enable backend: bftree|rocksdb|leveldb|lmdb|map (can be repeated)"
     echo "  -i          Install the library, t2.h, pkg-config and CMake files in \$DESTDIR\$PREFIX (default /usr/local)"
     echo "  -g          Build with coverage (gcov), run unit tests and report coverage"
     echo "  -R          Report coverage from existing data (e.g., after ./ut c...) and exit"
@@ -460,6 +460,7 @@ builddocs=0
 skipdeps=0
 gcov=0
 use_rocksdb=0
+use_leveldb=0
 use_lmdb=0
 use_map=0
 use_bftree=0
@@ -478,6 +479,7 @@ while [ $# != 0 ] ;do
             case "$backend" in
                 (bftree) use_bftree=1
             ;;  (rocksdb) use_rocksdb=1
+            ;;  (leveldb) use_leveldb=1
             ;;  (lmdb) use_lmdb=1
             ;;  (map) use_map=1
             ;;  (*)
@@ -590,6 +592,9 @@ run $CC $CFLAGS -DUT=0 -DBN=1 -c t2.c
 if [ "$use_rocksdb" = 1 ] ;then
     BN_LDFLAGS="$ROCKSDB_LDFLAGS"
 fi
+if [ "$use_leveldb" = 1 ] ;then
+    BN_LDFLAGS="$BN_LDFLAGS -lleveldb"
+fi
 if [ "$use_lmdb" = 1 ] ;then
     BN_LDFLAGS="$BN_LDFLAGS $LMDB_LDFLAGS"
 fi
@@ -597,7 +602,7 @@ if [ "$use_map" = 1 ] ;then
     run $CXX $MAP_CFLAGS -c map.cpp -o map.o
     BN_LDFLAGS="$BN_LDFLAGS map.o $MAP_LDFLAGS"
 fi
-BN_CFLAGS="$BN_CFLAGS -DUSE_LMDB=$use_lmdb -DUSE_MAP=$use_map -DUSE_BFTREE=$use_bftree -DUSE_ROCKSDB=$use_rocksdb"
+BN_CFLAGS="$BN_CFLAGS -DUSE_LMDB=$use_lmdb -DUSE_MAP=$use_map -DUSE_BFTREE=$use_bftree -DUSE_ROCKSDB=$use_rocksdb -DUSE_LEVELDB=$use_leveldb"
 [ $use_bftree == 1 ] && bft
 run $CC $CFLAGS $BN_CFLAGS bn.c t2.o $BN_LDFLAGS $LDFLAGS $BN_RPATH -o bn
 library

@@ -117,6 +117,21 @@ struct rocksdb_benchmark {
 struct rocksdb_benchmark { char x; };
 #endif
 
+#if USE_LEVELDB
+#include <leveldb/c.h>
+
+struct leveldb_benchmark {
+        leveldb_t *db;
+        leveldb_writeoptions_t *wo;
+        leveldb_readoptions_t *ro;
+        leveldb_cache_t *cache;
+        leveldb_filterpolicy_t *bloom;
+};
+
+#else
+struct leveldb_benchmark { char x; };
+#endif
+
 #if USE_LMDB
 #include <lmdb.h>
 
@@ -137,6 +152,7 @@ struct kvbenchmark {
                         uint32_t        id;
                 } t2;
                 struct rocksdb_benchmark r;
+                struct leveldb_benchmark v;
                 struct lmdb_benchmark l;
                 struct {
                         void *db;
@@ -179,6 +195,7 @@ enum kvtype {
         MAP,
         LMDB,
         BFTREE,
+        LEVELDB,
 
         KVNR
 };
@@ -203,6 +220,11 @@ struct kvdata {
                 struct {
                         rocksdb_iterator_t *it;
                 } r;
+#endif
+#if USE_LEVELDB
+                struct {
+                        leveldb_iterator_t *it;
+                } v;
 #endif
         } u;
 };

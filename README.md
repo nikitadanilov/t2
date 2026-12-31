@@ -69,7 +69,7 @@ Backends
 --------
 
 `bn` can run the same workloads against other key-value stores: `bftree`,
-`rocksdb`, `lmdb` and `map` (C++ `std::map`). To enable a backend (repeat `-B` for
+`rocksdb`, `leveldb`, `lmdb` and `map` (C++ `std::map`). To enable a backend (repeat `-B` for
 multiple backends):
 
     $ ./build -d -B bftree -B rocksdb

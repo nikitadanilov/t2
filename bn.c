@@ -864,9 +864,9 @@ static int t_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, en
         return 0;
 }
 
-#if USE_ROCKSDB
-
 enum { BLOOM_BITS = 10 }; /* Per key, about 1% of false positives. */
+
+#if USE_ROCKSDB
 
 static void r_mount(struct benchmark *b) {
         rocksdb_options_t                   *opts  = rocksdb_options_create();
@@ -953,6 +953,103 @@ static int r_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, en
         }
         rocksdb_iter_get_error(d->u.r.it, &err);
         r_tail("next", err);
+        return i == nr ? 0 : -ENOENT;
+}
+
+#endif
+
+#if USE_LEVELDB
+
+static void v_tail(const char *label, char *err) {
+        if (err != NULL) {
+                fprintf(stderr, "leveldb error: %s failed with \"%s\"\n", label, err);
+                abort();
+        }
+}
+
+static void v_mount(struct benchmark *b) {
+        const char        *dbname = "testdb-leveldb";
+        const size_t       fsize  = 64 << 20; /* Default of rocksdb for both, those of leveldb are 4MB and 2MB. */
+        leveldb_options_t *opts   = leveldb_options_create();
+        char              *err    = NULL;
+        b->kv.u.v.cache = leveldb_cache_create_lru(512ull << cache_shift); /* As t2, see t2_conf::cshift. */
+        b->kv.u.v.bloom = leveldb_filterpolicy_create_bloom(BLOOM_BITS);
+        leveldb_options_set_create_if_missing(opts, 1);
+        leveldb_options_set_compression(opts, leveldb_snappy_compression);
+        leveldb_options_set_write_buffer_size(opts, fsize);
+        leveldb_options_set_max_file_size(opts, fsize);
+        leveldb_options_set_cache(opts, b->kv.u.v.cache);
+        leveldb_options_set_filter_policy(opts, b->kv.u.v.bloom);
+        if (wal_flags & MAKE) {
+                leveldb_destroy_db(opts, dbname, &err);
+                v_tail("destroy", err);
+        }
+        b->kv.u.v.db = leveldb_open(opts, dbname, &err);
+        v_tail("open", err);
+        leveldb_options_destroy(opts);
+        b->kv.u.v.wo = leveldb_writeoptions_create();
+        b->kv.u.v.ro = leveldb_readoptions_create();
+}
+
+static void v_umount(struct benchmark *b) {
+        leveldb_writeoptions_destroy(b->kv.u.v.wo);
+        leveldb_readoptions_destroy(b->kv.u.v.ro);
+        leveldb_close(b->kv.u.v.db);
+        leveldb_cache_destroy(b->kv.u.v.cache);
+        leveldb_filterpolicy_destroy(b->kv.u.v.bloom);
+}
+
+static void v_worker_init(struct rthread *rt, struct kvdata *d, int maxkey, int maxval) {
+        d->u.v.it = NULL; /* Created on demand: an iterator pins obsolete files. */
+}
+
+static void v_worker_fini(struct rthread *rt, struct kvdata *d) {
+        if (d->u.v.it != NULL) {
+                leveldb_iter_destroy(d->u.v.it);
+        }
+}
+
+static int v_lookup(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize, void *val, int vsize) {
+        char *err = NULL;
+        size_t len;
+        char *value = leveldb_get(d->b->u.v.db, d->b->u.v.ro, key, ksize, &len, &err);
+        v_tail("get", err);
+        if (value == NULL) {
+                return -ENOENT;
+        }
+        leveldb_free(value);
+        return 0;
+}
+
+static int v_insert(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize, void *val, int vsize) {
+        char *err = NULL;
+        leveldb_put(d->b->u.v.db, d->b->u.v.wo, key, ksize, val, vsize, &err);
+        v_tail("put", err);
+        return 0;
+}
+
+static int v_delete(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize) {
+        char *err = NULL;
+        leveldb_delete(d->b->u.v.db, d->b->u.v.wo, key, ksize, &err);
+        v_tail("delete", err);
+        return 0;
+}
+
+static int v_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, enum t2_dir dir, int nr) {
+        char *err = NULL;
+        int   i;
+        if (d->u.v.it == NULL) {
+                d->u.v.it = leveldb_create_iterator(d->b->u.v.db, d->b->u.v.ro);
+        }
+        leveldb_iter_seek(d->u.v.it, key, ksize);
+        for (i = 0; i < nr && leveldb_iter_valid(d->u.v.it); ++i) {
+                size_t len;
+                leveldb_iter_key(d->u.v.it, &len);
+                leveldb_iter_value(d->u.v.it, &len);
+                (dir == T2_LESS ? leveldb_iter_prev : leveldb_iter_next)(d->u.v.it);
+        }
+        leveldb_iter_get_error(d->u.v.it, &err);
+        v_tail("next", err);
         return i == nr ? 0 : -ENOENT;
 }
 
@@ -1153,6 +1250,18 @@ static struct kv kv[] = {
                 .next        = &r_next
         },
 #endif
+#if USE_LEVELDB
+        [LEVELDB] = {
+                .mount       = &v_mount,
+                .umount      = &v_umount,
+                .worker_init = &v_worker_init,
+                .worker_fini = &v_worker_fini,
+                .lookup      = &v_lookup,
+                .insert      = &v_insert,
+                .del         = &v_delete,
+                .next        = &v_next
+        },
+#endif
 #if USE_LMDB
         [LMDB] = {
                 .mount       = &l_mount,
@@ -1239,6 +1348,8 @@ int main(int argc, char **argv) {
                                 kvt = T2;
                         } else if (USE_ROCKSDB && strcmp(optarg, "rocksdb") == 0) {
                                 kvt = ROCKSDB;
+                        } else if (USE_LEVELDB && strcmp(optarg, "leveldb") == 0) {
+                                kvt = LEVELDB;
                         } else if (USE_MAP && strcmp(optarg, "map") == 0) {
                                 kvt = MAP;
                         } else if (USE_LMDB && strcmp(optarg, "lmdb") == 0) {
