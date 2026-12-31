@@ -12,11 +12,11 @@ mkdir $dir
 
 echo "Benchmarking $hash at $now."
 
-c='-C24 -h24 -I26 -n9 -t14 -N14 -T -p -r 0.1'
+c='-C26 -h23 -I24 -n12 -t18 -N19 -z -1 -T -r 0.1'
 scale128=$(for s in 1 2 4 8 16 32 64 128 ;do echo "--scale $s" ;done)
-prepare='rm -fr pages/* log/* lmdb testdb'
+prepare='rm -fr pages/* log/* lmdb testdb testdb-bftree testdb-bftree.wal testdb-leveldb'
 clean='sudo sh -c "echo 3 > /proc/sys/vm/drop_caches"'
-nr=5
+nr=3
 
 echo "    Inserting 50M records."
 eval $prepare
@@ -25,7 +25,7 @@ cmd='./bn ${constant_param} -k${version} -f "100*500000*100:insert\$$rec8-16/seq
 ./experiment.py \
     --title '50M inserts, 100 threads' \
     --constant_param "$c -v -r1.0" \
-    --version bftree --version rocksdb --version t2 --version map \
+    --version bftree --version leveldb --version rocksdb --version t2 --version map \
     --x_label '% complete' \
     --y_label 'Cumulative inserts per second' \
     --seq \
@@ -37,7 +37,7 @@ cmd='o=$$((50000000/${scale})); ./bn ${constant_param} -k${version} -f "${scale}
 ./experiment.py \
     --title '50M lookups' \
     --constant_param "$c -M -i1" \
-    --version bftree --version rocksdb --version t2 \
+    --version bftree --version leveldb --version rocksdb --version t2 \
     --x_label 'Threads' \
     --y_label 'Cumulative lookups per second' \
     $scale128 \
@@ -50,7 +50,7 @@ cmd='o=$$((50000000/${scale}/1000)); ./bn ${constant_param} -k${version} -f "${s
 ./experiment.py \
     --title '50M cursor iterations (bftree: forward only)' \
     --constant_param "$c -M -i1" \
-    --version bftree --version rocksdb --version t2 \
+    --version bftree --version leveldb --version rocksdb --version t2 \
     --x_label 'Threads' \
     --y_label 'Cumulative iterations per second' \
     $scale128 \
@@ -58,13 +58,16 @@ cmd='o=$$((50000000/${scale}/1000)); ./bn ${constant_param} -k${version} -f "${s
     --output_file $dir/iterations-50M.png \
     --benchmark_cmd "$clean; $cmd"
 
+# With -T, each update of bftree waits for the log, up to 1ms: 10M of them would take hours with few threads.
+few='[ ${version} = bftree ] && [ $$o -gt 20000 ] && o=20000; '
+
 echo "    Deletes."
 # Each run deletes from a freshly populated store: a store reused across runs (-M) is empty after the first run.
-cmd='o=$$((10000000/${scale})); ./bn ${constant_param} -k${version} -f "100*100000*100:insert\$$rec8-16/seq10-20;${scale}*$$o*100:delete\$$rec8-16" | grep "^ +  1 " | awk "{ print \$$14 }"'
+cmd='o=$$((10000000/${scale})); '"$few"'./bn ${constant_param} -k${version} -f "100*100000*100:insert\$$rec8-16/seq10-20;${scale}*$$o*100:delete\$$rec8-16" | grep "^ +  1 " | awk "{ print \$$14 }"'
 ./experiment.py \
-    --title '10M deletes (each run populates a fresh store)' \
+    --title $'10M deletes, each run populates a fresh store\n(bftree: at most 20K per thread)' \
     --constant_param "$c" \
-    --version bftree --version rocksdb --version t2 \
+    --version bftree --version leveldb --version rocksdb --version t2 \
     --x_label 'Threads' \
     --y_label 'Cumulative deletes per second' \
     $scale128 \
@@ -73,44 +76,16 @@ cmd='o=$$((10000000/${scale})); ./bn ${constant_param} -k${version} -f "100*1000
     --benchmark_cmd "$prepare; $clean; $cmd"
 
 echo "    Parallel random inserts."
-cmd='o=$$((10000000/${scale})); ./bn ${constant_param} -k${version} -f "${scale}*$$o*100:insert\$$rnd4-4/seq0-20" | awk "{ print \$$14 }"'
+cmd='o=$$((10000000/${scale})); '"$few"'./bn ${constant_param} -k${version} -f "${scale}*$$o*100:insert\$$rnd4-4/seq0-20" | awk "{ print \$$14 }"'
 ./experiment.py \
-    --title '10M parallel inserts, random 4-byte keys, 10-byte values' \
+    --title $'10M parallel inserts, random 4-byte keys, 10-byte values\n(bftree: at most 20K per thread)' \
     --constant_param "$c" \
-    --version bftree --version rocksdb --version t2 \
+    --version bftree --version leveldb --version rocksdb --version t2 \
     --x_label 'Threads' \
     --y_label 'Cumulative inserts per second' \
     $scale128 \
     --num_runs $nr \
     --output_file $dir/insert-rnd.png \
-    --benchmark_cmd "$prepare; $clean; $cmd"
-echo "    done."
-
-echo "    Parallel sequential inserts."
-cmd='o=$$((10000000/${scale})); ./bn ${constant_param} -k${version} -f "${scale}*$$o*100:insert\$$seq4-4/seq0-20" | awk "{ print \$$14 }"'
-./experiment.py \
-    --title '10M parallel inserts, sequential 4-byte keys, 10-byte values' \
-    --constant_param "$c" \
-    --version bftree --version rocksdb --version t2 \
-    --x_label 'Threads' \
-    --y_label 'Cumulative inserts per second' \
-    $scale128 \
-    --num_runs $nr \
-    --output_file $dir/insert-seq.png \
-    --benchmark_cmd "$prepare; $clean; $cmd"
-echo "    done."
-
-echo "    Key-value size."
-cmd='./bn ${constant_param} -kt2 -f "100*100000*100:insert\$$rnd${version}-${version}/seq${version}-${version}" | grep "^ - " | awk "{ printf(\"%f %f\n\", \$$9, \$$15) }"'
-./experiment.py \
-    --title '10M parallel inserts, t2, variable key and value size, 100 threads' \
-    --constant_param "$c -v" \
-    --version 4 --version 8 --version 16 --version 32 --version 64 \
-    --x_label '% complete' \
-    --y_label 'Cumulative inserts per second' \
-    --seq \
-    --num_runs $nr \
-    --output_file $dir/insert-varsize.png \
     --benchmark_cmd "$prepare; $clean; $cmd"
 echo "    done."
 
