@@ -89,6 +89,11 @@ default:
 
     $ BFTREE_BN_LIB=./libbftree_bn.dylib ./bn -k bftree ...
 
+With `-T`, `bn` enables logging in the backends that have it. `rocksdb` and
+`leveldb` write the log without syncing it. An update of `bftree` additionally
+waits, up to a millisecond, until its log record is written, so updates are slow
+with few threads. `leveldb` always logs, `lmdb` and `map` never do.
+
 Installation
 ------------
 

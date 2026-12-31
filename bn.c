@@ -891,6 +891,7 @@ static void r_mount(struct benchmark *b) {
         rocksdb_block_based_options_destroy(table);
         rocksdb_options_destroy(opts);
         b->kv.u.r.wo = rocksdb_writeoptions_create();
+        rocksdb_writeoptions_disable_WAL(b->kv.u.r.wo, !transactions);
         b->kv.u.r.ro = rocksdb_readoptions_create();
 }
 
@@ -1137,7 +1138,7 @@ static int l_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, en
 #include <dlfcn.h>
 
 struct bftree_api {
-        int  (*db_open) (const char *path, bool make, uint64_t cache, void **out_db);
+        int  (*db_open) (const char *path, bool make, bool wal, uint64_t cache, void **out_db);
         void (*db_close)(void *db);
         int  (*get)     (void *db, const void *key, int32_t ksize, void *val, int32_t *vsize);
         int  (*put)     (void *db, const void *key, int32_t ksize, const void *val, int32_t vsize);
@@ -1183,7 +1184,7 @@ static void bft_load(void) {
 static void b_mount(struct benchmark *b) {
         int rc;
         bft_load();
-        rc = bft.api.db_open("testdb-bftree", wal_flags & MAKE, 512ull << cache_shift, &b->kv.u.b.db);
+        rc = bft.api.db_open("testdb-bftree", wal_flags & MAKE, transactions, 512ull << cache_shift, &b->kv.u.b.db);
         if (rc != 0) {
                 fprintf(stderr, "bf-tree backend open failed: %d\n", rc);
                 abort();
