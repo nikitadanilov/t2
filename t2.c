@@ -630,6 +630,7 @@ struct seg {
         uint64_t            id; /* Of the database, random. */
         struct node         *sb;
         struct t2_node_type  sb_ntype;
+        struct t2_node_type  data_ntype;
 };
 
 struct ll_rec;
@@ -689,6 +690,7 @@ struct t2 {
         enum t2_initialisation_stage         stage;
         struct seg                           seg;
         struct ll                            ll;
+        int32_t                              vmax; /* The largest external value, see data_vmax(). */
         void                               (*thread_init)(struct t2 *mod, const char *name);
         void                               (*thread_fini)(struct t2 *mod);
         void                               (*log)(struct t2 *mod, const char *fmt, va_list args);
@@ -707,6 +709,7 @@ struct page;
 struct slot {
         struct node   *node;
         int            idx;
+        bool           ext; /* The value is a struct dref. */
         struct t2_rec  rec;
 };
 
@@ -899,6 +902,16 @@ struct scratch { /* A per-thread buffer, see scratch_reserve() and compact_reser
         alignas(8) uint8_t data[];
 };
 
+enum {
+        HVLEN_EXT = 1 << 15, /* Set in hitem.vlen of an item with an external value, see @data. */
+        HVLEN_MAX = HVLEN_EXT - 1
+};
+
+struct dref { /* The place of an external value, see @data. */
+        taddr_t addr;
+        int32_t size;
+} PACKED;
+
 struct path {
         int             used;
         taddr_t         next;
@@ -914,6 +927,12 @@ struct path {
         int32_t         round;  /* Discarded rounds of cursor call-backs, see next_nolock(). */
         bool            locked; /* Iterate with locks, see traverse(). */
         int32_t         vcap;   /* LOOKUP: the caller's value buffer size, restored by path_reset(). */
+        struct page     data;   /* The node of the external value. path_reset() keeps it. */
+        taddr_t         load;   /* Not 0: the data node to be loaded, see data_load(). */
+        struct dref     dref;   /* INSERT, DELETE: the external value, ->addr is 0 if none. */
+        struct t2_buf  *big;    /* INSERT: the external value, ->rec has ->dref instead. */
+        struct t2_rec   bigrec;
+        struct t2_buf   bigval;
 };
 
 struct policy {
@@ -975,6 +994,9 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t plan_alloc; /* Planning left RCU to allocate... */
         int64_t plan_load;  /* ... or load a node... */
         int64_t plan_stale; /* ... and found the path changed. */
+        int64_t data_make;
+        int64_t data_free;
+        int64_t data_load;
         int64_t delete_empty;
         int64_t delete_merge;
         int64_t delete_cousin;
@@ -1255,6 +1277,9 @@ static void node_reset(struct node *n);
 static bool stress(struct pool *p, int *pressure);
 static int64_t pool_have(struct pool *p);
 static int val_copy(struct t2_rec *r, struct node *n, struct slot *s);
+static int32_t data_vmax(const struct t2 *mod);
+static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r);
+static void data_free(struct path *p);
 static void buf_clip(struct t2_buf *b, uint32_t mask, void *origin);
 static void buf_clip_node(struct t2_buf *b, const struct node *n);
 static bool node_seq_is_valid(const struct node *n, uint64_t expected);
@@ -1304,7 +1329,7 @@ static struct node *allocat(uint32_t id, int8_t level, struct t2 *mod, struct t2
 static struct node *neighbour(struct path *p, int idx, enum dir d, enum lock_mode mode, bool peekp);
 static void path_add(struct path *p, struct node *n, uint64_t flags);
 static bool can_insert(const struct node *n, const struct t2_rec *r);
-static int rec_insert(struct node *n, int32_t idx, struct t2_rec *r, struct cap *cap);
+static int rec_insert(struct node *n, int32_t idx, struct t2_rec *r, bool ext, struct cap *cap);
 static void rec_delete(struct node *n, int32_t idx, struct cap *cap);
 static bool keep(const struct node *n);
 static int dealloc(struct node *n);
@@ -1452,6 +1477,7 @@ static bool wal_stop    (struct t2_te *engine, struct t2_node *n);
 static void wal_clean   (struct t2_te *engine, struct t2_node **nodes, int nr);
 static void wal_maxpaged(struct t2_te *engine, lsn_t min);
 static lsn_t wal_floor(struct t2_te *engine);
+static int32_t wal_room(const struct t2_te *engine);
 static void wal_print   (struct t2_te *engine);
 static void wal_pulse   (struct t2 *mod);
 static void wal_compression_set(struct t2_te *engine, int level);
@@ -2224,7 +2250,7 @@ struct t2_tree *t2_tree_create(struct t2_tree_type *ttype, struct t2_tx *tx) {
                         struct t2_buf zero0     = { .len = 0, .addr = &zerodata0 };
                         lock(root, WRITE); /* Cannot fail: the node is unreachable. */
                         /* The first record is logged together with the root: the tree is created entirely or not at all. */
-                        result = rec_insert(root, 0, &(struct t2_rec) { .key = &zero, .val = &zero, .scr = &zero0 }, &groot.cap);
+                        result = rec_insert(root, 0, &(struct t2_rec) { .key = &zero, .val = &zero, .scr = &zero0 }, false, &groot.cap);
                         if (LIKELY(result == 0)) {
                                 result = lock(mod->seg.sb, WRITE);
                                 if (LIKELY(result == 0)) {
@@ -2297,9 +2323,9 @@ void t2_tree_close(struct t2_tree *t) {
         mem_free(t);
 }
 
-static int rec_insert(struct node *n, int32_t idx, struct t2_rec *r, struct cap *cap) {
+static int rec_insert(struct node *n, int32_t idx, struct t2_rec *r, bool ext, struct cap *cap) {
         NMOD(n, recpos, 100 * idx / (nr(n) + 1));
-        return NCALL(n, insert(&(struct slot) { .node = n, .idx = idx, .rec  = *r }, cap));
+        return NCALL(n, insert(&(struct slot) { .node = n, .idx = idx, .ext = ext, .rec  = *r }, cap));
 }
 
 static void rec_delete(struct node *n, int32_t idx, struct cap *cap) {
@@ -2555,12 +2581,16 @@ static void ndelete(struct node *n) {
         WITH_LOCK(n->flags |= NOCACHE | HEARD_BANSHEE, ht_lock(&mod->ht, ht_bucket(&mod->ht, n->addr)));
 }
 
+static bool ntype_fits(const struct t2_node_type *nt, taddr_t addr) { /* Data nodes have any size. */
+        return nt->shift == taddr_sshift(addr) || nt->shift == 0;
+}
+
 static bool ncheck(struct node *n) {
         struct header *h = nheader(n);
         return  h->magix == NODE_MAGIX &&
                 IS_IN(h->ntype, n->mod->ntypes) &&
                 n->mod->ntypes[h->ntype] != NULL &&
-                n->mod->ntypes[h->ntype]->shift == taddr_sshift(n->addr) &&
+                ntype_fits(n->mod->ntypes[h->ntype], n->addr) &&
                 0 <= h->level && h->level < MAX_TREE_HEIGHT;
 }
 
@@ -2577,7 +2607,7 @@ static int readdata(struct node *n, bool *cached) { /* With cached == NULL, bypa
 
 static struct node *take(struct t2 *mod, taddr_t addr, struct t2_node_type *ntype) {
         struct node *n = look(mod, addr);
-        ASSERT(taddr_sshift(addr) == ntype->shift);
+        ASSERT(ntype_fits(ntype, addr));
         if (n == NULL) {
                 n = ninit(mod, addr);
                 if (EISOK(n)) {
@@ -3065,7 +3095,7 @@ static void key0_clear(struct node *n, struct cap *cap) {
                 struct t2_rec rec   = { .key = &empty, .val = addr_buf(&addr, &ptr) };
                 if (rec_replace(n, 0, &rec, cap) != 0) {
                         rec_delete(n, 0, cap);
-                        NOFAIL(rec_insert(n, 0, &rec, cap));
+                        NOFAIL(rec_insert(n, 0, &rec, false, cap));
                 }
         }
 }
@@ -3095,6 +3125,7 @@ static void rec_todo(struct path *p, int idx, struct slot *out) {
         if (idx == p->used) {
                 *out->rec.key = *p->rec->key;
                 *out->rec.val = *p->rec->val;
+                out->ext = p->big != NULL;
         } else {
                 ASSERT(idx < p->used);
                 *out->rec.key = p->rung[idx + 1].keyout;
@@ -3352,7 +3383,7 @@ static void delete_merge(struct page *dst, struct page *src, struct t2_buf *sep)
                 SLOT_DEFINE(s, src->node);
                 rec_get(&s, 0);
                 s.rec.key = sep;
-                NOFAIL(rec_insert(dst->node, nr(dst->node), &s.rec, &dst->cap));
+                NOFAIL(rec_insert(dst->node, nr(dst->node), &s.rec, false, &dst->cap));
                 rec_delete(src->node, 0, &src->cap);
         }
         NOFAIL(merge(dst, src, LEFT));
@@ -3640,7 +3671,7 @@ static int shift_right_exec_insert(struct path *p, int idx) {
                         dst = left;
                         idx = pos;
                 }
-                NOFAIL(rec_insert(dst->node, idx, p->rec, &dst->cap));
+                NOFAIL(rec_insert(dst->node, idx, p->rec, p->big != NULL, &dst->cap));
                 cap_normalise(&left->cap, nsize(left->node));
                 cap_normalise(&right->cap, nsize(right->node));
                 EXPENSIVE_ASSERT(is_sorted(dst->node));
@@ -3715,6 +3746,13 @@ static void path_init(struct path *p, struct t2_tree *t, struct t2_rec *r, struc
         p->rec  = r;
         p->tx   = tx;
         p->opt  = opt;
+        if (opt == INSERT && UNLIKELY(rec_is_ext(t, r))) {
+                p->big        = r->val;
+                p->bigval     = BUF_VAL(p->dref);
+                p->bigrec     = *r;
+                p->bigrec.val = &p->bigval;
+                p->rec        = &p->bigrec;
+        }
 }
 
 static void dirty(struct page *g, bool hastx) {
@@ -3793,7 +3831,7 @@ static int path_modify(struct path *p) {
                 result = page_modify(&r->page, hastx) ?: page_modify(&r->brother[0], hastx) ?:
                         page_modify(&r->brother[1], hastx) ?: page_modify(&r->allocated, hastx);
         }
-        return result ?: page_modify(&p->newroot, hastx) ?: page_modify(&p->sb, hastx);
+        return result ?: page_modify(&p->newroot, hastx) ?: page_modify(&p->sb, hastx) ?: page_modify(&p->data, hastx);
 }
 
 static int path_lock(struct path *p) { /* Ends planning: called under RCU and leaves it. */
@@ -3813,6 +3851,7 @@ static int path_lock(struct path *p) { /* Ends planning: called under RCU and le
                         return -ESTALE;
                 }
         }
+        page_lock(&p->data);
         return 0;
 }
 
@@ -3868,6 +3907,18 @@ static void path_fini(struct path *p, bool reset) {
         if (UNLIKELY(p->sb.node != NULL)) {
                 page_unlock(&p->sb);
         }
+        if (UNLIKELY(p->data.node != NULL)) {
+                struct node *n = p->data.node;
+                if (!reset && p->opt == INSERT && p->dref.addr != 0) { /* Unused, see insert_complete(). */
+                        data_free(p);
+                }
+                page_unlock(&p->data);
+                p->data.taken = NONE;
+                if (!reset) {
+                        p->data.node = NULL;
+                        put(n);
+                }
+        }
 }
 
 static void path_reset(struct path *p) {
@@ -3876,6 +3927,7 @@ static void path_reset(struct path *p) {
         SET0(&p->newroot);
         SET0(&p->sb);
         p->next = p->tree->root;
+        p->load = 0;
         CINC(traverse_restart);
         ++p->reset;
         memcpy(p->rec->key->addr, p->rec->scr->addr, buf_len(p->rec->scr));
@@ -3975,6 +4027,7 @@ static int txadd(struct page *g, struct t2_txrec *txr, int pos, int32_t *nob) {
 
 static int path_txr_nr(const struct path *p) {
         return
+                1 + M_NR +                       /* External value. */
                 2 * (p->used + 1) + 1 +          /* Allocated or deallocated, and a removed brother on each rung, plus a new root. */
                 ((p->used + 1) * 4 + 1) * M_NR + /* Left, trunk, right and allocated on each rung, plus a new root. */
                 1;                               /* Superblock. */
@@ -3985,6 +4038,15 @@ static void path_txadd(struct path *p) {
                 struct t2_txrec      txr[path_txr_nr(p)]; /* VLA. */
                 struct t2_tx_updates u = { .txr = txr };
                 struct t2_te   *te  = p->tree->ttype->mod->te;
+                if (UNLIKELY(p->dref.addr != 0)) {
+                        if (p->opt == INSERT) {
+                                u.nr += txadd_code(p->data.node, txr, u.nr, T2_TXR_ALLOC, &u.nob);
+                                u.nr += txadd(&p->data, txr, u.nr, &u.nob);
+                        } else { /* The node might not be cached. */
+                                txr[u.nr++] = (struct t2_txrec) { .addr = p->dref.addr, .off = T2_TXR_DEALLOC };
+                                u.nob += SOF(struct wal_rec_update);
+                        }
+                }
                 for (int i = 0; i <= p->used; ++i) {
                         struct rung *r = &p->rung[i];
                         struct node *a = r->allocated.node;
@@ -4193,6 +4255,190 @@ static int plan_enter(struct path *p) {
         return result;
 }
 
+/* @data */
+
+/*
+ * An external value is stored in a node of its own, the leaf has struct dref instead of it. Formats tell such records by
+ * slot.ext. A data node is never modified after its record was inserted. Hence, a lockless reader that finds the node
+ * under RCU has only to check that the leaf did not change: while the leaf refers to the node, it is not freed.
+ */
+
+static const struct node_type_ops *data_format = &heap_ops; /* The only format of leaves that supports external values. */
+
+static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r) {
+        const struct t2_node_type *nt = t->ttype->ntype(t, 0);
+        return UNLIKELY(4 * (int64_t)rec_len(r) >= 1ll << nt->shift || buf_len(r->val) > HVLEN_MAX) && nt->ops == data_format;
+}
+
+enum { DATA_CACHE_SHIFT = 4 }; /* A value takes at most 1/16 of the cache. */
+
+static int32_t data_vmax(const struct t2 *mod) { /* The insertion is logged as a whole. The other half is for the tree nodes. */
+        int64_t cache = mod->cache.pool.limit >> DATA_CACHE_SHIFT << TADDR_MIN_SHIFT; /* The size of the node. */
+        int32_t room  = mod->te != NULL && mod->te->room != NULL ? mod->te->room(mod->te) / 2 : INT32_MAX;
+        return min_64(room, min_64(cache, 1ll << (TADDR_MIN_SHIFT + TADDR_SIZE_MASK)) - SOF(struct header));
+}
+
+static struct dref data_ref(const struct t2_buf *val) { /* Not aligned. The buffer of a racing reader can be cut short. */
+        struct dref ref = {};
+        memcpy(&ref, val->addr, min_32(buf_len(val), SOF(ref)));
+        return ref;
+}
+
+static void data_set(struct path *p, struct node *n, enum lock_mode lm) { /* Takes over the reference to the node. */
+        if (p->data.node != NULL) {
+                put(p->data.node);
+        }
+        p->data.node = n;
+        p->data.lm   = lm;
+}
+
+static int data_make(struct path *p) {
+        struct t2     *mod   = p->tree->ttype->mod;
+        int32_t        size  = buf_len(p->big);
+        int            shift = TADDR_MIN_SHIFT;
+        taddr_t        addr;
+        struct node   *n;
+        while (1ll << shift < SOF(struct header) + (int64_t)size) {
+                ++shift;
+        }
+        addr = SCALL(mod, alloc, shift, shift);
+        if (EISERR(addr)) {
+                return ERROR(ERRCODE(addr));
+        }
+        n = allocat(p->tree->id, 0, mod, &mod->seg.data_ntype, addr, &p->data.cap);
+        if (EISERR(n)) {
+                SCALL(mod, free, addr);
+                return ERROR(ERRCODE(n));
+        }
+        lock(n, WRITE); /* Cannot fail: the node is unreachable. */
+        memcpy(n->data + SOF(struct header), p->big->addr, size);
+        unlock(n, WRITE);
+        p->data.cap.ext[HDR] = (struct ext) { .start = 0, .end = SOF(struct header) + size };
+        data_set(p, n, WRITE);
+        p->dref = (struct dref) { .addr = addr, .size = size };
+        CINC(data_make);
+        return 0;
+}
+
+static int data_plan(struct path *p) {
+        int result;
+        plan_leave(p, false);
+        result = data_make(p);
+        return plan_enter(p) ?: result;
+}
+
+static void data_free(struct path *p) {
+        if (p->data.node != NULL) {
+                ndelete(p->data.node);
+        }
+        SCALL(p->tree->ttype->mod, free, p->dref.addr);
+        CINC(data_free);
+}
+
+static void data_plan_delete(struct path *p, const struct slot *s) { /* Under RCU. Does not load the node. */
+        p->dref = (struct dref) {};
+        if (UNLIKELY(s->ext)) {
+                struct node *n;
+                p->dref = data_ref(s->rec.val);
+                n = peek(p->tree->ttype->mod, p->dref.addr);
+                if (n != NULL) {
+                        ref(n);
+                }
+                data_set(p, n, HOLD); /* ndelete() needs the lock, but the node is not modified. */
+        }
+}
+
+/*
+ * Replaces the reference in *val with the value. Under RCU, the result is valid if the leaf is. If the node is not
+ * cached, returns false and sets p->load.
+ */
+static bool data_get(struct path *p, struct t2_buf *val, bool pin) {
+        struct dref  dref = data_ref(val);
+        struct node *n    = peek(p->tree->ttype->mod, dref.addr);
+        if (LIKELY(n != NULL && rcu_dereference(n->ntype) != NULL)) {
+                val->addr = READ_ONCE(n->data) + SOF(struct header);
+                val->len  = max_32(min_32(dref.size, nsize(n) - SOF(struct header)), 0);
+                touch(n);
+                if (pin) {
+                        ref(n);
+                        data_set(p, n, NONE);
+                }
+                return true;
+        } else {
+                p->load = dref.addr;
+                return false;
+        }
+}
+
+/*
+ * Called under RCU, when the path is known to be valid. Loads the node and restarts the traversal. The node is
+ * referenced until the end of the operation, so the next attempt finds it, unless the record has changed.
+ */
+static int data_load(struct path *p) {
+        taddr_t      addr = p->load;
+        struct node *n;
+        CINC(data_load);
+        path_reset(p);
+        rcu_unlock();
+        n = get(p->tree->ttype->mod, addr);
+        if (EISOK(n)) {
+                data_set(p, n, NONE);
+        } else if (ERRCODE(n) != -ESTALE) {
+                return ERROR(ERRCODE(n));
+        }
+        rcu_lock();
+        return 0;
+}
+
+/*
+ * As data_get(), for a cursor that holds the lock on the leaf rather than is under RCU. The node is not loaded under the
+ * lock: get() can wait for write-back, which can wait for this lock.
+ */
+static bool data_get_locked(struct path *p, struct t2_buf *val) {
+        bool result;
+        rcu_lock();
+        result = data_get(p, val, true);
+        rcu_unlock();
+        return result;
+}
+
+static int data_node_load(struct node *n, const struct t2_node_type *nt) {
+        return 0;
+}
+
+static int data_node_make(struct node *n, struct cap *cap) {
+        cap->ext[HDR] = (struct ext) { .start = 0, .end = SOF(struct header) };
+        return 0;
+}
+
+static void data_node_print(struct node *n) {
+        header_print(n);
+}
+
+static void data_node_fini(struct node *n) {
+}
+
+static void data_unreachable() {
+        IMMANENTISE("Data node method called.");
+}
+
+static const struct node_type_ops data_ops = {
+        .insert     = (void *)&data_unreachable,
+        .delete     = (void *)&data_unreachable,
+        .get        = (void *)&data_unreachable,
+        .load       = &data_node_load,
+        .check      = &ncheck,
+        .make       = &data_node_make,
+        .print      = &data_node_print,
+        .fini       = &data_node_fini,
+        .search     = (void *)&data_unreachable,
+        .can_merge  = (void *)&data_unreachable,
+        .can_insert = (void *)&data_unreachable,
+        .can_fit    = (void *)&data_unreachable,
+        .nr         = (void *)&data_unreachable,
+        .free       = (void *)&data_unreachable
+};
+
 static int insert_prep(struct path *p) {
         struct t2_rec  irec = {};
         int            idx = p->used;
@@ -4205,6 +4451,12 @@ static int insert_prep(struct path *p) {
                 return path_lock(p);
         }
         p->rung[idx].pos = s.idx;
+        if (UNLIKELY(p->big != NULL && p->data.node == NULL)) {
+                result = data_plan(p);
+                if (UNLIKELY(result != 0)) {
+                        return path_lock(p) ?: result;
+                }
+        }
         do {
                 struct rung *r = &p->rung[idx];
                 page_write(&r->page, p->tx);
@@ -4314,6 +4566,7 @@ static int delete_prep(struct path *p) {
                 return path_lock(p);
         }
         p->rung[idx].pos = s.idx;
+        data_plan_delete(p, &s);
         if (nr(p->rung[idx].page.node) == 1) {
                 for (top = idx; top > 0 && nr(p->rung[top - 1].page.node) == 1; --top) {
                         ;
@@ -4365,7 +4618,18 @@ static int next_prep(struct path *p) {
 
 static int lookup_complete(struct path *p, struct node *n) {
         SLOT_DEFINE(s, NULL);
-        return leaf_search(n, p, &s) ? val_copy(p->rec, n, &s) : -ENOENT;
+        if (!leaf_search(n, p, &s)) {
+                return -ENOENT;
+        }
+        if (UNLIKELY(s.ext)) {
+                int32_t size = data_ref(s.rec.val).size;
+                if (p->rec->vcb == NULL && buf_len(p->rec->val) < size) {
+                        *s.rec.val = (struct t2_buf) { .len = size }; /* Only the size is returned, see val_copy(). */
+                } else if (UNLIKELY(!data_get(p, s.rec.val, false))) {
+                        return 0;
+                }
+        }
+        return val_copy(p->rec, n, &s);
 }
 
 static struct t2_buf *ptr_buf(struct node *n, struct t2_buf *b) {
@@ -4435,13 +4699,16 @@ static int insert_balance(struct path *p) {
 
 static int insert_complete(struct path *p, struct node *n) {
         struct rung *r = &p->rung[p->used];
-        int result = rec_insert(n, r->pos + 1, p->rec, &r->page.cap);
+        int result = rec_insert(n, r->pos + 1, p->rec, p->big != NULL, &r->page.cap);
         EXPENSIVE_ASSERT(is_sorted(n));
         if (result == -ENOSPC) {
                 result = insert_balance(p);
         }
         cookie_complete(p, n);
         path_txadd(p);
+        if (LIKELY(result == 0)) {
+                p->dref.addr = 0; /* The node is used, see path_fini(). */
+        }
         return result;
 }
 
@@ -4470,6 +4737,9 @@ static int delete_complete(struct path *p, struct node *n) {
         rec_delete(n, p->rung[p->used].pos, &p->rung[p->used].page.cap);
         if (!keep(n)) {
                 result = delete_balance(p);
+        }
+        if (UNLIKELY(p->dref.addr != 0)) {
+                data_free(p);
         }
         cookie_complete(p, n);
         path_txadd(p);
@@ -4500,6 +4770,7 @@ static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid
         enum dir          d   = (enum dir)c->dir;
         struct node      *sib = neighbour(p, p->used, d, NONE, true);
         bool              end = false;
+        int32_t           start;
         SLOT_DEFINE(s, n);
         if (EISERR(sib)) {
                 return false;
@@ -4508,14 +4779,22 @@ static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid
                 s.idx++;
         }
         *result = +1;
+        start   = s.idx;
         for (int32_t lim = NCALL(n, nr_nolock(n)); 0 <= s.idx && s.idx < lim; s.idx += d) {
                 NCALL(n, get_nolock(&s));
+                if (UNLIKELY(s.ext && !data_get(p, s.rec.val, false))) {
+                        if (s.idx != start) { /* The next step starts with this record and loads the value. */
+                                p->load = 0;
+                        }
+                        sib = n;
+                        break;
+                }
                 *result = c->op->next(c, &s.rec, p->round, s.idx);
                 if (*result <= 0) {
                         break;
                 }
         }
-        if (*result > 0) {
+        if (*result > 0 && sib != n) {
                 int32_t snr = sib != NULL ? NCALL(sib, nr_nolock(sib)) : 0;
                 if (snr > 0) { /* Only the only leaf can be empty. */
                         s.node = sib;
@@ -4543,9 +4822,18 @@ static int next_complete(struct path *p, struct node *n) {
         struct rung      *r      = &p->rung[p->used];
         struct t2_cursor *c      = (void *)p->rec->vcb;
         int               result = +1;
+        bool              stop   = false;
         SLOT_DEFINE(s, n);
         for (s.idx = r->pos; 0 <= s.idx && s.idx < nr(n); s.idx += c->dir) {
                 NCALL(n, get(&s));
+                if (UNLIKELY(s.ext && !data_get_locked(p, s.rec.val))) { /* As next_nolock(). */
+                        if (s.idx == r->pos) {
+                                return 0;
+                        }
+                        p->load = 0;
+                        stop    = true;
+                        break;
+                }
                 result = c->op->next(c, &s.rec, p->round, s.idx);
                 if (result <= 0) {
                         break;
@@ -4554,7 +4842,7 @@ static int next_complete(struct path *p, struct node *n) {
         for (int i = 0; i < ARRAY_SIZE(c->cached); ++i) {
                 next_cache(c, p, i);
         }
-        if (result > 0) {
+        if (result > 0 && !stop) {
                 struct node *sibling = brother(r, (enum dir)c->dir)->node;
                 if (LIKELY(sibling != NULL && nr(sibling) > 0)) { /* Only the only leaf can be empty. */
                         s.node = sibling;
@@ -4798,11 +5086,16 @@ static int traverse(struct path *p) {
                 if (is_leaf(n)) {
                         if (p->opt == LOOKUP) {
                                 result = COMPLETE(lookup_complete(p, n));
-                                if (LIKELY(path_is_valid(p))) {
+                                if (UNLIKELY(!path_is_valid(p))) {
+                                        path_reset(p);
+                                } else if (UNLIKELY(p->load != 0)) {
+                                        result = data_load(p);
+                                        if (result != 0) {
+                                                break;
+                                        }
+                                } else {
                                         rcu_unlock();
                                         break;
-                                } else {
-                                        path_reset(p);
                                 }
                         } else if (p->opt == INSERT) {
                                 result = PREPARE(p, insert_prep(p)); /* Leaves RCU. */
@@ -4835,7 +5128,14 @@ static int traverse(struct path *p) {
                                         bool valid;
                                         if (next_nolock(p, n, &result, &valid)) {
                                                 if (LIKELY(valid)) {
-                                                        rcu_unlock();
+                                                        if (UNLIKELY(p->load != 0)) {
+                                                                result = data_load(p);
+                                                                if (result == 0) {
+                                                                        continue;
+                                                                }
+                                                        } else {
+                                                                rcu_unlock();
+                                                        }
                                                         break;
                                                 }
                                                 p->locked = ++p->round >= NEXT_ROUNDS;
@@ -4848,6 +5148,13 @@ static int traverse(struct path *p) {
                                 result = PREPARE(p, next_prep(p)); /* Leaves RCU. */
                                 if (LIKELY(result == DONE)) {
                                         result = COMPLETE(next_complete(p, n));
+                                        if (UNLIKELY(p->load != 0)) {
+                                                rcu_lock();
+                                                result = data_load(p);
+                                                if (result == 0) {
+                                                        continue;
+                                                }
+                                        }
                                         break;
                                 } else if (result < 0) {
                                         break;
@@ -4880,6 +5187,9 @@ static int cookie_node_complete(struct path *p, struct node *n) {
                 return -ESTALE;
         }
         found = leaf_search(n, p, &s);
+        if (found && s.ext) {
+                return -ESTALE;
+        }
         switch (p->opt) {
         case LOOKUP:
                 result = found ? val_copy(r, n, &s) : -ENOENT;
@@ -4897,7 +5207,7 @@ static int cookie_node_complete(struct path *p, struct node *n) {
                                 result = traverse_complete(p, 0);
                                 if (LIKELY(result == DONE)) {
                                         if (p->opt == INSERT) {
-                                                result = rec_insert(n, s.idx + 1, r, &rung->page.cap);
+                                                result = rec_insert(n, s.idx + 1, r, false, &rung->page.cap);
                                                 if (result == -ENOSPC) {
                                                         result = -ESTALE;
                                                 }
@@ -4996,8 +5306,9 @@ static int next(struct t2_cursor *c) {
  * key with a child address, than a quarter of an internal node. The formats have 16-bit lengths, see also HEAP_END.
  */
 static bool rec_is_valid(struct t2_tree *t, const struct t2_rec *r) {
-        return  buf_len(r->key) < UINT16_MAX && buf_len(r->val) <= UINT16_MAX &&
-                4 * (int64_t)rec_len(r) < 1ll << t->ttype->ntype(t, 0)->shift &&
+        int64_t vlen = UNLIKELY(rec_is_ext(t, r)) ? SOF(struct dref) : buf_len(r->val);
+        return  buf_len(r->key) < UINT16_MAX && vlen <= HVLEN_MAX &&
+                4 * (buf_len(r->key) + vlen) < 1ll << t->ttype->ntype(t, 0)->shift &&
                 4 * ((int64_t)buf_len(r->key) + SOF(taddr_t)) < 1ll << t->ttype->ntype(t, 1)->shift;
 }
 
@@ -5019,7 +5330,7 @@ int t2_insert(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx) {
         ASSERT(buf_len(r->key) > 0);
         ASSERT(rec_is_valid(t, r));
         eclear();
-        return insert(t, r, tx);
+        return LIKELY(buf_len(r->val) <= t->ttype->mod->vmax) ? insert(t, r, tx) : ERROR(-E2BIG);
 }
 
 int t2_cursor_init(struct t2_cursor *c, struct t2_buf *key) {
@@ -5080,7 +5391,7 @@ int t2_insert_ptr(struct t2_tree *t, void *key, void *scr, int32_t ksize, void *
         ASSERT(thread_registered);
         ASSERT(rec_is_valid(t, &r));
         eclear();
-        return insert(t, &r, tx);
+        return LIKELY(vsize <= t->ttype->mod->vmax) ? insert(t, &r, tx) : ERROR(-E2BIG);
 }
 
 int t2_delete_ptr(struct t2_tree *t, void *key, void *scr, int32_t ksize, struct t2_tx *tx) {
@@ -6447,10 +6758,11 @@ enum {
         SB_ADDR     = 0ull | (SB_SHIFT - TADDR_MIN_SHIFT),
         SB_TREE_ID  = 0,
         SB_NTYPE_ID = MAX_NODE_TYPE - 3,
-        SB_VER      = 2,
+        SB_VER      = 3,
         SB_LL_SHIFT = 11, /* 2048 * 512 == 1MB */
         SB_LL_SIZE  = 1 << SB_LL_SHIFT,
-        SB_LL_NTYPE = SB_NTYPE_ID + 1
+        SB_LL_NTYPE = SB_NTYPE_ID + 1,
+        SB_DATA_NTYPE = SB_NTYPE_ID + 2
 };
 
 #define SB_MAGIC "t2 super-block"
@@ -6609,6 +6921,14 @@ static int seg_init(struct seg *s, struct t2 *mod, bool make) {
                 .name  = "sb",
         };
         node_type_register(mod, &s->sb_ntype);
+        s->data_ntype = (struct t2_node_type) { /* ->shift is 0, see ntype_fits(). */
+                .ops   = &data_ops,
+                .iops  = &data_ops,
+                .id    = SB_DATA_NTYPE,
+                .name  = "data",
+        };
+        node_type_register(mod, &s->data_ntype);
+        mod->vmax = data_vmax(mod);
         result = make ? seg_make_node(mod, SB_TREE_ID, 0, &s->sb_ntype, SB_ADDR) : 0;
         if (result == 0) {
                 s->sb = get(mod, SB_ADDR);
@@ -7916,6 +8236,9 @@ static void counters_print(uint64_t flags) {
                 printf("delete.split:        %10"PRId64"\n", GVAL(delete_split));
                 printf("delete.root:         %10"PRId64"\n", GVAL(delete_root));
                 printf("delete.prefix:       %10"PRId64"\n", GVAL(delete_prefix));
+                printf("data.make:           %10"PRId64"\n", GVAL(data_make));
+                printf("data.free:           %10"PRId64"\n", GVAL(data_free));
+                printf("data.load:           %10"PRId64"\n", GVAL(data_load));
                 printf("hint.hit:            %10"PRId64"\n", GVAL(hint_hit));
                 printf("hint.miss:           %10"PRId64"\n", GVAL(hint_miss));
                 printf("hint.stale:          %10"PRId64"\n", GVAL(hint_stale));
@@ -9558,6 +9881,7 @@ static int shift_one(struct page *dp, struct page *sp, enum dir dir) {
         struct slot   src = { .node = s, .rec = { .key = &key, .val = &val } };
         ASSERT(nr(s) > 0);
         rec_get(&src, utmost(s, dir));
+        dst.ext = src.ext;
         dst.idx = dir == LEFT ? nr(d) : 0;
         NINC(d, shift_one);
         return NCALL(d, insert(&dst, &dp->cap)) ?: (NCALL(s, delete(&src, &sp->cap)), 0);
@@ -10974,7 +11298,7 @@ enum {
 
         HEAP_END      = UINT16_MAX, /* The end mark. */
         HEAP_STALE    = UINT16_MAX, /* The directory has to be rebuilt, see heap_load(). */
-        HHOLE_MAX     = HISIZE + HEAP_END - 1 + UINT16_MAX /* The largest hole. */
+        HHOLE_MAX     = HISIZE + HEAP_END - 1 + HVLEN_MAX /* The largest hole. */
 };
 
 SASSERT(offsetof(struct hitem, klen) == 0);
@@ -10999,12 +11323,16 @@ static int32_t hsize(const struct node *n, int32_t len) { /* The size of the ele
         return nalign(n, HISIZE + len);
 }
 
+static int32_t hvlen(const struct hitem *it) {
+        return it->vlen & HVLEN_MAX;
+}
+
 static int32_t hlen(const struct node *n, const struct hitem *it) { /* The size of the element, including the lengths. */
-        return hsize(n, it->klen + it->vlen);
+        return hsize(n, it->klen + hvlen(it));
 }
 
 static struct hitem hhole(int32_t size) {
-        int32_t vlen = min_32(size - HISIZE, UINT16_MAX);
+        int32_t vlen = min_32(size - HISIZE, HVLEN_MAX);
         ASSERT(HISIZE <= size && size <= HHOLE_MAX);
         return (struct hitem) { .klen = size - HISIZE - vlen, .vlen = vlen };
 }
@@ -11355,12 +11683,14 @@ static int32_t heap_place(struct node *n, int32_t len, int32_t dir, struct cap *
         return heap_append(n, hcnt(n), hend(n), len, cap);
 }
 
-static void heap_put(struct node *n, int32_t off, const struct t2_rec *rec, struct cap *cap) {
+static void heap_put(struct node *n, int32_t off, const struct slot *s, struct cap *cap) {
+        const struct t2_rec *rec = &s->rec;
         struct hitem *it   = n->data + off;
         int32_t       klen = buf_len(rec->key);
         int32_t       vlen = buf_len(rec->val);
+        ASSERT(vlen <= HVLEN_MAX);
         it->klen = klen;
-        it->vlen = vlen;
+        it->vlen = vlen | (s->ext ? HVLEN_EXT : 0);
         memcpy(it->data,        rec->key->addr, klen);
         memcpy(it->data + klen, rec->val->addr, vlen);
         ext_merge(&cap->ext[VAL], off, off + HISIZE + klen + vlen);
@@ -11395,7 +11725,7 @@ static int heap_insert(struct slot *s, struct cap *cap) {
         rec = hat(n, idx); /* heap_place() can move the directory. */
         lmove(n->data + hdirend(n), rec + 1, -HRSIZE);
         *rec = (struct hrec){ .off = at >> nscale(n) };
-        heap_put(n, at, &s->rec, cap);
+        heap_put(n, at, s, cap);
         heads_insert(n, idx, oh->nr, s->rec.key->addr, buf_len(s->rec.key));
         ++oh->nr;
         oh->used += len >> nscale(n);
@@ -11426,7 +11756,7 @@ static int heap_replace(struct slot *s, struct cap *cap) {
                         return at;
                 }
         }
-        heap_put(n, at, &s->rec, cap);
+        heap_put(n, at, s, cap);
         if (len != old) {
                 heap_drop(n, hoff(n, idx), cap); /* heap_place() can move it. hordinal() can walk over the new item. */
                 hat(n, idx)->off = at >> nscale(n);
@@ -11631,7 +11961,8 @@ static void heap_get(struct slot *s) {
         s->rec.key->addr = it->data;
         s->rec.key->len  = it->klen;
         s->rec.val->addr = it->data + it->klen;
-        s->rec.val->len  = it->vlen;
+        s->rec.val->len  = hvlen(it);
+        s->ext = it->vlen & HVLEN_EXT;
         NINC(n, recget);
 }
 
@@ -11647,7 +11978,8 @@ static void heap_get_nolock(struct slot *s) {
         s->rec.key->len  = it->klen;
         buf_clip(s->rec.key, mask, n->data);
         s->rec.val->addr = it->data + it->klen;
-        s->rec.val->len  = it->vlen;
+        s->rec.val->len  = hvlen(it);
+        s->ext = it->vlen & HVLEN_EXT;
         buf_clip(s->rec.val, mask, n->data);
 }
 
@@ -11663,7 +11995,7 @@ static void heap_print(struct node *n) {
                 printf("        %4d %4d %4d %4d: ", i, hoff(n, i), it->klen, it->vlen);
                 range_print(n->data, size, it->data, it->klen);
                 printf(" ");
-                range_print(n->data, size, it->data + it->klen, it->vlen);
+                range_print(n->data, size, it->data + it->klen, hvlen(it));
                 printf("\n");
         }
 }
@@ -11797,7 +12129,8 @@ static bool heap_search(struct node *n, struct path *p, struct slot *out) {
                 key->len  = it->klen;
                 buf_clip(key, mask, orig);
                 val->addr = it->data + it->klen;
-                val->len  = it->vlen;
+                val->len  = hvlen(it);
+                out->ext  = it->vlen & HVLEN_EXT;
                 buf_clip(val, mask, orig);
                 nrec(n, found ? '!' : '/');
         }
@@ -12464,7 +12797,7 @@ struct t2_node *t2_apply(struct t2 *mod, const struct t2_txrec *txr) { /* Replay
                      txr->off > taddr_ssize(txr->addr) - txr->part.len)) {
                 return EPTR(ERROR_INFO(-EIO, "Update out of the node: %"PRIx64" %i.", txr->addr, txr->off));
         } else if (LIKELY(IS_IN(txr->ntype, mod->ntypes) && mod->ntypes[txr->ntype] != NULL &&
-                          mod->ntypes[txr->ntype]->shift == taddr_sshift(txr->addr))) {
+                          ntype_fits(mod->ntypes[txr->ntype], txr->addr))) {
                 struct node *n = take(mod, txr->addr, mod->ntypes[txr->ntype]);
                 if (EISOK(n)) {
                         int result = lock(n, WRITE);
@@ -13157,7 +13490,7 @@ static void *wal_txr_put(void *rec, struct t2_txrec *txr, int32_t rtype, void *e
                         .head  = wal_head(rtype, len),
                         .node  = txr->addr,
                         .off   = txr->off,
-                        .ntype = ((struct node *)txr->node)->ntype->id
+                        .ntype = txr->node != NULL ? ((struct node *)txr->node)->ntype->id : 0
                 };
         }
         ASSERT(wal_rec_data(rec) + len <= end);
@@ -13251,9 +13584,11 @@ static int wal_diff(struct t2_te *engine, struct t2_tx *trax, int nr_updates, st
         for (int i = 0; i < nr_updates; ++i) {
                 for (int j = 0; j < u[i].nr; ++j) {
                         n = (void *)u[i].txr[j].node;
-                        added = wal_node_put(en, n, prev, added, add);
-                        t2_lsnset((void *)n, tx->id);
-                        prev = n;
+                        if (LIKELY(n != NULL)) {
+                                added = wal_node_put(en, n, prev, added, add);
+                                t2_lsnset((void *)n, tx->id);
+                                prev = n;
+                        }
                 }
         }
         sh_add(en->mod, add, added);
@@ -13602,6 +13937,7 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         en->base.maxpaged = &wal_maxpaged;
         en->base.floor    = &wal_floor;
         en->base.clean    = &wal_clean;
+        en->base.room     = &wal_room;
         en->base.wait     = &wal_wait;
         en->base.done     = &wal_done;
         en->base.pinned   = &wal_pinned;
@@ -14321,6 +14657,11 @@ static bool wal_stop(struct t2_te *engine, struct t2_node *nn) {
 }
 
 static void wal_clean(struct t2_te *engine, struct t2_node **nodes, int nr) {
+}
+
+static int32_t wal_room(const struct t2_te *engine) {
+        const struct wal_te *en = COF(engine, struct wal_te, base);
+        return en->buf_size - SOF(struct wal_header) - SOF(struct wal_rec_header); /* See wal_buf_start(). */
 }
 
 /*
@@ -16648,6 +16989,13 @@ static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const stru
                         TREE_CHECK(n, lo == NULL || buf_cmp(lo, &key) <= 0);
                         TREE_CHECK(n, hi == NULL || buf_cmp(&key, hi) < 0);
                 }
+                if (is_leaf(n) && s.ext) {
+                        struct dref  ref = data_ref(s.rec.val);
+                        struct node *d   = get(mod, ref.addr);
+                        TREE_CHECK(n, EISOK(d) && d->ntype == &mod->seg.data_ntype && buf_len(s.rec.val) == SOF(ref) &&
+                                   0 < ref.size && ref.size + SOF(struct header) <= nsize(d));
+                        put(d);
+                }
                 if (!is_leaf(n)) {
                         struct t2_buf next = {};
                         if (i + 1 < nr(n)) {
@@ -17848,7 +18196,7 @@ static void ut_sb_dirty(struct t2 *mod) { /* Without an engine, t2_tree_create()
 }
 
 static void plan_abandon_ut(struct t2_tree *t) { /* Only an executed plan changes ->seq. */
-        struct t2_rec rec = { .key = &zero, .scr = &(struct t2_buf) { .addr = &(uint64_t){ 0 } } };
+        struct t2_rec rec = { .key = &zero, .val = &zero, .scr = &(struct t2_buf) { .addr = &(uint64_t){ 0 } } };
         for (int modify = 0; modify < 2; ++modify) {
                 struct path  p = {};
                 struct node *n;
@@ -17954,6 +18302,302 @@ static void plan_ut() {
         t2_tree_close(t);
         t2_fini(mod);
         utestdone();
+}
+
+/*
+ * External values, see @data. A value is determined by its version: the size and every byte. Most operations are checked
+ * against du.version[], concurrent ones check only that a value is whole.
+ */
+enum {
+        DU_KEYS    = 300,
+        DU_OPS     = 3000,
+        DU_SMALL   = 100,    /* Mostly inline. */
+        DU_MAX     = 200000,
+        DU_CSHIFT  = 15,     /* Few large nodes: evict them. */
+        DU_THREADS = 8,
+        DU_MT_OPS  = 1000
+};
+
+static struct du {
+        struct t2      *mod;
+        struct t2_tree *t;
+        uint64_t        version[DU_KEYS]; /* 0: absent. */
+        uint64_t        next;
+        int64_t         nr;
+        int64_t         prev;
+        bool            exact;
+} du;
+
+static int32_t du_size(uint64_t version) {
+        uint64_t h = ht_hash64(version);
+        return SOF(version) + (h >> 8) % (h % 3 == 0 ? DU_SMALL : h % 3 == 1 ? DU_MAX / 50 : DU_MAX);
+}
+
+static uint8_t du_byte(uint64_t version, int32_t i) {
+        return (version * 31 + i * 7) ^ (i >> 8);
+}
+
+static int32_t du_fill(uint8_t *val, uint64_t version) {
+        int32_t size = du_size(version);
+        for (int32_t i = SOF(version); i < size; ++i) {
+                val[i] = du_byte(version, i);
+        }
+        memcpy(val, &version, sizeof version);
+        return size;
+}
+
+static uint64_t du_check_val(const struct t2_buf *val) {
+        uint64_t version = 0;
+        uint8_t  bad     = 0;
+        ASSERT(buf_len(val) >= SOF(version));
+        memcpy(&version, val->addr, sizeof version);
+        ASSERT(version != 0 && buf_len(val) == du_size(version));
+        for (int32_t i = SOF(version); i < buf_len(val); ++i) {
+                bad |= ((uint8_t *)val->addr)[i] ^ du_byte(version, i);
+        }
+        ASSERT(bad == 0);
+        return version;
+}
+
+static void du_vcb(struct t2_buf *val, void *arg) {
+        struct t2_buf *out = arg;
+        memcpy(out->addr, val->addr, buf_len(val));
+        out->len = val->len;
+}
+
+static int du_lookup(uint64_t id, uint8_t *area, int32_t size, struct t2_buf *val) {
+        uint64_t      key = htobe64(id);
+        uint64_t      scr;
+        struct t2_buf kb  = BUF_VAL(key);
+        struct t2_buf sb  = BUF_VAL(scr);
+        struct t2_rec rec = { .key = &kb, .scr = &sb, .val = val };
+        int           result;
+        *val = (struct t2_buf) { .addr = area, .len = size };
+        if (size >= DU_MAX + DU_SMALL && rand() % 2 == 0) {
+                rec.val = NULL;
+                rec.vcb = &du_vcb;
+                rec.arg = val;
+                result  = t2_lookup(du.t, &rec);
+        } else {
+                result = t2_lookup(du.t, &rec);
+                if (result == 0) { /* A successful lookup does not change ->len. */
+                        uint64_t version;
+                        memcpy(&version, area, sizeof version);
+                        val->len = du_size(version);
+                }
+        }
+        return result;
+}
+
+static int du_insert(uint64_t id, uint8_t *area, uint64_t version, struct t2_tx *tx) {
+        uint64_t key  = htobe64(id);
+        uint64_t scr;
+        int32_t  size = du_fill(area, version);
+        return WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, SOF(key), area, size, tx));
+}
+
+static int du_delete(uint64_t id, struct t2_tx *tx) {
+        uint64_t key = htobe64(id);
+        uint64_t scr;
+        return WITH_TX(du.mod, tx, t2_delete_ptr(du.t, &key, &scr, SOF(key), tx));
+}
+
+static int du_next(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
+        uint64_t id;
+        if (buf_len(rec->key) == 0) { /* Inserted by t2_tree_create(). */
+                return +1;
+        }
+        ASSERT(buf_len(rec->key) == SOF(id));
+        if (du.exact) { /* Otherwise, the record can be inconsistent, until the round is known to be valid. */
+                ASSERT(round == 0);
+                memcpy(&id, rec->key->addr, sizeof id);
+                id = be64toh(id);
+                ASSERT(id < DU_KEYS && du.version[id] == du_check_val(rec->val));
+                ASSERT(du.nr == 0 || (c->dir == T2_MORE ? du.prev < (int64_t)id : du.prev > (int64_t)id));
+                du.prev = id;
+                ++du.nr;
+        }
+        return +1;
+}
+
+static int du_scan(enum t2_dir dir) {
+        uint64_t            start = dir == T2_MORE ? 0 : ~0ull;
+        uint64_t            cur;
+        uint64_t            scr;
+        struct t2_buf       kb    = BUF_VAL(start);
+        struct t2_cursor_op op    = { .next = &du_next };
+        struct t2_cursor    c     = { .dir = dir, .curkey = BUF_VAL(cur), .scr = BUF_VAL(scr), .tree = du.t, .op = &op };
+        int                 result;
+        if (du.exact) {
+                du.nr = 0;
+        }
+        t2_cursor_init(&c, &kb);
+        while ((result = t2_cursor_next(&c)) > 0) {
+                ;
+        }
+        t2_cursor_fini(&c);
+        return result;
+}
+
+static void du_check(uint8_t *area) {
+        int64_t nr = COUNT(i, DU_KEYS, du.version[i] != 0);
+        for (int i = 0; i < DU_KEYS; ++i) {
+                struct t2_buf val;
+                int           result = du_lookup(i, area, DU_MAX + DU_SMALL, &val);
+                ASSERT(result == (du.version[i] != 0 ? 0 : -ENOENT));
+                ASSERT(result == 0 ? du_check_val(&val) == du.version[i] : true);
+        }
+        ASSERT(du_scan(T2_MORE) == 0 && du.nr == nr);
+        ASSERT(du_scan(T2_LESS) == 0 && du.nr == nr);
+        ASSERT(tree_check(du.t) == nr + 1);
+}
+
+static void du_ops(uint8_t *area, struct t2_tx *tx, int fail, struct plan_ut *gap) {
+        for (int i = 0; i < DU_OPS; ++i) {
+                uint64_t id     = rand() % DU_KEYS;
+                bool     has    = du.version[id] != 0;
+                bool     insert = rand() % 2;
+                int      rate   = fail > 0 ? 1 + rand() % fail : 0;
+                int      result;
+                if (rand() % 4 == 0) {
+                        struct t2_buf val;
+                        int32_t       size = has ? du_size(du.version[id]) : 0;
+                        bool          cut  = has && rand() % 2;
+                        result = SAFE_ALLOC(du_lookup(id, area, cut ? size - 1 : rand() % 2 ? size : DU_MAX + DU_SMALL, &val));
+                        ASSERT(result == (has ? cut ? -ENAMETOOLONG : 0 : -ENOENT));
+                        ASSERT(has ? buf_len(&val) == size && (cut || du_check_val(&val) == du.version[id]) : true);
+                        continue;
+                }
+                plan_gap = gap;
+                result = FAIL_ALLOC(rate, insert ? du_insert(id, area, ++du.next, tx) : du_delete(id, tx));
+                plan_gap = NULL;
+                ASSERT(result == (has == insert ? (insert ? -EEXIST : -ENOENT) : 0) || (fail > 0 && result == -ENOMEM));
+                if (result == 0) {
+                        du.version[id] = insert ? du.next : 0;
+                }
+                if (i % (DU_OPS / 4) == 0) {
+                        SAFE_ALLOC((du_check(area), 0));
+                }
+        }
+        SAFE_ALLOC((du_check(area), 0));
+        eclear();
+}
+
+static void *du_thread(void *arg) {
+        int           idx  = (long)arg;
+        unsigned      seed = idx + 1;
+        uint8_t      *area = SAFE_ALLOC(mem_alloc(DU_MAX + DU_SMALL));
+        struct t2_tx *tx   = NULL;
+        t2_thread_register(du.mod, "ut");
+        if (TRANSACTIONS && du.mod->te != NULL) {
+                tx = t2_tx_make(du.mod);
+        }
+        for (int i = 0; i < DU_MT_OPS; ++i) {
+                uint64_t id = rand_r(&seed) % 40; /* Contention. */
+                int      op = rand_r(&seed) % 8;
+                int      result;
+                if (op < 3) {
+                        result = du_insert(id, area, ((uint64_t)idx + 1) << 32 | i, tx);
+                        ASSERT(result == 0 || result == -EEXIST);
+                } else if (op < 5) {
+                        result = du_delete(id, tx);
+                        ASSERT(result == 0 || result == -ENOENT);
+                } else if (op < 7 || i % 16 != 0) {
+                        struct t2_buf val;
+                        result = du_lookup(id, area, DU_MAX + DU_SMALL, &val);
+                        ASSERT(result == 0 || result == -ENOENT);
+                        ASSERT(result == 0 ? du_check_val(&val) != 0 : true);
+                } else {
+                        result = du_scan(i % 32 == 0 ? T2_MORE : T2_LESS);
+                        ASSERT(result == 0);
+                }
+        }
+        if (tx != NULL) {
+                t2_tx_done(du.mod, tx);
+        }
+        t2_thread_degister(du.mod);
+        mem_free(area);
+        return NULL;
+}
+
+static void data_ut_with(struct t2_te *(*te)(bool make)) {
+        uint8_t        *area = SAFE_ALLOC(mem_alloc((1 << (TADDR_MIN_SHIFT + TADDR_SIZE_MASK)) + 1));
+        struct t2_tx   *tx   = NULL;
+        struct plan_ut  gap  = { .rate = 2 };
+        struct t2_tree *other;
+        pthread_t       tid[DU_THREADS];
+        uint32_t        id;
+        ASSERT(area != NULL);
+        utest("init");
+        du     = (struct du) { .exact = true };
+        du.mod = T2_INIT(ut_storage, te != NULL ? (*te)(true) : NULL, HT_SHIFT, DU_CSHIFT, ttypes, ntypes);
+        if (te != NULL) {
+                tx = t2_tx_make(du.mod);
+        }
+        du.t = WITH_TX(du.mod, tx, t2_tree_create(&ttype, tx));
+        ASSERT(EISOK(du.t));
+        other = WITH_TX(du.mod, tx, t2_tree_create(&ttype, tx));
+        ASSERT(EISOK(other));
+        utest("limit");
+        {
+                uint64_t      key  = 0;
+                uint64_t      scr;
+                int32_t       vmax = du.mod->vmax;
+                ASSERT(vmax > DU_MAX);
+                ASSERT(WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, SOF(key), area, vmax + 1, tx)) == -E2BIG);
+                eclear();
+                memset(area, '#', vmax);
+                ASSERT(WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, SOF(key), area, vmax, tx)) == 0);
+                memset(area, 0, vmax);
+                ASSERT(t2_lookup_ptr(du.t, &key, &scr, SOF(key), area, vmax) == 0 && FORALL(i, vmax, area[i] == '#'));
+                ASSERT(du_delete(0, tx) == 0);
+        }
+        utest("ops");
+        du_ops(area, tx, 0, NULL);
+        utest("gaps");
+        gap.other = SAFE_ALLOC(get(du.mod, other->root));
+        du_ops(area, tx, 0, &gap);
+        put(gap.other);
+        t2_tree_close(other);
+        if (te == NULL) { /* The log does not expect failures. */
+                utest("alloc");
+                du_ops(area, tx, 4, NULL);
+        }
+        utest("reopen");
+        id = du.t->id;
+        if (te != NULL) {
+                t2_tx_done(du.mod, tx);
+        } else {
+                ut_sb_dirty(du.mod);
+        }
+        t2_tree_close(du.t);
+        t2_fini(du.mod);
+        du.mod = T2_INIT_MAKE(ut_storage, te != NULL ? (*te)(false) : NULL, HT_SHIFT, DU_CSHIFT, ttypes, ntypes, false);
+        du.t   = t2_tree_open(&ttype, id);
+        ASSERT(EISOK(du.t));
+        ASSERT(du_scan(T2_LESS) == 0 && du.nr == COUNT(i, DU_KEYS, du.version[i] != 0)); /* Nothing is cached. */
+        du_check(area);
+        utest("mt");
+        du.exact = false;
+        for (int i = 0; i < DU_THREADS; ++i) {
+                NOFAIL(pthread_create(&tid[i], NULL, &du_thread, (void *)(long)i));
+        }
+        for (int i = 0; i < DU_THREADS; ++i) {
+                NOFAIL(pthread_join(tid[i], NULL));
+        }
+        (void)tree_check(du.t);
+        utest("fini");
+        t2_tree_close(du.t);
+        t2_fini(du.mod);
+        mem_free(area);
+        utestdone();
+}
+
+static void data_ut() {
+        if (ntype.ops != &heap_ops || !usuite("data")) {
+                return;
+        }
+        data_ut_with(NULL);
 }
 
 enum { POOL_UT_SHIFT = 14 };
@@ -19163,6 +19807,17 @@ static void wal_ut() {
         return; /* TODO: Restore. */
 }
 
+static struct t2_te *data_ut_te(bool make) {
+        return wprep(FLAGS | (make ? MAKE : 0));
+}
+
+static void data_tx_ut() {
+        if (ntype.ops != &heap_ops || !usuite("data-tx")) {
+                return;
+        }
+        data_ut_with(&data_ut_te);
+}
+
 static void ut_with_tx(void (*ut)(struct t2 *, struct t2_tx *), const char *label) {
         if (!usuite(label))
                 return;
@@ -19202,8 +19857,8 @@ static struct seg_state cseg = {};
 
 struct ct_val {
         uint64_t h;
-        int8_t   nr;
-        char     load[7];
+        int32_t  nr;
+        char     load[6000]; /* Some of the values are external, see ct_val_nr(). */
 };
 
 struct ct_key {
@@ -19214,15 +19869,20 @@ struct ct_key {
         char     load[7];
 };
 
+static int32_t ct_val_nr(uint64_t h) {
+        int rate = cseg.mode == CHECK ? 1 << 12 : 1 << 4; /* The emulated storage is slow with many large nodes. */
+        return h % rate != 0 || ntype.ops != &heap_ops ? h % 7 : (h >> 8) % SOF(((struct ct_val *)NULL)->load);
+}
+
 static void makerec(uint64_t threadno, uint64_t idx, struct ct_key *key, int *ksize, struct ct_val *val, int *vlen) {
         memset(key, 0, sizeof *key);
-        memset(val, 0, sizeof *val);
         key->tno = htobe16(threadno);
         key->idx = htobe64(idx);
         key->h   = ht_hash64(6 + threadno + (idx << 17));
         key->nr  = idx % SOF(key->load);
         val->h   = key->h;
-        val->nr  = val->h % SOF(val->load);
+        val->nr  = ct_val_nr(val->h);
+        memset(val->load, (uint8_t)(val->h >> 24), val->nr);
         *vlen = offsetof(struct ct_val, load[val->nr]);
         *ksize = offsetof(struct ct_key, load[key->nr]);
 }
@@ -19232,7 +19892,7 @@ static bool checkrec(struct ct_key *key, struct ct_val *val) {
         return  key->h == ht_hash64(6 + be16toh(key->tno) + (idx << 17)) &&
                 val->h == key->h &&
                 key->nr == (int8_t)(idx    % SOF(key->load)) &&
-                val->nr == (int8_t)(val->h % SOF(val->load));
+                val->nr == ct_val_nr(val->h) && FORALL(i, val->nr, (uint8_t)val->load[i] == (uint8_t)(val->h >> 24));
 }
 
 /* Assertion checked in an optimised build. */
@@ -19885,6 +20545,9 @@ static void wal_ut() {
 static void wal_open_ut() {
 }
 
+static void data_tx_ut() {
+}
+
 static void ut_with_tx(void (*ut)(struct t2 *, struct t2_tx *), const char *label) {
 }
 
@@ -20503,6 +21166,7 @@ static void ut() {
         cookie_ut();
         error_ut();
         plan_ut();
+        data_ut();
         retire_ut();
         pool_ut();
         oom_ut();
@@ -20513,6 +21177,7 @@ static void ut() {
         sb_ut();
         wal_ut();
         wal_open_ut();
+        data_tx_ut();
         stress_ut_tx();
         delete_ut_tx();
         gdelete_ut_tx();

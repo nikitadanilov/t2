@@ -158,6 +158,7 @@ struct t2_te { /* Transaction engine. */
         lsn_t         (*floor)   (struct t2_te *te); /* No node to be queued for write-back has a smaller lsn. */
         void          (*clean)   (struct t2_te *te, struct t2_node **nodes, int nr);
         void          (*print)   (struct t2_te *te);
+        int32_t       (*room)    (const struct t2_te *te); /* Optional: how much a transaction can log. */
         int           (*ll_reserve)(struct t2_te *te, struct t2_tx *tx, int32_t nodes);
         void          (*ll_add)    (struct t2_te *te, struct t2_tx *tx, int16_t user, const struct t2_buf *rec);
         const char     *name;
@@ -201,7 +202,7 @@ enum t2_txr_op {
 };
 
 struct t2_txrec { /* Transaction log record. */
-        struct t2_node *node;
+        struct t2_node *node; /* NULL if a deallocated node is not cached. */
         taddr_t         addr;
         int16_t         ntype;
         int32_t         off;
