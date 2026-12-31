@@ -1538,6 +1538,7 @@ static void cookie_invalidate(uint64_t *addr);
 static void cookie_make(uint64_t *addr);
 static void cookie_complete(struct path *p, struct node *n);
 static void cookie_load(uint64_t *addr, struct t2_cookie *k);
+static void mutex_adaptive_init(pthread_mutex_t *lock);
 static void mutex_lock(pthread_mutex_t *lock);
 static void mutex_unlock(pthread_mutex_t *lock);
 static int thread_start(pthread_t *thread, void *(*func)(void *), void *arg);
@@ -8581,6 +8582,17 @@ static void signal_fini() {
         }
 }
 
+/* A mutex that spins a little before it sleeps, where available. For short critical sections. */
+static void mutex_adaptive_init(pthread_mutex_t *lock) {
+        pthread_mutexattr_t attr;
+        NOFAIL(pthread_mutexattr_init(&attr));
+#if defined(PTHREAD_ADAPTIVE_MUTEX_INITIALIZER_NP) /* PTHREAD_MUTEX_ADAPTIVE_NP is an enum constant. */
+        NOFAIL(pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_ADAPTIVE_NP));
+#endif
+        NOFAIL(pthread_mutex_init(lock, &attr));
+        NOFAIL(pthread_mutexattr_destroy(&attr));
+}
+
 static void mutex_lock(pthread_mutex_t *lock) {
         NOFAIL(pthread_mutex_lock(lock));
 }
@@ -13993,7 +14005,7 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
         CDS_INIT_LIST_HEAD(&en->full);
         CDS_INIT_LIST_HEAD(&en->inflight);
         NOFAIL(pthread_mutex_init(&en->lock, NULL));
-        NOFAIL(pthread_mutex_init(&en->curlock, NULL));
+        mutex_adaptive_init(&en->curlock);
         NOFAIL(pthread_cond_init(&en->logwait, NULL));
         NOFAIL(pthread_cond_init(&en->bufwait, NULL));
         NOFAIL(pthread_cond_init(&en->bufwrite, NULL));
