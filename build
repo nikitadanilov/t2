@@ -273,17 +273,22 @@ function bft() {
     repo_dir=bf-tree-src
     manifest="bftree-bn-adapter/Cargo.toml"
     warn_prefix="bf-tree adapter build skipped:"
+    # Later revisions have another snapshot interface and modify a snapshot opened for reading.
+    revision=404db61382e35efb60c243403aa0fe5a83748046
+    patch="$PWD/bftree-bn-adapter/bf-tree.patch"
     if [ ! -d "$repo_dir" ] ;then
         run git clone https://github.com/microsoft/bf-tree.git "$repo_dir"
         if [ $? != 0 ] ;then
             echo "$warn_prefix cannot clone '$repo_dir'."
             return 0
         fi
-    else
-        # Not run(): a failed update (e.g., local changes in $repo_dir) must not abort the build.
-        if ! git -C "$repo_dir" pull --ff-only >/dev/null 2>&1 ;then
-            echo "bf-tree: cannot update '$repo_dir' (local changes or no network), using it as is."
-        fi
+    fi
+    # Not run(): a failure (e.g., local changes in $repo_dir) must not abort the build.
+    if ! git -C "$repo_dir" checkout -q "$revision" ;then
+        echo "bf-tree: cannot check $revision out in '$repo_dir', using it as is."
+    fi
+    if ! git -C "$repo_dir" apply --reverse --check "$patch" 2>/dev/null && ! git -C "$repo_dir" apply "$patch" ;then
+        echo "bf-tree: cannot apply '$patch', concurrent insertions can fail."
     fi
     if [ ! -f "$manifest" ] ;then
         echo "$warn_prefix expected local adapter manifest '$manifest' was not found."

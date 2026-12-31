@@ -75,9 +75,9 @@ multiple backends):
     $ ./build -d -B bftree -B rocksdb
 
 For the experimental `bftree` backend, the build script clones
-`https://github.com/microsoft/bf-tree.git` into `bf-tree-src` (or updates the
-existing clone), builds the local `bftree-bn-adapter` crate against that source
-and copies the resulting shared library (`libbftree_bn.so` or
+`https://github.com/microsoft/bf-tree.git` into `bf-tree-src`, checks a fixed
+revision out, applies `bftree-bn-adapter/bf-tree.patch`, builds the local
+`bftree-bn-adapter` crate against that source and copies the resulting shared library (`libbftree_bn.so` or
 `libbftree_bn.dylib`) into the repository root. This needs `cargo`, which the
 script does not install. If the adapter build fails, `bn` is still built and an
 existing adapter library is kept.
