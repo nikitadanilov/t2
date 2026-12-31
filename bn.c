@@ -320,9 +320,6 @@ static void bdone(struct benchmark *b) {
                         mem_free(g->thread.choice);
                         mem_free(g->thread.rt);
                 }
-                NOFAIL(pthread_mutex_destroy(&ph->lock));
-                NOFAIL(pthread_cond_destroy(&ph->cond));
-                NOFAIL(pthread_cond_destroy(&ph->start));
                 mem_free(ph->group);
         }
         mem_free(b->phase);
