@@ -46,7 +46,11 @@ case "$platform" in ####################### Linux #############################
         # fails ("cannot allocate memory in static TLS block") once other libraries have used glibc's static surplus.
         # libt2-dl.so is for dlopen(): TLS descriptors, if the compiler has them, are cheaper than __tls_get_addr().
         LIB_CFLAGS='-ftls-model=initial-exec'
-        if echo 'int x;' | $CC -mtls-dialect=gnu2 -x c -c - -o /dev/null 2>/dev/null ;then
+        # On x86-64 glibc before 2.40 loses vector registers in the first access of a thread (sourceware bug 31372),
+        # whilst the compiler assumes that they survive.
+        glibc="$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d' ' -f2)"
+        if [ -n "$glibc" ] && printf '2.40\n%s\n' "$glibc" | sort -V -C &&
+           echo 'int x;' | $CC -mtls-dialect=gnu2 -x c -c - -o /dev/null 2>/dev/null ;then
             LIB_DL_CFLAGS='-mtls-dialect=gnu2'
         fi
         cadd '#define ON_LINUX  (1)'
