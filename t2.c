@@ -1856,7 +1856,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         if (!conf_is_valid(conf) || (conf->te != NULL && !wal_is_valid(conf->te))) {
                 return EPTR(-EINVAL);
         }
-        mod = mem_alloc(sizeof *mod);
+        mod = mem_alloc_align(sizeof *mod, alignof(struct t2));
         if (mod == NULL) {
                 mem_free(mod);
                 return EPTR(-ENOMEM);
@@ -5536,7 +5536,7 @@ static int cache_init0(struct t2 *mod, const struct t2_conf *conf) {
         /* First allocate everything, then start all the threads. */
         buhund_nr = 1 << conf->cache_buhund_shift;
         c->buhund_shift = conf->cache_buhund_shift;
-        c->buhund = mem_alloc(buhund_nr * sizeof c->buhund[0]);
+        c->buhund = mem_alloc_align(buhund_nr * sizeof c->buhund[0], alignof(struct shepherd));
         if (c->buhund == NULL) {
                 return ERROR(-ENOMEM);
         }
@@ -5548,7 +5548,7 @@ static int cache_init0(struct t2 *mod, const struct t2_conf *conf) {
         }
         briard_nr = 1 << conf->cache_briard_shift;
         c->briard_shift = conf->cache_briard_shift;
-        c->briard = mem_alloc(briard_nr * sizeof c->briard[0]);
+        c->briard = mem_alloc_align(briard_nr * sizeof c->briard[0], alignof(struct shepherd));
         if (c->briard == NULL) {
                 return ERROR(-ENOMEM);
         }
@@ -5560,7 +5560,7 @@ static int cache_init0(struct t2 *mod, const struct t2_conf *conf) {
         }
         sh_nr = 1 << conf->cache_shepherd_shift;
         c->sh_shift = conf->cache_shepherd_shift;
-        c->sh = mem_alloc(sh_nr * sizeof c->sh[0]);
+        c->sh = mem_alloc_align(sh_nr * sizeof c->sh[0], alignof(struct shepherd));
         if (c->sh == NULL) {
                 return ERROR(-ENOMEM);
         }
@@ -6600,7 +6600,7 @@ static __thread struct iocache_ctx {
 static int iocache_init(struct iocache *ioc, int32_t shift) {
         ioc->shift = shift;
         if (IOCACHE && shift > 0) {
-                ioc->entry = mem_alloc(sizeof ioc->entry[0] << shift);
+                ioc->entry = mem_alloc_align(sizeof ioc->entry[0] << shift, alignof(struct ioc_aligned));
                 if (ioc->entry != NULL) {
                         ioc->level = ZSTD_CLEVEL_DEFAULT; /* TODO: ZSTD_defaultCLevel() in zstd v1.5.0. */
                         for (int i = 0; i < ARRAY_SIZE(ioc->bound); ++i) {
@@ -7975,6 +7975,7 @@ static void *mem_alloc_align(size_t size, int alignment) {
         }
 }
 
+/* Only for types without alignas(MAX_CACHELINE): malloc() of glibc aligns to 16 bytes, unlike that of tcmalloc. */
 static void *mem_alloc(size_t size) {
         if (UT && ut_mem_alloc_fail()) {
                 return NULL;
@@ -13132,7 +13133,7 @@ static uint32_t wal_header_crc(const struct wal_header *h) {
 enum { DIRECTIO_ALIGNMENT = 512 };
 
 static int wal_buf_alloc(struct wal_te *en) {
-        struct wal_buf   *buf  = mem_alloc(sizeof *buf);
+        struct wal_buf   *buf  = mem_alloc_align(sizeof *buf, alignof(struct wal_buf));
         void             *data = en->directio ? mem_alloc_align(en->buf_size, DIRECTIO_ALIGNMENT) : mem_alloc(en->buf_size);
         struct t2_ll_buf *lb   = ll_buf_alloc();
         if (LIKELY(buf != NULL && data != NULL && lb != NULL)) {
@@ -13951,7 +13952,7 @@ static struct t2_te *wal_prep(const char *logname, int nr_bufs, int buf_size, in
                               uint64_t sync_nob, lsn_t log_size, int reserve_quantum,
                               int threshold_paged, int threshold_page, int threshold_log_syncd,
                               int threshold_log_sync, int ready_lo, bool directio, bool crc) {
-        struct wal_te   *en     = mem_alloc(sizeof *en);
+        struct wal_te   *en     = mem_alloc_align(sizeof *en, alignof(struct wal_te));
         pthread_t       *ws     = mem_alloc(workers * sizeof ws[0]);
         int             *fd     = mem_alloc((1 << log_shift) * sizeof fd[0]);
         int              pshift = ilog2(nr_bufs) + 1;
