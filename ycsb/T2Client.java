@@ -92,9 +92,6 @@ public class T2Client extends DB {
     boolean sync = flag("t2.sync", false);
     int cshift = number("t2.cacheshift", 22, 10, 40);
     table = getProperties().getProperty("table", "usertable");
-    if (sync && !wal) {
-      throw new DBException("t2.sync needs t2.wal");
-    }
     try {
       Files.createDirectories(dir);
       if (Files.exists(meta)) { /* The size of the nodes cannot be changed. */
@@ -104,12 +101,22 @@ public class T2Client extends DB {
         if (!table.equals(saved.getProperty("table"))) {
           throw new DBException(dir + " has table " + saved.getProperty("table") + ", not " + table);
         }
+        /* Without the log, updates that a crash left only there would be lost, and the tree can be inconsistent. */
+        boolean made = Boolean.parseBoolean(saved.getProperty("wal", "" + wal));
+        if (wal != made && getProperties().getProperty("t2.wal") != null) {
+          throw new DBException(dir + " was created with t2.wal=" + made);
+        }
+        wal = made;
       } else {
         saved.setProperty("id", "0");
         saved.setProperty("table", table);
+        saved.setProperty("wal", "" + wal);
         saved.setProperty("leaf", "" + number("t2.leafshift", 14, 9, 20));
         saved.setProperty("twig", "" + number("t2.twigshift", 14, 9, 20));
         saved.setProperty("internal", "" + number("t2.internalshift", 14, 9, 20));
+      }
+      if (sync && !wal) {
+        throw new DBException("t2.sync needs t2.wal");
       }
       int id = Integer.parseInt(saved.getProperty("id"));
       long result = open(dir.toString(), id, Integer.parseInt(saved.getProperty("leaf")),

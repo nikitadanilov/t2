@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import site.ycsb.ByteIterator;
 import site.ycsb.DB;
+import site.ycsb.DBException;
 import site.ycsb.Status;
 import site.ycsb.StringByteIterator;
 
@@ -184,6 +185,22 @@ public final class T2ClientTest {
     check(caught == 10, "null checks: " + caught);
   }
 
+  /** The store remembers whether it has a log. */
+  private static void wal(Properties properties) throws Exception {
+    Properties other = new Properties();
+    other.putAll(properties);
+    other.setProperty("t2.wal", "" + !Boolean.parseBoolean(properties.getProperty("t2.wal")));
+    boolean refused = false;
+    try {
+      with(other, db -> { });
+    } catch (DBException e) {
+      refused = true;
+    }
+    check(refused, "opened with another t2.wal");
+    other.remove("t2.wal");
+    with(other, db -> scan(db, 0, 100, 100));
+  }
+
   private static void suite(Path dir, String... pairs) throws Exception {
     Properties properties = new Properties();
     properties.setProperty("t2.dir", dir.toString());
@@ -201,6 +218,7 @@ public final class T2ClientTest {
           expect(Status.OK, db.insert(TABLE, "shared" + i, fields("f", "v")), "insert");
         }
       });
+    wal(properties);
     concurrent(properties); /* The store is re-opened, here and below. */
     with(properties, db -> {
         scan(db, 0, 100, 100);

@@ -121,7 +121,8 @@ binding:
 - `t2.cacheshift` (22): the cache takes at most `512 << cacheshift` bytes;
 - `t2.leafshift`, `t2.twigshift`, `t2.internalshift` (14): binary logarithms of
   node sizes. They matter only when the store is created;
-- `t2.wal` (`true`): use the write-ahead log;
+- `t2.wal` (`true`): use the write-ahead log. An existing store keeps the setting that
+  it was created with, and does not open with the other one;
 - `t2.sync` (`false`): an update waits until its log record is on the storage;
 - `t2.buffer` (1048576): the size of the buffer of each thread. A record has to
   fit in it.
