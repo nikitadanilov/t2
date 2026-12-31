@@ -866,11 +866,18 @@ static int t_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, en
 
 #if USE_ROCKSDB
 
+enum { BLOOM_BITS = 10 }; /* Per key, about 1% of false positives. */
+
 static void r_mount(struct benchmark *b) {
-        rocksdb_options_t *opts = rocksdb_options_create();
+        rocksdb_options_t                   *opts  = rocksdb_options_create();
+        rocksdb_block_based_table_options_t *table = rocksdb_block_based_options_create();
+        rocksdb_cache_t                     *cache = rocksdb_cache_create_lru(512ull << cache_shift); /* As t2, see t2_conf::cshift. */
         rocksdb_options_set_create_if_missing(opts, 1);
         rocksdb_options_set_manual_wal_flush(opts, 1);
         rocksdb_options_set_compression(opts, rocksdb_snappy_compression);
+        rocksdb_block_based_options_set_block_cache(table, cache);
+        rocksdb_block_based_options_set_filter_policy(table, rocksdb_filterpolicy_create_bloom_full(BLOOM_BITS)); /* Takes it over. */
+        rocksdb_options_set_block_based_table_factory(opts, table);
         char *err = NULL;
         const char *dbname = getenv("BN_ROCKSDB_DB") ?: "testdb";
         b->kv.u.r.db = rocksdb_open(opts, dbname, &err);
@@ -880,6 +887,9 @@ static void r_mount(struct benchmark *b) {
         }
         free(err);
         err = NULL;
+        rocksdb_cache_destroy(cache); /* The database has its own references. */
+        rocksdb_block_based_options_destroy(table);
+        rocksdb_options_destroy(opts);
         b->kv.u.r.wo = rocksdb_writeoptions_create();
         b->kv.u.r.ro = rocksdb_readoptions_create();
 }
