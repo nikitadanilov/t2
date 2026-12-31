@@ -595,6 +595,7 @@ struct node_type_ops {
         int32_t (*nr_nolock) (const struct node *n); /* For racing readers: the result keeps get_nolock() in the node. */
         void    (*get_nolock)(struct slot *);        /* For racing readers: the record is clipped to the node. */
         void    (*replay)    (struct node *);        /* Optional: a log record was applied to the node. */
+        int32_t   inline_max; /* The largest value a leaf can hold. 0: slot.ext is not supported, see @data. */
 };
 
 enum t2_initialisation_stage {
@@ -903,8 +904,8 @@ struct scratch { /* A per-thread buffer, see scratch_reserve() and compact_reser
 };
 
 enum {
-        HVLEN_EXT = 1 << 15, /* Set in hitem.vlen of an item with an external value, see @data. */
-        HVLEN_MAX = HVLEN_EXT - 1
+        VLEN_EXT = 1 << 15, /* Set in ->vlen of odir and heap items with an external value, see @data. */
+        VLEN_MAX = VLEN_EXT - 1
 };
 
 struct dref { /* The place of an external value, see @data. */
@@ -4263,11 +4264,10 @@ static int plan_enter(struct path *p) {
  * under RCU has only to check that the leaf did not change: while the leaf refers to the node, it is not freed.
  */
 
-static const struct node_type_ops *data_format = &heap_ops; /* The only format of leaves that supports external values. */
-
 static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r) {
-        const struct t2_node_type *nt = t->ttype->ntype(t, 0);
-        return UNLIKELY(4 * (int64_t)rec_len(r) >= 1ll << nt->shift || buf_len(r->val) > HVLEN_MAX) && nt->ops == data_format;
+        const struct t2_node_type *nt  = t->ttype->ntype(t, 0);
+        int32_t                    max = nt->ops->inline_max;
+        return UNLIKELY(4 * (int64_t)rec_len(r) >= 1ll << nt->shift || buf_len(r->val) > max) && max != 0;
 }
 
 enum { DATA_CACHE_SHIFT = 4 }; /* A value takes at most 1/16 of the cache. */
@@ -5307,7 +5307,7 @@ static int next(struct t2_cursor *c) {
  */
 static bool rec_is_valid(struct t2_tree *t, const struct t2_rec *r) {
         int64_t vlen = UNLIKELY(rec_is_ext(t, r)) ? SOF(struct dref) : buf_len(r->val);
-        return  buf_len(r->key) < UINT16_MAX && vlen <= HVLEN_MAX &&
+        return  buf_len(r->key) < UINT16_MAX && vlen <= UINT16_MAX &&
                 4 * (buf_len(r->key) + vlen) < 1ll << t->ttype->ntype(t, 0)->shift &&
                 4 * ((int64_t)buf_len(r->key) + SOF(taddr_t)) < 1ll << t->ttype->ntype(t, 1)->shift;
 }
@@ -9280,8 +9280,19 @@ static void buf_free(struct t2_buf *b) {
 
 struct dir_element {
         int32_t koff; /* Start of the key. */
-        int32_t voff; /* End of the value. */
+        int32_t voff; /* End of the value, and SVOFF_EXT. */
 } PACKED;
+
+/* The value of the record i starts at the entry i + 1, which has this bit if the value is external, see @data. */
+enum { SVOFF_EXT = 1 << 30 };
+
+static int32_t svoff(const struct dir_element *del) {
+        return del->voff & ~SVOFF_EXT;
+}
+
+static bool sext(const struct dir_element *del) {
+        return del->voff & SVOFF_EXT;
+}
 
 struct sheader { /* Simple node format. */
         struct header head;
@@ -9312,10 +9323,10 @@ static bool scheck(struct sheader *sh, const struct t2_node_type *nt) {
                 is_in(SOF(*sh), dend, size) &&
                 FORALL(i, sh->nr + 1,
                        is_in(SOF(*sh), sat(sh, i)->koff, sh->dir_off) &&
-                       is_in(dend, sat(sh, i)->voff, size));
+                       is_in(dend, svoff(sat(sh, i)), size));
                 FORALL(i, sh->nr,
                        sat(sh, i)->koff  < sat(sh, i + 1)->koff &&
-                       sat(sh, i)->voff >= sat(sh, i + 1)->voff);
+                       svoff(sat(sh, i)) >= svoff(sat(sh, i + 1)));
 }
 
 static int32_t sdirsize(struct sheader *sh) {
@@ -9338,8 +9349,8 @@ static void *skey(struct sheader *sh, int pos, int32_t *size) {
 
 static void *sval(struct sheader *sh, int pos, int32_t *size) {
         struct dir_element *del = sat(sh, pos + 1);
-        *size = sat(sh, pos)->voff - del->voff;
-        return (void *)sh + del->voff;
+        *size = svoff(sat(sh, pos)) - svoff(del);
+        return (void *)sh + svoff(del);
 }
 
 static char cmpch(int cmp) {
@@ -9477,6 +9488,7 @@ static bool simple_search(struct node *n, struct path *p, struct slot *out) {
                 key->addr = skey(sh, l, &key->len);
                 buf_clip(key, mask, sh);
                 val->addr = sval(sh, l, &val->len);
+                out->ext  = sext(sat(sh, l + 1));
                 buf_clip(val, mask, sh);
         }
         return found;
@@ -9570,13 +9582,13 @@ static int32_t sfreekey(struct node *n) {
 
 static int32_t sfreeval(struct node *n) {
         struct sheader *sh  = simple_header(n);
-        return sat(sh, sh->nr)->voff - sdirend(sh);
+        return svoff(sat(sh, sh->nr)) - sdirend(sh);
 }
 
 static int32_t simple_free(const struct node *n) {
         struct sheader     *sh  = simple_header(n);
         struct dir_element *end = sat(sh, sh->nr);
-        return end->voff - end->koff - sdirsize(sh);
+        return svoff(end) - end->koff - sdirsize(sh);
 }
 
 static void ext_merge(struct ext *ext, int32_t start, int32_t end) {
@@ -9625,7 +9637,7 @@ static int32_t simple_used(const struct node *n) {
         struct sheader     *sh  = simple_header(n);
         struct dir_element *beg = sat(sh, 0);
         struct dir_element *end = sat(sh, sh->nr);
-        return end->koff - beg->koff + beg->voff - end->voff;
+        return end->koff - beg->koff + svoff(beg) - svoff(end);
 }
 
 static bool simple_can_merge(const struct node *n0, const struct node *n1) {
@@ -9658,16 +9670,16 @@ static int simple_insert(struct slot *s, struct cap *cap) {
         }
         if (sfreekey(s->node) < klen || sfreeval(s->node) < vlen + SOF(*end)) {
                 struct dir_element *beg = sat(sh, 0);
-                sdirmove(sh, beg->voff, end->koff - beg->koff + klen,
-                         beg->voff - end->voff + vlen, sh->nr + 1, cap);
+                sdirmove(sh, svoff(beg), end->koff - beg->koff + klen,
+                         svoff(beg) - svoff(end) + vlen, sh->nr + 1, cap);
                 end = sat(sh, sh->nr);
                 CINC(l[sh->head.level].dirmove);
         }
         piv = sat(sh, s->idx);
         move(sh, piv->koff, end->koff, +klen);
-        move(sh, end->voff, piv->voff, -vlen);
+        move(sh, svoff(end), svoff(piv), -vlen);
         ext_merge(&cap->ext[KEY], piv->koff, end->koff + klen); /* Captures buf_copy() below. */
-        ext_merge(&cap->ext[VAL], end->voff - vlen, piv->voff);
+        ext_merge(&cap->ext[VAL], svoff(end) - vlen, svoff(piv));
         for (int32_t i = ++sh->nr; i > s->idx; --i) {
                 struct dir_element *prev = sat(sh, i - 1);
                 __builtin_prefetch(prev - 1);
@@ -9676,6 +9688,7 @@ static int simple_insert(struct slot *s, struct cap *cap) {
                         .voff = prev->voff - vlen
                 };
         }
+        sat(sh, s->idx + 1)->voff = svoff(sat(sh, s->idx + 1)) | (s->ext ? SVOFF_EXT : 0);
         ext_merge(&cap->ext[DIR], sh->dir_off + (s->idx + 1) * sizeof *piv,
                   sh->dir_off + (sh->nr + 1) * sizeof *piv);
         buf.addr = skey(sh, s->idx, &buf.len);
@@ -9699,14 +9712,15 @@ static void simple_delete(struct slot *s, struct cap *cap) {
         struct dir_element *piv  = sat(sh, s->idx);
         struct dir_element *inn  = sat(sh, s->idx + 1);
         int32_t             klen = inn->koff - piv->koff;
-        int32_t             vlen = piv->voff - inn->voff;
+        int32_t             vlen = svoff(piv) - svoff(inn);
+        int32_t             keep = piv->voff; /* The flag of the previous record. */
         ASSERT(s->idx < sh->nr);
         EXPENSIVE_ASSERT(scheck(sh, s->node->ntype));
         CINC(l[sh->head.level].delete);
         move(sh, inn->koff, end->koff, -klen);
-        move(sh, end->voff, inn->voff, +vlen);
+        move(sh, svoff(end), svoff(inn), +vlen);
         ext_merge(&cap->ext[KEY], inn->koff - klen, end->koff - klen);
-        ext_merge(&cap->ext[VAL], end->voff + vlen, inn->voff + vlen);
+        ext_merge(&cap->ext[VAL], svoff(end) + vlen, svoff(inn) + vlen);
         for (int32_t i = s->idx; i < sh->nr; ++i) {
                 struct dir_element *next = sat(sh, i + 1);
                 *sat(sh, i) = (struct dir_element){
@@ -9714,6 +9728,7 @@ static void simple_delete(struct slot *s, struct cap *cap) {
                         .voff = next->voff + vlen
                 };
         }
+        piv->voff = keep;
         ext_merge(&cap->ext[DIR], sh->dir_off + s->idx * sizeof *piv,
                   sh->dir_off + sh->nr * sizeof *piv);
         --sh->nr;
@@ -9729,6 +9744,7 @@ static void simple_get(struct slot *s) {
         struct sheader *sh = simple_header(s->node);
         s->rec.key->addr = skey(sh, s->idx, &s->rec.key->len);
         s->rec.val->addr = sval(sh, s->idx, &s->rec.val->len);
+        s->ext = sext(sat(sh, s->idx + 1));
         CINC(l[sh->head.level].recget);
 }
 
@@ -9781,8 +9797,10 @@ static void simple_get_nolock(struct slot *s) { /* As at the end of simple_searc
                 s->rec.key->addr = n->data + (d[pos].koff & mask);
                 s->rec.key->len  = d[pos + 1].koff - d[pos].koff;
                 s->rec.val->addr = n->data + (d[pos + 1].voff & mask);
-                s->rec.val->len  = d[pos].voff - d[pos + 1].voff;
+                s->rec.val->len  = svoff(&d[pos]) - svoff(&d[pos + 1]);
+                s->ext = sext(&d[pos + 1]);
         } else {
+                s->ext = false;
                 *s->rec.key = *s->rec.val = (struct t2_buf) { .addr = n->data };
         }
         buf_clip(s->rec.key, mask, n->data);
@@ -9823,7 +9841,7 @@ static void simple_print(struct node *n) {
         printf("    dir_off: %u dir_end: %u\n", sh->dir_off, sdirend(sh));
         for (int32_t i = 0; i <= sh->nr; ++i) {
                 struct dir_element *del = sat(sh, i);
-                printf("        %4u %4u %4u: ", i, del->koff, del->voff);
+                printf("        %4u %4u %4u: ", i, del->koff, svoff(del));
                 if (i < sh->nr) {
                         int32_t kvsize;
                         void   *addr = skey(sh, i, &kvsize);
@@ -9934,13 +9952,16 @@ static struct node_type_ops simple_ops = {
         .nr         = &simple_nr,
         .free       = &simple_free,
         .nr_nolock  = &simple_nr_nolock,
-        .get_nolock = &simple_get_nolock
+        .get_nolock = &simple_get_nolock,
+        .inline_max = INT32_MAX /* Limited only by the size of the record. */
 };
 
 /* @lazy */
 
 enum {
-        LREC_FREE = -1
+        LREC_FREE = -1,
+        LREC_EXT  = 1 << 14, /* Set in lrec.vlen of a live record with an external value, see @data. */
+        LREC_MAX  = LREC_EXT - 1
 };
 
 struct lheader {
@@ -9956,6 +9977,7 @@ struct lrec {
 struct piece {
         int32_t off;
         int16_t len;
+        bool    ext; /* For a value. */
 };
 
 struct collect {
@@ -9975,7 +9997,12 @@ struct ldir {
 };
 
 static int32_t lvlen(struct lrec *rec) {
-        return rec->vlen >= 0 ? rec->vlen : LREC_FREE - rec->vlen;
+        return rec->vlen >= 0 ? rec->vlen & LREC_MAX : LREC_FREE - rec->vlen;
+}
+
+static struct lrec lrec(int32_t klen, int32_t vlen, bool ext) {
+        ASSERT(vlen <= LREC_MAX);
+        return (struct lrec) { .klen = klen, .vlen = vlen | (ext ? LREC_EXT : 0) };
 }
 
 static struct lrec *lnext(struct lrec *rec) {
@@ -10015,7 +10042,8 @@ static bool lazy_invariant(const struct node *n) {
                 }
                 if (rec->vlen >= 0) {
                         if (!EXISTS(j, d->nr, d->key[j].off == kcur && d->val[j].off == vcur &&
-                                    d->val[j].len == rec->vlen && d->key[j].len == rec->klen)) {
+                                    d->val[j].len == lvlen(rec) && d->val[j].ext == !!(rec->vlen & LREC_EXT) &&
+                                    d->key[j].len == rec->klen)) {
                                 printf("Match at %i.\n", i);
                                 return false;
                         }
@@ -10099,10 +10127,10 @@ static int lazy_parse(struct node *n, const struct t2_node_type *nt) {
                         if (rec->vlen >= 0) {
                                 set[here++] = (struct collect){
                                         .orig = n->data,
-                                        .val  = { .len = rec->vlen, .off = vcur },
+                                        .val  = { .len = lvlen(rec), .off = vcur, .ext = rec->vlen & LREC_EXT },
                                         .key  = { .len = rec->klen, .off = kcur }
                                 };
-                                free -= RSIZE + rec->vlen + rec->klen;
+                                free -= RSIZE + lvlen(rec) + rec->klen;
                         }
                         vcur += lvlen(rec);
                 }
@@ -10174,7 +10202,7 @@ static int lazy_compact(struct node *n, struct cap *cap) {
         NINC(n, compact);
         if (scratch != NULL) {
                 for (int32_t i = 0; i < d->nr; ++i) {
-                        *(struct lrec *)(scratch + vcur) = (struct lrec){ .vlen = d->val[i].len, .klen = d->key[i].len };
+                        *(struct lrec *)(scratch + vcur) = lrec(d->key[i].len, d->val[i].len, d->val[i].ext);
                         kcur -= d->key[i].len;
                         vcur += RSIZE;
                         memcpy(scratch + vcur, n->data + d->val[i].off, d->val[i].len);
@@ -10233,10 +10261,10 @@ static int lazy_insert(struct slot *s, struct cap *cap) {
                 ++d->nr;
         }
         kend = d->kend - klen;
-        *(struct lrec *)(n->data + d->vend) = (struct lrec){ .klen = klen, .vlen = vlen };
+        *(struct lrec *)(n->data + d->vend) = lrec(klen, vlen, s->ext);
         vend = d->vend + RSIZE;
         d->key[idx] = (struct piece){ .off = kend, .len = klen };
-        d->val[idx] = (struct piece){ .off = vend, .len = vlen };
+        d->val[idx] = (struct piece){ .off = vend, .len = vlen, .ext = s->ext };
         memcpy(n->data + kend, s->rec.key->addr, klen);
         memcpy(n->data + vend, s->rec.val->addr, vlen);
         ext_merge(&cap->ext[VAL], d->vend, vend + vlen);
@@ -10288,6 +10316,7 @@ static void lazy_get(struct slot *s) {
         s->rec.key->len  = d->key[idx].len;
         s->rec.val->addr = n->data + d->val[idx].off;
         s->rec.val->len  = d->val[idx].len;
+        s->ext = d->val[idx].ext;
         rcu_unlock();
         NINC(n, recget);
 }
@@ -10307,7 +10336,9 @@ static void lazy_get_nolock(struct slot *s) { /* Under RCU, as at the end of laz
                 s->rec.key->len  = d->key[idx].len;
                 s->rec.val->addr = n->data + d->val[idx].off;
                 s->rec.val->len  = d->val[idx].len;
+                s->ext = d->val[idx].ext;
         } else {
+                s->ext = false;
                 *s->rec.key = *s->rec.val = (struct t2_buf) { .addr = n->data };
         }
         buf_clip(s->rec.key, mask, n->data);
@@ -10349,10 +10380,10 @@ static void lazy_print(struct node *n) {
                 kcur -= rec->klen;
                 printf("        %4d %4d %4d: ", i, vcur, kcur);
                 if (rec->vlen >= 0) {
-                        printf("[%4d %4d] ", rec->klen, rec->vlen);
+                        printf("[%4d %4d] ", rec->klen, lvlen(rec));
                         range_print(n->data, size, n->data + kcur, rec->klen);
                         printf(" ");
-                        range_print(n->data, size, n->data + RSIZE + vcur, rec->vlen);
+                        range_print(n->data, size, n->data + RSIZE + vcur, lvlen(rec));
                 } else {
                         printf("[%4d %4d] FREE", lvlen(rec), rec->klen);
                 }
@@ -10477,6 +10508,7 @@ static bool lazy_search(struct node *n, struct path *p, struct slot *out) {
                 buf_clip(key, mask, orig);
                 val->addr = orig + d->val[l].off;
                 val->len  = d->val[l].len;
+                out->ext  = d->val[l].ext;
                 buf_clip(val, mask, orig);
         }
         rcu_unlock();
@@ -10532,7 +10564,8 @@ static struct node_type_ops lazy_ops = {
         .nr         = &lazy_nr,
         .free       = &lazy_free,
         .nr_nolock  = &lazy_nr_nolock,
-        .get_nolock = &lazy_get_nolock
+        .get_nolock = &lazy_get_nolock,
+        .inline_max = LREC_MAX
 };
 
 /* @odir */
@@ -10549,9 +10582,9 @@ struct orec { /* A directory entry. */
 };
 
 struct oitem { /* At orec::off: the lengths, followed by the key and the value. */
-        int16_t klen;
-        int16_t vlen;
-        uint8_t data[0];
+        int16_t  klen;
+        uint16_t vlen; /* And VLEN_EXT. */
+        uint8_t  data[0];
 } PACKED;
 
 struct ohole {
@@ -10576,8 +10609,22 @@ static int32_t onr(const struct node *n) {
         return oheader((void *)n)->nr;
 }
 
+static int32_t ovlen(const struct oitem *it) {
+        return it->vlen & VLEN_MAX;
+}
+
 static int32_t olen(const struct oitem *it) { /* The size of the item, including the lengths. */
-        return OISIZE + it->klen + it->vlen;
+        return OISIZE + it->klen + ovlen(it);
+}
+
+static void oitem_set(struct oitem *it, const struct slot *s) {
+        int32_t klen = buf_len(s->rec.key);
+        int32_t vlen = buf_len(s->rec.val);
+        ASSERT(vlen <= VLEN_MAX);
+        it->klen = klen;
+        it->vlen = vlen | (s->ext ? VLEN_EXT : 0);
+        memcpy(it->data,        s->rec.key->addr, klen);
+        memcpy(it->data + klen, s->rec.val->addr, vlen);
 }
 
 static struct orec *oat_with(void *terminus, int32_t idx) {
@@ -10690,7 +10737,7 @@ static bool odir_invariant(const struct node *n) {
                         return false;
                 }
                 it = oitem(n, i);
-                if (it->klen < 0 || it->vlen < 0) {
+                if (it->klen < 0) {
                         printf("Negative len at %d.\n", i);
                         return false;
                 }
@@ -10811,7 +10858,6 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         int32_t         ilen = OISIZE + klen + vlen;
         int16_t         incr = ilen + ORSIZE;
         struct orec    *rec  = oat(n, idx);
-        struct oitem   *it;
         int32_t         at;
         int             result;
         ASSERT(idx <= oh->nr);
@@ -10855,11 +10901,7 @@ static int odir_insert(struct slot *s, struct cap *cap) {
         }
         lmove(n->data + dend, rec + 1, -ORSIZE);
         *rec = (struct orec){ .off = at };
-        it = n->data + at;
-        it->klen = klen;
-        it->vlen = vlen;
-        memcpy(it->data,        s->rec.key->addr, klen);
-        memcpy(it->data + klen, s->rec.val->addr, vlen);
+        oitem_set(n->data + at, s);
         ext_merge(&cap->ext[DIR], dend - ORSIZE, nsize(n) - idx * ORSIZE);
         ext_merge(&cap->ext[VAL], at, at + ilen);
         heads_insert(n, idx, oh->nr, s->rec.key->addr, klen);
@@ -10892,7 +10934,6 @@ static int odir_replace(struct slot *s, struct cap *cap) {
         int32_t         len  = OISIZE + klen + vlen;
         int32_t         old  = olen(oitem(n, idx));
         int32_t         dent = nsize(n) - (idx + 1) * ORSIZE;
-        struct oitem   *it;
         int32_t         off;
         ASSERT(idx < oh->nr);
         ASSERT(odir_invariant(n));
@@ -10920,11 +10961,7 @@ static int odir_replace(struct slot *s, struct cap *cap) {
                         ohole_push(n, off + len, old - len);
                 }
         }
-        it = n->data + off;
-        it->klen = klen;
-        it->vlen = vlen;
-        memcpy(it->data,        s->rec.key->addr, klen);
-        memcpy(it->data + klen, s->rec.val->addr, vlen);
+        oitem_set(n->data + off, s);
         *rec = (struct orec){ .off = off };
         oh->used += len - old;
         ext_merge(&cap->ext[DIR], dent, dent + ORSIZE);
@@ -10972,7 +11009,8 @@ static void odir_get(struct slot *s) {
         s->rec.key->addr = it->data;
         s->rec.key->len  = it->klen;
         s->rec.val->addr = it->data + it->klen;
-        s->rec.val->len  = it->vlen;
+        s->rec.val->len  = ovlen(it);
+        s->ext = it->vlen & VLEN_EXT;
         NINC(n, recget);
 }
 
@@ -10988,7 +11026,8 @@ static void odir_get_nolock(struct slot *s) { /* For racing readers, as at the e
         s->rec.key->len  = it->klen;
         buf_clip(s->rec.key, mask, n->data);
         s->rec.val->addr = it->data + it->klen;
-        s->rec.val->len  = it->vlen;
+        s->rec.val->len  = ovlen(it);
+        s->ext = it->vlen & VLEN_EXT;
         buf_clip(s->rec.val, mask, n->data);
 }
 
@@ -11012,7 +11051,7 @@ static int odir_load(struct node *n, const struct t2_node_type *nt) {
                         return ERROR_INFO(-EBADMSG, "Corrupt odir record %i at %i.", i, off);
                 }
                 it = n->data + off;
-                if (UNLIKELY(it->klen < 0 || it->vlen < 0 || off + olen(it) > oh->end)) {
+                if (UNLIKELY(it->klen < 0 || off + olen(it) > oh->end)) {
                         return ERROR_INFO(-EBADMSG, "Corrupt odir record %i at %i.", i, off);
                 }
                 used += olen(it) + ORSIZE;
@@ -11046,10 +11085,10 @@ static void odir_print(struct node *n) {
         header_print(n);
         for (i = 0; i < onr(n); ++i) {
                 struct oitem *it = oitem(n, i);
-                printf("        %4d %4d %4d %4d: ", i, oat(n, i)->off, it->klen, it->vlen);
+                printf("        %4d %4d %4d %4d: ", i, oat(n, i)->off, it->klen, ovlen(it));
                         range_print(n->data, size, it->data, it->klen);
                         printf(" ");
-                        range_print(n->data, size, it->data + it->klen, it->vlen);
+                        range_print(n->data, size, it->data + it->klen, ovlen(it));
                 printf("\n");
         }
 }
@@ -11191,7 +11230,8 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                 key->len  = it->klen;
                 buf_clip(key, mask, orig);
                 val->addr = it->data + it->klen;
-                val->len  = it->vlen;
+                val->len  = ovlen(it);
+                out->ext  = it->vlen & VLEN_EXT;
                 buf_clip(val, mask, orig);
                 nrec(n, found ? '!' : '/');
         }
@@ -11231,7 +11271,8 @@ static struct node_type_ops odir_ops = {
         .nr         = &odir_nr,
         .free       = &odir_free,
         .nr_nolock  = &odir_nr_nolock,
-        .get_nolock = &odir_get_nolock
+        .get_nolock = &odir_get_nolock,
+        .inline_max = VLEN_MAX
 };
 
 /* @heap */
@@ -11298,7 +11339,7 @@ enum {
 
         HEAP_END      = UINT16_MAX, /* The end mark. */
         HEAP_STALE    = UINT16_MAX, /* The directory has to be rebuilt, see heap_load(). */
-        HHOLE_MAX     = HISIZE + HEAP_END - 1 + HVLEN_MAX /* The largest hole. */
+        HHOLE_MAX     = HISIZE + HEAP_END - 1 + VLEN_MAX /* The largest hole. */
 };
 
 SASSERT(offsetof(struct hitem, klen) == 0);
@@ -11324,7 +11365,7 @@ static int32_t hsize(const struct node *n, int32_t len) { /* The size of the ele
 }
 
 static int32_t hvlen(const struct hitem *it) {
-        return it->vlen & HVLEN_MAX;
+        return it->vlen & VLEN_MAX;
 }
 
 static int32_t hlen(const struct node *n, const struct hitem *it) { /* The size of the element, including the lengths. */
@@ -11332,7 +11373,7 @@ static int32_t hlen(const struct node *n, const struct hitem *it) { /* The size 
 }
 
 static struct hitem hhole(int32_t size) {
-        int32_t vlen = min_32(size - HISIZE, HVLEN_MAX);
+        int32_t vlen = min_32(size - HISIZE, VLEN_MAX);
         ASSERT(HISIZE <= size && size <= HHOLE_MAX);
         return (struct hitem) { .klen = size - HISIZE - vlen, .vlen = vlen };
 }
@@ -11688,9 +11729,9 @@ static void heap_put(struct node *n, int32_t off, const struct slot *s, struct c
         struct hitem *it   = n->data + off;
         int32_t       klen = buf_len(rec->key);
         int32_t       vlen = buf_len(rec->val);
-        ASSERT(vlen <= HVLEN_MAX);
+        ASSERT(vlen <= VLEN_MAX);
         it->klen = klen;
-        it->vlen = vlen | (s->ext ? HVLEN_EXT : 0);
+        it->vlen = vlen | (s->ext ? VLEN_EXT : 0);
         memcpy(it->data,        rec->key->addr, klen);
         memcpy(it->data + klen, rec->val->addr, vlen);
         ext_merge(&cap->ext[VAL], off, off + HISIZE + klen + vlen);
@@ -11962,7 +12003,7 @@ static void heap_get(struct slot *s) {
         s->rec.key->len  = it->klen;
         s->rec.val->addr = it->data + it->klen;
         s->rec.val->len  = hvlen(it);
-        s->ext = it->vlen & HVLEN_EXT;
+        s->ext = it->vlen & VLEN_EXT;
         NINC(n, recget);
 }
 
@@ -11979,7 +12020,7 @@ static void heap_get_nolock(struct slot *s) {
         buf_clip(s->rec.key, mask, n->data);
         s->rec.val->addr = it->data + it->klen;
         s->rec.val->len  = hvlen(it);
-        s->ext = it->vlen & HVLEN_EXT;
+        s->ext = it->vlen & VLEN_EXT;
         buf_clip(s->rec.val, mask, n->data);
 }
 
@@ -12130,7 +12171,7 @@ static bool heap_search(struct node *n, struct path *p, struct slot *out) {
                 buf_clip(key, mask, orig);
                 val->addr = it->data + it->klen;
                 val->len  = hvlen(it);
-                out->ext  = it->vlen & HVLEN_EXT;
+                out->ext  = it->vlen & VLEN_EXT;
                 buf_clip(val, mask, orig);
                 nrec(n, found ? '!' : '/');
         }
@@ -12155,7 +12196,8 @@ static struct node_type_ops heap_ops = {
         .free       = &heap_free,
         .nr_nolock  = &heap_nr_nolock,
         .get_nolock = &heap_get_nolock,
-        .replay     = &heap_replay
+        .replay     = &heap_replay,
+        .inline_max = VLEN_MAX
 };
 
 /* @internal */
@@ -17311,6 +17353,7 @@ struct nf_rec {
         int32_t vlen;
         uint8_t key[NF_KEY];
         uint8_t val[NF_VAL];
+        bool    ext;
 };
 
 struct nf_log { /* Captured updates. */
@@ -17540,10 +17583,15 @@ static int32_t nf_vlen(void) {
         return nf.ops == &internal_ops ? SOF(taddr_t) : rand() % (NF_VAL + 1);
 }
 
+static bool nf_ext(void) { /* For the format, an external value differs only by the flag. */
+        return nf.ops->inline_max != 0 && rand() % 4 == 0;
+}
+
 static void nf_random(struct nf_rec *r) { /* Few distinct first bytes, so that keys share prefixes. */
         int32_t plen = rand() % 64 != 0 ? nf.plen : rand() % (nf.plen + 1); /* Now and then, break the common prefix. */
         r->klen = plen + 1 + rand() % (NF_KEY - plen);
         r->vlen = nf_vlen();
+        r->ext  = nf_ext();
         for (int32_t i = 0; i < r->klen; ++i) {
                 r->key[i] = i < plen ? 'p' : i < plen + 2 ? 'a' + rand() % 4 : rand();
         }
@@ -17560,6 +17608,7 @@ static int32_t nf_search(struct nf_node *x, struct nf_rec *r, bool *found) { /* 
         struct path   p   = { .rec = &rec };
         SLOT_DEFINE(s, &x->n);
         *found = nf.ops->search(&x->n, &p, &s);
+        NF_ASSERT(!*found || s.ext == r->ext);
         return s.idx;
 }
 
@@ -17594,6 +17643,12 @@ static void nf_verify(struct nf_node *x) {
                 nf.ops->get(&s);
                 NF_ASSERT(buf_cmp(s.rec.key, &key) == 0);
                 NF_ASSERT(buf_cmp(s.rec.val, &val) == 0);
+                NF_ASSERT(s.ext == x->rec[i].ext);
+                s.ext = !s.ext;
+                nf.ops->get_nolock(&s);
+                NF_ASSERT(buf_cmp(s.rec.key, &key) == 0 && buf_cmp(s.rec.val, &val) == 0);
+                NF_ASSERT(s.ext == x->rec[i].ext || nf.ops == &internal_ops);
+                s.ext = false;
                 NF_ASSERT(hb == NULL || (i < hb->cap && hb->h[i] == heads_head(hb, key.addr, key.len)));
                 NF_ASSERT(nf_at(nf_search(x, &x->rec[i], &found), i) && (found || (nf.level > 0 && i == 0)));
         }
@@ -17613,7 +17668,7 @@ static void nf_verify(struct nf_node *x) {
 static bool nf_insert(struct nf_node *x, struct nf_rec *r) {
         struct t2_buf key = nf_key(r);
         struct t2_buf val = nf_val(r);
-        struct slot   s   = { .node = &x->n, .rec = { .key = &key, .val = &val } };
+        struct slot   s   = { .node = &x->n, .ext = r->ext, .rec = { .key = &key, .val = &val } };
         struct rec_batch none = {};
         struct rec_batch one  = { .nr = 1, .klen = key.len, .vlen = val.len };
         bool          found;
@@ -17659,10 +17714,12 @@ static void nf_replace(struct nf_node *x, int32_t idx) { /* Another value for th
         struct slot   s   = { .node = &x->n, .idx = idx, .rec = { .key = &key, .val = &val } };
         int           result;
         r.vlen = nf_vlen();
+        r.ext  = nf_ext();
         for (int32_t i = 0; i < r.vlen; ++i) {
                 r.val[i] = rand();
         }
-        val = nf_val(&r);
+        val   = nf_val(&r);
+        s.ext = r.ext;
         NF_ASSERT(SAFE_ALLOC(compact_reserve(&x->n)) == 0);
         result = FAIL_ALLOC(1, nf.ops->replace(&s, &x->cap));
         NF_ASSERT(result == 0 || result == -ENOSPC);
@@ -18594,7 +18651,7 @@ static void data_ut_with(struct t2_te *(*te)(bool make)) {
 }
 
 static void data_ut() {
-        if (ntype.ops != &heap_ops || !usuite("data")) {
+        if (!usuite("data")) {
                 return;
         }
         data_ut_with(NULL);
@@ -19812,7 +19869,7 @@ static struct t2_te *data_ut_te(bool make) {
 }
 
 static void data_tx_ut() {
-        if (ntype.ops != &heap_ops || !usuite("data-tx")) {
+        if (!usuite("data-tx")) {
                 return;
         }
         data_ut_with(&data_ut_te);
@@ -19871,7 +19928,7 @@ struct ct_key {
 
 static int32_t ct_val_nr(uint64_t h) {
         int rate = cseg.mode == CHECK ? 1 << 12 : 1 << 4; /* The emulated storage is slow with many large nodes. */
-        return h % rate != 0 || ntype.ops != &heap_ops ? h % 7 : (h >> 8) % SOF(((struct ct_val *)NULL)->load);
+        return h % rate != 0 ? h % 7 : (h >> 8) % SOF(((struct ct_val *)NULL)->load);
 }
 
 static void makerec(uint64_t threadno, uint64_t idx, struct ct_key *key, int *ksize, struct ct_val *val, int *vlen) {
