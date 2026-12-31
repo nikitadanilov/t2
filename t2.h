@@ -33,7 +33,7 @@ struct t2_conf {
         struct t2_storage    *storage;
         struct t2_te         *te;
         int                   hshift;
-        int                   cshift;
+        int                   cshift; /* All cached nodes together take at most 512 << cshift bytes. */
         int                   ishift;
         int                   min_radix_level;
         int                   cache_shepherd_shift;

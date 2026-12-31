@@ -421,16 +421,27 @@ struct ewma { /* Halves every epoch, see kmod(). */
 struct freelist {
         alignas(MAX_CACHELINE) pthread_mutex_t lock; /* Careful: this lock is held by rcu completion (nfini()). */
         struct cds_list_head                   head;
-        int64_t                                nr;
-        int64_t                                avail;
-        pthread_cond_t                         got;
-        int64_t                                total;
-        _Atomic(int64_t)                       want;  /* Waits for a free node not yet met by a forced drop, see node_clean(). */
+        int64_t                                nr;    /* Nodes on the list. */
+        int64_t                                total; /* Nodes of this size in existence, on the list or not. */
 };
 
+/*
+ * Nodes of all sizes share the memory of the cache. It is counted in units of the smallest node: a node of the size class
+ * i takes 1 << i of them. Free nodes stay on the list of their size, and are dismantled when their memory is needed for a
+ * node of another size, see pool_settle().
+ */
 struct pool {
-        struct freelist free[TADDR_SIZE_MASK + 1];
-        struct ewma     rate[TADDR_SIZE_MASK + 1];
+        alignas(MAX_CACHELINE) _Atomic(int64_t) budget;  /* Units not taken by any node. */
+        int64_t                                 limit;   /* The size of the cache in units. */
+        _Atomic(uint32_t)                       active;  /* Bitmask of size classes that ever had a node. */
+        _Atomic(int32_t)                        waiting; /* Length of ->claims. */
+        _Atomic(int64_t)                        want;    /* Units waited for, but not yet met by forced drops, see node_clean(). */
+        _Atomic(int64_t)                        bare_nr;
+        alignas(MAX_CACHELINE) pthread_mutex_t  lock;    /* Protects ->claims and ->bare. Nests outside of freelist locks. */
+        struct cds_list_head                    claims;  /* Threads waiting for a node, the oldest first. */
+        struct cds_list_head                    bare;    /* Dismantled nodes. */
+        struct freelist                         free[TADDR_SIZE_MASK + 1];
+        struct ewma                             rate[TADDR_SIZE_MASK + 1];
 };
 
 enum {
@@ -958,6 +969,7 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t alloc_pool;
         int64_t alloc_wait;
         int64_t alloc_fresh;
+        int64_t alloc_convert;
         int64_t traverse;
         int64_t traverse_restart;
         int64_t plan_alloc; /* Planning left RCU to allocate... */
@@ -1230,11 +1242,18 @@ static struct node *ht_lookup(struct ht *ht, taddr_t addr, uint32_t bucket);
 static void ht_insert(struct ht *ht, struct node *n, uint32_t bucket);
 static void ht_delete(struct node *n);
 static uint32_t ht_hash(taddr_t addr);
+static int pool_init(struct t2 *mod, const struct t2_conf *conf);
+static void pool_fini(struct t2 *mod);
 static void pool_clean(struct t2 *mod);
-static int64_t pool_used(struct t2 *mod);
+static void pool_grow(struct t2 *mod, int64_t units);
 static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash);
 static void pool_unget(struct t2 *mod, taddr_t addr);
-static bool stress(struct freelist *free, int *pressure);
+static void pool_put(struct t2 *mod, struct node *n);
+static struct node *bare_get(struct t2 *mod);
+static void bare_put(struct t2 *mod, struct node *n);
+static void node_reset(struct node *n);
+static bool stress(struct pool *p, int *pressure);
+static int64_t pool_have(struct pool *p);
 static int val_copy(struct t2_rec *r, struct node *n, struct slot *s);
 static void buf_clip(struct t2_buf *b, uint32_t mask, void *origin);
 static void buf_clip_node(struct t2_buf *b, const struct node *n);
@@ -1512,7 +1531,7 @@ static void sh_add(struct t2 *mod, struct node **n, int nr);
 static void sh_broadcast(struct t2 *mod);
 static void sh_signal(struct shepherd *sh);
 static void sh_print(const struct shepherd *sh);
-static int32_t scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac, int sbits);
+static int32_t scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac);
 static bool is_hotter(int32_t t, int32_t crit, int32_t frac, int32_t pos);
 static int cache_init(struct t2 *mod, const struct t2_conf *conf);
 static void cache_fini(struct t2 *mod);
@@ -1804,7 +1823,6 @@ enum {
 struct t2 *t2_init(const struct t2_conf *conf) {
         struct t2           *mod;
         struct cache        *c;
-        struct pool         *p;
         ASSERT(cacheline_size() / MAX_CACHELINE * MAX_CACHELINE == cacheline_size());
         ASSERT(conf->te == NULL || !DEFAULT_TE || wal_is(conf->te)); /* See TXCALL(). */
         if (!conf_is_valid(conf) || (conf->te != NULL && !wal_is_valid(conf->te))) {
@@ -1824,7 +1842,6 @@ struct t2 *t2_init(const struct t2_conf *conf) {
         next_stage(mod, true, THREAD_REGISTER);
         NEXT_STAGE(mod, signal_init(), SIGNAL_INIT);
         c = &mod->cache;
-        p = &c->pool;
         c->shift = conf->cshift;
         NEXT_STAGE(mod, -pthread_mutex_init(&c->lock, NULL), 0);
         NEXT_STAGE(mod, -thread_start(&mod->pulse, &pulse, mod), 0);
@@ -1845,13 +1862,7 @@ struct t2 *t2_init(const struct t2_conf *conf) {
                 tree_type_register(mod, *tt);
         }
         next_stage(mod, true, TTYPES);
-        for (int i = 0; i < ARRAY_SIZE(p->free); ++i) {
-                NEXT_STAGE(mod, -pthread_mutex_init(&p->free[i].lock, NULL), 0);
-                NEXT_STAGE(mod, -pthread_cond_init(&p->free[i].got, NULL), 0);
-                CDS_INIT_LIST_HEAD(&p->free[i].head);
-                p->free[i].avail = p->free[i].total = 1 << max_32(conf->cshift - i, 0);
-        }
-        next_stage(mod, true, POOL);
+        NEXT_STAGE(mod, pool_init(mod, conf), POOL);
         NEXT_STAGE(mod, ht_init(&mod->ht, conf->hshift), HT_INIT);
         NEXT_STAGE(mod, SCALL(mod, init, conf->make), STORAGE_INIT);
         NEXT_STAGE(mod, iocache_init(&mod->ioc, conf->ishift), IOCACHE_INIT);
@@ -1868,7 +1879,6 @@ struct t2 *t2_init(const struct t2_conf *conf) {
 
 void t2_fini(struct t2 *mod) {
         struct cache *c  = &mod->cache;
-        struct pool  *p  = &c->pool;
         struct t2_te *te = mod->te;
         eclear();
         urcu_memb_barrier();
@@ -1911,11 +1921,7 @@ void t2_fini(struct t2 *mod) {
                 __attribute__((fallthrough));
         case POOL:
                 pool_clean(mod);
-                for (int i = 0; i < ARRAY_SIZE(p->free); ++i) {
-                        NOFAIL(pthread_cond_destroy(&p->free[i].got));
-                        NOFAIL(pthread_mutex_destroy(&p->free[i].lock));
-                        ASSERT(cds_list_empty(&p->free[i].head));
-                }
+                pool_fini(mod);
                 __attribute__((fallthrough));
         case TTYPES:
                 for (int i = 0; i < ARRAY_SIZE(mod->ttypes); ++i) {
@@ -1991,10 +1997,6 @@ void t2_stats_print(struct t2 *mod, uint64_t flags) {
                 for (int i = 0; i < ARRAY_SIZE(c->pool.free); ++i) {
                         printf(" %8i", i);
                 }
-                printf("\n%15s", "avail:");
-                for (int i = 0; i < ARRAY_SIZE(c->pool.free); ++i) {
-                        printf(" %8"PRId64, c->pool.free[i].avail);
-                }
                 printf("\n%15s", "used:");
                 for (int i = 0; i < ARRAY_SIZE(c->pool.free); ++i) {
                         printf(" %8"PRId64, cache_used_at(c, i));
@@ -2007,11 +2009,12 @@ void t2_stats_print(struct t2 *mod, uint64_t flags) {
                 for (int i = 0; i < ARRAY_SIZE(c->pool.free); ++i) {
                         printf(" %8"PRId32, krate(&c->pool.rate[i], c->bolt >> MAXWELL_SHIFT));
                 }
-                printf("\n%15s ", "pressure:");
-                for (int i = 0; i < ARRAY_SIZE(c->pool.free); ++i) {
-                        int pressure = 0;
-                        bool underpressure = stress(&c->pool.free[i], &pressure);
-                        printf(" %7i%s", pressure, underpressure ? "*" : " ");
+                printf("\n%15s limit: %"PRId64" budget: %"PRId64" waiting: %i bare: %"PRId64, "units:", c->pool.limit,
+                       atomic_load(&c->pool.budget), atomic_load(&c->pool.waiting), atomic_load(&c->pool.bare_nr));
+                {
+                        int  pressure      = 0;
+                        bool underpressure = stress(&c->pool, &pressure);
+                        printf(" pressure: %i%s", pressure, underpressure ? "*" : "");
                 }
                 printf("\n\n%15s", "temperature:");
                 for (int i = 0; i < hist_buckets; ++i) {
@@ -2474,14 +2477,22 @@ static struct node *nalloc(struct t2 *mod, taddr_t addr, uint32_t hash) {
         CINC(alloc);
         if (UNLIKELY(n == NULL)) {
                 void *data = mem_alloc_align(taddr_ssize(addr), taddr_ssize(addr));
-                n = mem_alloc(sizeof *n);
+                n = bare_get(mod);
+                if (n == NULL) {
+                        n = mem_alloc(sizeof *n);
+                        if (LIKELY(n != NULL)) {
+                                NOFAIL(pthread_rwlock_init(&n->lock, NULL));
+                                CDS_INIT_LIST_HEAD(&n->free);
+                        }
+                }
                 if (LIKELY(n != NULL && data != NULL)) {
                         CINC(alloc_fresh);
-                        NOFAIL(pthread_rwlock_init(&n->lock, NULL));
-                        CDS_INIT_LIST_HEAD(&n->free);
                         n->data = data;
+                        node_reset(n);
                 } else {
-                        mem_free(n);
+                        if (n != NULL) {
+                                bare_put(mod, n);
+                        }
                         mem_free(data);
                         pool_unget(mod, addr);
                         return EPTR(-ENOMEM);
@@ -2497,16 +2508,10 @@ static struct node *nalloc(struct t2 *mod, taddr_t addr, uint32_t hash) {
 }
 
 static void nfini(struct node *n) {
-        struct cache    *c    = &n->mod->cache;
-        struct freelist *free = &c->pool.free[taddr_sbits(n->addr)];
         node_state_print(n, 'F');
         ASSERT(n->ref == 0);
         ASSERT(!(n->flags & DIRTY));
-        mutex_lock(&free->lock);
-        cds_list_add(&n->free, &free->head);
-        ++free->nr;
-        NOFAIL(pthread_cond_signal(&free->got));
-        mutex_unlock(&free->lock);
+        pool_put(n->mod, n);
         counters_fold();
 }
 
@@ -4662,9 +4667,9 @@ static int traverse_complete(struct path *p, int result) {
  *
  * A hint is never trusted: it is used only if the node it points to has the address read from the parent, has not
  * heard the banshee and is loaded. This is safe because struct node memory is type-stable (nodes are recycled through
- * the pool and freed only by pool_clean()), so a stale hint still points to some struct node. A node seen live under rcu
+ * the pool and freed only by pool_fini()), so a stale hint still points to some struct node. A node seen live under rcu
  * cannot be recycled before rcu_unlock(), but the node can be recycled for another address, and even loaded, between the
- * checks. Hence, the address is checked again after the node is seen live and loaded: free_get() clears ntype before
+ * checks. Hence, the address is checked again after the node is seen live and loaded: node_reset() clears ntype before
  * flags, and ntype is set after the new address. A node without ntype is a miss: it can still have the old address.
  * Hints are stored without locks or sequence increments, because they do not change the meaning of the node. Arrays are
  * indexed by position modulo their size, so collisions merely miss.
@@ -5420,10 +5425,10 @@ static void req_callback(struct rcu_head *head) {
 
 enum { PRESSURE_DROP_ALL = 8 };
 
-static bool want_take(struct freelist *free) { /* Claims one unit of unmet demand, see pool_get(). */
-        int64_t want = atomic_load(&free->want);
+static bool want_take(struct pool *p, int64_t units) { /* Claims a part of unmet demand, see pool_claim(). */
+        int64_t want = atomic_load(&p->want);
         while (want > 0) {
-                if (atomic_compare_exchange_weak(&free->want, &want, want - 1)) {
+                if (atomic_compare_exchange_weak(&p->want, &want, max_64(want - units, 0))) {
                         return true;
                 }
         }
@@ -5443,12 +5448,12 @@ static int node_clean(struct node *n) {
         n->dirty_nr = 0;
 #endif
         /*
-         * Under stress, a cold node is dropped. A hot one is dropped only to meet a thread waiting for a free node, one
-         * node per wait: write-back may run far ahead of demand, and dropping every node written empties the cache.
+         * Under stress, a cold node is dropped. A hot one is dropped only to meet a thread waiting for a free node, and
+         * no more than it needs: write-back may run far ahead of demand, and dropping every node written empties the cache.
          */
-        if (stress(&c->pool.free[bits], &kpa)) {
+        if (stress(&c->pool, &kpa)) {
                 bool cold = !is_hotter(krate(&n->kelvin, bolt(n)), c->md.crittemp, c->md.critfrac, ++shepherd_hand);
-                if (cold || (kpa >= PRESSURE_DROP_ALL && want_take(&c->pool.free[bits]))) {
+                if (cold || (kpa >= PRESSURE_DROP_ALL && want_take(&c->pool, 1 << bits))) {
                         node_state_print(n, cold ? 'N' : 'M');
                         NINC(n, direct_put);
                         n->flags |= NOCACHE;
@@ -6094,25 +6099,25 @@ static void cache_pulse(struct t2 *mod) {
 
 static int64_t cache_used_at(struct cache *c, int i) {
         struct freelist *free = &c->pool.free[i];
-        return free->total - free->avail - free->nr;
+        return free->total - free->nr;
 }
 
 static int64_t cache_used(struct cache *c) {
         return REDUCE(i, ARRAY_SIZE(c->pool.free), 0ull, + cache_used_at(c, i));
 }
 
-static bool enough(struct cache *c, int i) {
-        int dummy;
-        struct freelist *free = &c->pool.free[i];
-        return  (uint64_t)free->avail + free->nr >= 2 * EPOCH_DELTA * krate(&c->pool.rate[i], c->bolt >> MAXWELL_SHIFT) + 1 &&
-                !stress(free, &dummy);
+static bool enough(struct cache *c) {
+        struct pool *p = &c->pool;
+        int          dummy;
+        int64_t      need = REDUCE(i, ARRAY_SIZE(p->rate), 0ll, + ((int64_t)krate(&p->rate[i], c->bolt >> MAXWELL_SHIFT) << i));
+        return atomic_load(&p->waiting) == 0 && pool_have(p) >= 2 * EPOCH_DELTA * need + 1 && !stress(p, &dummy);
 }
 
 static bool is_hotter(int32_t t, int32_t crit, int32_t frac, int32_t pos) {
         return t > crit || (t == crit && (pos & MASK(CRIT_FRAC_SHIFT)) > frac);
 }
 
-static int32_t scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_mutex_t *lock, int32_t t, int32_t crit, int32_t frac, int sbits) {
+static int32_t scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_mutex_t *lock, int32_t t, int32_t crit, int32_t frac) {
         struct cds_hlist_node *link;
         int32_t                freed = 0;
         CINC(scan_locked);
@@ -6121,8 +6126,6 @@ static int32_t scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_
                 struct node *n = COF(link, struct node, hash);
                 if (UNLIKELY((n->flags & HEARD_BANSHEE) || n->ref != 0)) {
                         NINC(n, scan_busy);
-                } else if (sbits >= 0 && taddr_sbits(n->addr) != sbits) {
-                        ; /* It would not refill the free list that is short. */
                 } else {
                         NINC(n, scan_put);
                         freed += put_final(n);
@@ -6134,10 +6137,9 @@ static int32_t scan_locked(struct t2 *mod, struct cds_hlist_head *head, pthread_
 
 /*
  * Returns the number of nodes freed. With md == NULL (throttling scans, see pool_throttle()), no temperatures are
- * recorded, and a node's temperature is computed only if the node can be evicted at all. With sbits >= 0, only nodes
- * of that size class are considered: a node of another size cannot refill the free list that is short.
+ * recorded, and a node's temperature is computed only if the node can be evicted at all.
  */
-static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, int32_t crit, int32_t frac, int sbits) {
+static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md, int32_t crit, int32_t frac) {
         struct ht             *ht   = &mod->ht;
         struct cds_hlist_head *head = ht_head(ht, pos);
         struct cds_hlist_node *link = rcu_dereference(head->next);
@@ -6158,8 +6160,6 @@ static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md,
         }                                                               \
         if (UNLIKELY((n->flags & HEARD_BANSHEE) || n->ref != 0)) {      \
                 NINC(n, scan_skip_busy);                                \
-        } else if (sbits >= 0 && taddr_sbits(n->addr) != sbits) {       \
-                ;                                                       \
         } else {                                                        \
                 if (md == NULL) {                                       \
                         t = krate(&n->kelvin, bolt(n));        \
@@ -6169,7 +6169,7 @@ static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md,
                 } else {                                                \
                         int32_t freed;                                  \
                         rcu_unlock();                                   \
-                        freed = scan_locked(mod, head, ht_lock(ht, pos), t, crit, frac, sbits); \
+                        freed = scan_locked(mod, head, ht_lock(ht, pos), t, crit, frac); \
                         rcu_lock();                                     \
                         return freed;                                   \
                 }                                                       \
@@ -6186,13 +6186,13 @@ static int32_t scan_bucket(struct t2 *mod, int32_t pos, struct maxwell_data *md,
 #undef CHAINLINK
 }
 
-static int32_t scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac, int sbits) { /* sbits < 0: any size. */
+static int32_t scan(struct t2 *mod, int32_t nr, struct maxwell_data *md, int32_t crit, int32_t frac) {
         uint32_t pos   = atomic_fetch_add(&mod->cache.md.cursor, nr) & MASK(mod->ht.shift);
         int32_t  freed = 0;
         CINC(scan);
         rcu_lock();
         while (nr-- > 0) {
-                freed += scan_bucket(mod, pos, md, crit, frac, sbits);
+                freed += scan_bucket(mod, pos, md, crit, frac);
                 pos = (pos + 1) & MASK(mod->ht.shift);
         }
         rcu_unlock();
@@ -6224,6 +6224,8 @@ static void *maxwelld(void *arg) {
         struct t2           *mod = arg;
         struct cache        *c   = &mod->cache;
         struct maxwell_data *md  = &c->md;
+        int64_t              vain = 0;     /* Buckets scanned since a node was last freed. */
+        bool                 any  = false; /* Evict hot nodes too. */
         t2_thread_register(mod, "t2.maxwelld");
         md->delta = ARRAY_SIZE(md->window) >> 1;
         while (true) {
@@ -6231,9 +6233,25 @@ static void *maxwelld(void *arg) {
                 int             result;
                 CINC(maxwell_iter);
                 while (true) {
-                        if (EXISTS(i, ARRAY_SIZE(c->pool.free), !enough(c, i)) && LIKELY(!c->md_shutdown)) {
+                        if (!enough(c) && LIKELY(!c->md_shutdown)) {
                                 crit_temp(md);
-                                scan(mod, SCAN_RUN, md, md->crittemp, md->critfrac, -1);
+                                if (scan(mod, SCAN_RUN, md, any ? INT32_MAX : md->crittemp, md->critfrac) > 0) {
+                                        vain = 0;
+                                        any  = false;
+                                } else {
+                                        vain += SCAN_RUN;
+                                }
+                                if (UNLIKELY(vain >= 1ll << mod->ht.shift && atomic_load(&c->pool.waiting) > 0)) {
+                                        /*
+                                         * Threads wait for memory, and there is nothing to evict. Nodes do not cool down
+                                         * while everybody waits: take hot ones too. Dirty nodes can be held back by the
+                                         * write-back limit, see wal_limit().
+                                         */
+                                        vain = 0;
+                                        any  = true;
+                                        sh_broadcast(mod);
+                                        break;
+                                }
                                 cache_sync(mod);
                                 counters_fold();
                         } else {
@@ -7135,9 +7153,8 @@ static int ll_init(struct t2 *mod, const struct t2_conf *conf, bool make) {
         ll->nodes = mem_alloc(ll_nr(ll) * sizeof ll->nodes[0]);
         ll->wait  = mem_alloc(ll_nr(ll) * sizeof ll->wait[0]);
         if (ll->nodes != NULL && ll->wait != NULL) {
-                struct freelist *free = &mod->cache.pool.free[LL_NODE_SHIFT - TADDR_MIN_SHIFT];
                 /* The ring is referenced until ll_fini(): do not take it from the cache, which can be smaller. */
-                WITH_LOCK_VOID(free->avail += ll_nr(ll), &free->lock);
+                pool_grow(mod, (int64_t)ll_nr(ll) << (LL_NODE_SHIFT - TADDR_MIN_SHIFT));
                 result = make ? ll_mkfs(mod) : 0;
                 for (int32_t i = 0; result == 0 && i < ll_nr(ll); i++) {
                         struct node *n = ll_get(mod, ll, i);
@@ -7886,6 +7903,7 @@ static void counters_print(uint64_t flags) {
                 printf("alloc.pool:          %10"PRId64"\n", GVAL(alloc_pool));
                 printf("alloc.wait:          %10"PRId64"\n", GVAL(alloc_wait));
                 printf("alloc.fresh:         %10"PRId64"\n", GVAL(alloc_fresh));
+                printf("alloc.convert:       %10"PRId64"\n", GVAL(alloc_convert));
                 printf("traverse:            %10"PRId64"\n", GVAL(traverse));
                 printf("traverse.restart:    %10"PRId64"\n", GVAL(traverse_restart));
                 printf("plan.alloc:          %10"PRId64"\n", GVAL(plan_alloc));
@@ -8481,13 +8499,51 @@ static void ht_delete(struct node *n) {
 
 /* @pool */
 
-static int64_t pool_allocated(struct t2 *mod, int idx) {
-        struct freelist *free = &mod->cache.pool.free[idx];
-        return free->total - free->avail - free->nr;
+enum { POOL_NODES_MIN = 16 }; /* The cache can hold at least this many nodes of the largest size. */
+
+static int pool_init(struct t2 *mod, const struct t2_conf *conf) {
+        struct pool *p   = &mod->cache.pool;
+        int          max = TADDR_MIN_SHIFT;
+        for (int i = 0; i < ARRAY_SIZE(mod->ntypes); ++i) {
+                if (mod->ntypes[i] != NULL) {
+                        max = max_32(max, mod->ntypes[i]->shift);
+                }
+        }
+        CDS_INIT_LIST_HEAD(&p->claims);
+        CDS_INIT_LIST_HEAD(&p->bare);
+        NOFAIL(pthread_mutex_init(&p->lock, NULL));
+        for (int i = 0; i < ARRAY_SIZE(p->free); ++i) {
+                NOFAIL(pthread_mutex_init(&p->free[i].lock, NULL));
+                CDS_INIT_LIST_HEAD(&p->free[i].head);
+        }
+        p->limit = max_64(1ll << conf->cshift, (int64_t)POOL_NODES_MIN << (max - TADDR_MIN_SHIFT));
+        atomic_store(&p->budget, p->limit);
+        return 0;
 }
 
-static int64_t pool_used(struct t2 *mod) {
-        return REDUCE(i, ARRAY_SIZE(mod->cache.pool.free), 0ull, + pool_allocated(mod, i));
+static void pool_fini(struct t2 *mod) {
+        struct pool *p = &mod->cache.pool;
+        ASSERT(cds_list_empty(&p->claims) && atomic_load(&p->waiting) == 0);
+        while (!cds_list_empty(&p->bare)) {
+                struct node *n = COF(p->bare.next, struct node, free);
+                cds_list_del(&n->free);
+                NOFAIL(pthread_rwlock_destroy(&n->lock));
+                mem_free(n);
+        }
+        for (int i = 0; i < ARRAY_SIZE(p->free); ++i) {
+                ASSERT(cds_list_empty(&p->free[i].head));
+                NOFAIL(pthread_mutex_destroy(&p->free[i].lock));
+        }
+        NOFAIL(pthread_mutex_destroy(&p->lock));
+}
+
+static int64_t pool_have(struct pool *p) { /* Units that can be used without evicting anything. */
+        int64_t have = atomic_load_explicit(&p->budget, memory_order_relaxed);
+        for (uint32_t mask = atomic_load_explicit(&p->active, memory_order_relaxed); mask != 0; mask &= mask - 1) {
+                int i = __builtin_ctz(mask);
+                have += READ_ONCE(p->free[i].nr) << i;
+        }
+        return have;
 }
 
 enum {
@@ -8496,9 +8552,9 @@ enum {
         SCAN_RATE_SHIFT = 6
 };
 
-static bool stress(struct freelist *free, int *pressure) {
-        int64_t have = free->avail + free->nr;
-        int64_t nr   = free->total - have;
+static bool stress(struct pool *p, int *pressure) {
+        int64_t have = pool_have(p);
+        int64_t nr   = p->limit - have;
         int64_t hi   = nr >> (10 - FREE_HI);
         int64_t lo   = nr >> (10 - FREE_LO);
         if (have < hi) {
@@ -8523,16 +8579,16 @@ static __thread struct throttle {
         uint32_t fails; /* Consecutive throttling scans that freed nothing. */
 } throttle;
 
-static void pool_throttle(struct t2 *mod, struct freelist *free, taddr_t addr, uint32_t hash) {
+static void pool_throttle(struct t2 *mod, uint32_t hash) {
         int pressure;
-        if (mod->cache.direct && stress(free, &pressure)) {
+        if (mod->cache.direct && stress(&mod->cache.pool, &pressure)) {
                 int32_t rate = SCAN_RATE_SHIFT - pressure / (32 / SCAN_RATE_SHIFT);
                 int32_t run  = 1 << ((pressure / 4) + 3);
                 if (UNLIKELY((hash & MASK(rate)) == 0)) {
                         struct maxwell_data *md = &mod->cache.md;
                         if (throttle.skip > 0) {
                                 --throttle.skip;
-                        } else if (scan(mod, run, NULL, md->crittemp, md->critfrac, taddr_sbits(addr)) > 0) {
+                        } else if (scan(mod, run, NULL, md->crittemp, md->critfrac) > 0) {
                                 throttle.fails = 0;
                         } else {
                                 throttle.fails = min_32(throttle.fails + 1, THROTTLE_FAILS_MAX);
@@ -8542,16 +8598,15 @@ static void pool_throttle(struct t2 *mod, struct freelist *free, taddr_t addr, u
         }
 }
 
-static struct node *free_get(struct freelist *free) {
+static struct node *free_take(struct freelist *free) {
         struct node *n = COF(free->head.next, struct node, free);
         cds_list_del(&n->free);
         --free->nr;
-        mutex_unlock(&free->lock);
+        return n;
+}
+
+static void node_reset(struct node *n) {
         ASSERT(n->ref == 0);
-        CINC(alloc_pool);
-        if (LIKELY(n->ntype != NULL) && NCALLD(n, fini) != NULL) {
-                NCALLD(n, fini(n));
-        }
         cookie_invalidate(&n->cookie);
         SET0(&n->kelvin);
         n->seq   = 0;
@@ -8565,71 +8620,234 @@ static struct node *free_get(struct freelist *free) {
         if (n->heads != NULL) {
                 n->heads->valid = false;
         }
+}
+
+static struct node *node_recycle(struct node *n) {
+        CINC(alloc_pool);
+        if (LIKELY(n->ntype != NULL) && NCALLD(n, fini) != NULL) {
+                NCALLD(n, fini(n));
+        }
+        node_reset(n);
         return n;
+}
+
+/* Frees everything, except for the node itself: stale hints can point to it, see hint_peek(). */
+static void node_dismantle(struct node *n) {
+        if (LIKELY(n->ntype != NULL) && NCALLD(n, fini) != NULL) {
+                NCALLD(n, fini(n));
+        }
+        WRITE_ONCE(n->ntype, NULL);
+        mem_free(n->radix);
+        mem_free(n->hint);
+        mem_free(n->heads);
+        mem_free(n->order);
+        mem_free(n->data);
+        n->radix = NULL;
+        n->hint  = NULL;
+        n->heads = NULL;
+        n->order = NULL;
+        n->data  = NULL;
+}
+
+static void bare_put_locked(struct pool *p, struct node *n) {
+        cds_list_add(&n->free, &p->bare);
+        atomic_fetch_add(&p->bare_nr, 1);
+}
+
+static void bare_put(struct t2 *mod, struct node *n) {
+        struct pool *p = &mod->cache.pool;
+        WITH_LOCK_VOID(bare_put_locked(p, n), &p->lock);
+}
+
+static struct node *bare_get(struct t2 *mod) {
+        struct pool *p = &mod->cache.pool;
+        struct node *n = NULL;
+        if (atomic_load(&p->bare_nr) > 0) {
+                mutex_lock(&p->lock);
+                if (LIKELY(!cds_list_empty(&p->bare))) {
+                        n = COF(p->bare.next, struct node, free);
+                        cds_list_del(&n->free);
+                        atomic_fetch_sub(&p->bare_nr, 1);
+                }
+                mutex_unlock(&p->lock);
+        }
+        return n;
+}
+
+struct claim {
+        struct cds_list_head linkage;
+        int                  idx;
+        bool                 done;
+        struct node         *node; /* NULL if the budget is granted instead. */
+        pthread_cond_t       cond;
+};
+
+static bool budget_take(struct pool *p, int idx) { /* Called under the freelist lock. */
+        int64_t units  = 1ll << idx;
+        int64_t budget = atomic_load(&p->budget);
+        while (budget >= units) {
+                if (atomic_compare_exchange_weak(&p->budget, &budget, budget - units)) {
+                        ++p->free[idx].total;
+                        if (UNLIKELY((atomic_load(&p->active) & (1u << idx)) == 0)) {
+                                atomic_fetch_or(&p->active, 1u << idx);
+                        }
+                        return true;
+                }
+        }
+        return false;
+}
+
+static bool pool_convert(struct pool *p) { /* Dismantles a free node of the size that has the most memory on its list. */
+        int64_t      max  = 0;
+        int          best = -1;
+        struct node *n    = NULL;
+        for (int i = 0; i < ARRAY_SIZE(p->free); ++i) {
+                int64_t units = WITH_LOCK(p->free[i].nr, &p->free[i].lock) << i;
+                if (units > max) {
+                        max  = units;
+                        best = i;
+                }
+        }
+        if (best >= 0) {
+                struct freelist *free = &p->free[best];
+                mutex_lock(&free->lock);
+                if (LIKELY(free->nr > 0)) {
+                        n = free_take(free);
+                        --free->total;
+                }
+                mutex_unlock(&free->lock);
+                if (LIKELY(n != NULL)) {
+                        CINC(alloc_convert);
+                        node_dismantle(n);
+                        bare_put_locked(p, n);
+                        atomic_fetch_add(&p->budget, 1ll << best);
+                }
+        }
+        return best >= 0;
+}
+
+/*
+ * Grants free memory to the waiting threads. The oldest claim is met first, and the rest wait for it, otherwise small nodes
+ * would take all the memory as it is freed, and a claim for a large node would never be met.
+ *
+ * A wake-up cannot be lost: ->waiting is incremented before the lists are looked at under their locks, and is checked
+ * after a node was added to a list (or the budget was increased).
+ */
+static void pool_settle(struct pool *p) {
+        while (!cds_list_empty(&p->claims)) {
+                struct claim    *claim = COF(p->claims.next, struct claim, linkage);
+                struct freelist *free  = &p->free[claim->idx];
+                mutex_lock(&free->lock);
+                if (free->nr > 0) {
+                        claim->node = free_take(free);
+                        claim->done = true;
+                } else {
+                        claim->done = budget_take(p, claim->idx);
+                }
+                mutex_unlock(&free->lock);
+                if (claim->done) {
+                        cds_list_del(&claim->linkage);
+                        atomic_fetch_sub(&p->waiting, 1);
+                        NOFAIL(pthread_cond_signal(&claim->cond));
+                } else if (!pool_convert(p)) {
+                        break;
+                }
+        }
+}
+
+static void pool_kick(struct pool *p) {
+        if (UNLIKELY(atomic_load(&p->waiting) > 0)) {
+                WITH_LOCK_VOID(pool_settle(p), &p->lock);
+        }
+}
+
+static void pool_put(struct t2 *mod, struct node *n) {
+        struct pool     *p    = &mod->cache.pool;
+        struct freelist *free = &p->free[taddr_sbits(n->addr)];
+        mutex_lock(&free->lock);
+        cds_list_add(&n->free, &free->head);
+        ++free->nr;
+        mutex_unlock(&free->lock);
+        pool_kick(p);
+}
+
+static void pool_grow(struct t2 *mod, int64_t units) {
+        struct pool *p = &mod->cache.pool;
+        atomic_fetch_add(&p->budget, units);
+        pool_kick(p);
+}
+
+static struct node *pool_claim(struct t2 *mod, int idx) {
+        struct cache *c     = &mod->cache;
+        struct pool  *p     = &c->pool;
+        struct claim  claim = { .idx = idx };
+        NOFAIL(pthread_cond_init(&claim.cond, NULL));
+        mutex_lock(&p->lock);
+        cds_list_add_tail(&claim.linkage, &p->claims);
+        atomic_fetch_add(&p->waiting, 1);
+        pool_settle(p);
+        if (UNLIKELY(!claim.done)) {
+                CINC(alloc_wait);
+                atomic_fetch_add(&p->want, 1ll << idx);
+                NOFAIL(pthread_cond_signal(&c->want));
+                if (c->direct) {
+                        struct maxwell_data *md = &c->md; /* Hot nodes stay: see crit_temp(). */
+                        mutex_unlock(&p->lock);
+                        scan(mod, SCAN_RUN, NULL, md->crittemp, md->critfrac);
+                        CINC(scan_direct);
+                        mutex_lock(&p->lock);
+                }
+                while (!claim.done) { /* Wait for eviction or write-back to free nodes, see pool_put(). */
+                        NOFAIL(pthread_cond_wait(&claim.cond, &p->lock));
+                }
+        }
+        mutex_unlock(&p->lock);
+        NOFAIL(pthread_cond_destroy(&claim.cond));
+        return claim.node;
 }
 
 /* Returns NULL if the caller can allocate a new node. If it does not, it must call pool_unget(). */
 static struct node *pool_get(struct t2 *mod, taddr_t addr, uint32_t hash) {
-        int              idx  = taddr_sbits(addr);
-        struct cache    *c    = &mod->cache;
-        struct freelist *free = &c->pool.free[idx];
-        struct node     *n    = NULL;
-        pool_throttle(mod, free, addr, hash);
-        mutex_lock(&free->lock);
-        if (LIKELY(free->avail == 0)) {
-                NOFAIL(pthread_cond_signal(&c->want));
-                while (UNLIKELY(free->nr == 0 && free->avail == 0)) {
-                        if (c->direct) {
-                                struct maxwell_data *md = &c->md; /* Hot nodes stay: see crit_temp(). */
-                                mutex_unlock(&free->lock);
-                                scan(mod, SCAN_RUN, NULL, md->crittemp, md->critfrac, idx);
-                                mutex_lock(&free->lock);
-                                CINC(scan_direct);
-                        }
-                        if (free->nr == 0 && free->avail == 0) { /* Wait for write-back to free a node, see nfini(). */
-                                atomic_fetch_add(&free->want, 1);
-                                NOFAIL(pthread_cond_wait(&free->got, &free->lock));
-                                CINC(alloc_wait);
-                        }
+        int              idx   = taddr_sbits(addr);
+        struct cache    *c     = &mod->cache;
+        struct pool     *p     = &c->pool;
+        struct freelist *free  = &p->free[idx];
+        struct node     *n     = NULL;
+        bool             done  = false;
+        pool_throttle(mod, hash);
+        if (LIKELY(atomic_load(&p->waiting) == 0)) {
+                mutex_lock(&free->lock);
+                if (LIKELY(free->nr != 0)) {
+                        n = free_take(free);
+                        done = true;
+                } else {
+                        done = budget_take(p, idx);
+                }
+                mutex_unlock(&free->lock);
+                if (LIKELY(atomic_load_explicit(&p->budget, memory_order_relaxed) < 1ll << idx)) {
+                        NOFAIL(pthread_cond_signal(&c->want));
                 }
         }
-        if (LIKELY(free->nr != 0)) {
-                n = free_get(free);
-        } else {
-                --free->avail;
-                mutex_unlock(&free->lock);
+        if (UNLIKELY(!done)) {
+                n = pool_claim(mod, idx);
         }
-        return n;
+        return n != NULL ? node_recycle(n) : NULL;
 }
 
 static void pool_unget(struct t2 *mod, taddr_t addr) {
-        struct freelist *free = &mod->cache.pool.free[taddr_sbits(addr)];
-        mutex_lock(&free->lock);
-        ++free->avail;
-        NOFAIL(pthread_cond_signal(&free->got));
-        mutex_unlock(&free->lock);
+        int              idx  = taddr_sbits(addr);
+        struct freelist *free = &mod->cache.pool.free[idx];
+        WITH_LOCK_VOID(--free->total, &free->lock);
+        pool_grow(mod, 1ll << idx);
 }
 
 static void pool_clean(struct t2 *mod) {
-        for (int i = 0; i < ARRAY_SIZE(mod->cache.pool.free); ++i) {
-                struct freelist *free = &mod->cache.pool.free[i];
-                mutex_lock(&free->lock);
-                while (!cds_list_empty(&free->head)) {
-                        struct node *n = COF(free->head.next, struct node, free);
-                        cds_list_del(&n->free);
-                        if (LIKELY(n->ntype != NULL && NCALLD(n, fini) != NULL)) {
-                                NCALLD(n, fini(n));
-                        }
-                        NOFAIL(pthread_rwlock_destroy(&n->lock));
-                        mem_free(n->radix);
-                        mem_free(n->hint);
-                        mem_free(n->heads);
-                        mem_free(n->order);
-                        mem_free(n->data);
-                        mem_free(n);
-                }
-                mutex_unlock(&free->lock);
+        struct pool *p = &mod->cache.pool;
+        mutex_lock(&p->lock);
+        while (pool_convert(p)) {
+                ;
         }
+        mutex_unlock(&p->lock);
 }
 
 /* @avg */
@@ -14090,7 +14308,7 @@ static bool wal_throttle(const struct t2_te *engine, struct t2_node *nn) {
 static lsn_t wal_limit(const struct wal_te *en) {
         struct cache *c = &en->mod->cache;
         lsn_t lim = en->max_paged + (cache_used(c) * (en->max_persistent - en->max_paged) >> c->shift);
-        if (wal_log_free(en) < (en->log_size >> 1) || READ_ONCE(en->open_waiting) > 0) {
+        if (wal_log_free(en) < (en->log_size >> 1) || READ_ONCE(en->open_waiting) > 0 || atomic_load(&c->pool.waiting) > 0) {
                 lim += (en->max_persistent - lim + 1) >> 1; /* Round up, to reach ->max_persistent eventually. */
         }
         return lim;
@@ -17740,6 +17958,45 @@ static void plan_ut() {
 
 enum { POOL_UT_SHIFT = 14 };
 
+enum { POOL_UT_THREADS = 8, POOL_UT_OPS = 1000, POOL_UT_CLASSES = 7 };
+
+/* Nodes of different sizes compete for the memory that can hold one node of the largest size per thread. */
+static void *pool_ut_mix(void *arg) {
+        static _Atomic(int) id  = 0;
+        struct t2          *mod = arg;
+        unsigned            rnd = atomic_fetch_add(&id, 1);
+        uint64_t            pos = 0x1000000ull * (rnd + 1);
+        t2_thread_register(mod, "ut");
+        for (int i = 0; i < POOL_UT_OPS; ++i) {
+                int          shift = TADDR_MIN_SHIFT + rand_r(&rnd) % POOL_UT_CLASSES;
+                struct node *n     = ninit(mod, taddr_make(pos + ((uint64_t)(i % 64) << (TADDR_MIN_SHIFT + POOL_UT_CLASSES)), shift));
+                ASSERT(EISOK(n));
+                memset(n->data + SOF(struct header), i, (1 << shift) - SOF(struct header)); /* Counters use the header. */
+                ndelete(n);
+                put(n);
+        }
+        t2_thread_degister(mod);
+        return NULL;
+}
+
+static int64_t pool_ut_units(struct pool *p) {
+        return atomic_load(&p->budget) + REDUCE(i, ARRAY_SIZE(p->free), 0ll, + (p->free[i].total << i));
+}
+
+static void pool_ut_cycle(struct t2 *mod, int shift, int nr) { /* Gets nr nodes at once and frees them. */
+        struct node *n[256];
+        ASSERT(nr <= ARRAY_SIZE(n));
+        for (int i = 0; i < nr; ++i) {
+                n[i] = SAFE_ALLOC(ninit(mod, taddr_make(0x40000000 + ((uint64_t)i << 20), shift)));
+                ASSERT(EISOK(n[i]));
+        }
+        for (int i = 0; i < nr; ++i) {
+                ndelete(n[i]);
+                put(n[i]);
+        }
+        urcu_memb_barrier();
+}
+
 static void *pool_ut_wait(void *arg) {
         struct t2      *mod  = arg;
         taddr_t         addr = taddr_make(0x200000, POOL_UT_SHIFT);
@@ -17812,32 +18069,65 @@ static void retire_ut() {
 
 static void pool_ut() {
         struct t2       *mod;
+        struct pool     *p;
         struct freelist *free;
-        int64_t          avail;
+        struct freelist *small;
+        int64_t          budget;
+        int64_t          units;
+        int64_t          used;
         pthread_t        waiter;
+        pthread_t        mix[POOL_UT_THREADS];
         if (!usuite("pool")) {
                 return;
         }
         utest("fail");
         mod = T2_INIT(ut_storage, NULL, HT_SHIFT, CA_SHIFT, ttypes, ntypes);
         ASSERT(EISOK(mod));
-        free  = &mod->cache.pool.free[taddr_sbits(taddr_make(0, POOL_UT_SHIFT))]; /* No other nodes of this size. */
-        avail = free->avail;
-        ASSERT(avail > 0 && free->nr == 0);
+        p      = &mod->cache.pool;
+        free   = &p->free[POOL_UT_SHIFT - TADDR_MIN_SHIFT]; /* No other nodes of this size. */
+        small  = &p->free[1];                               /* Nor of this. */
+        budget = atomic_load(&p->budget);
+        units  = pool_ut_units(p);
+        used   = cache_used(&mod->cache); /* The super-block and the logical log. */
+        ASSERT(budget > 0 && free->nr == 0 && free->total == 0 && small->total == 0);
         for (int i = 0; i < 10; ++i) {
                 struct node *n = FAIL_ALLOC(1, ninit(mod, taddr_make(0x100000, POOL_UT_SHIFT)));
                 ASSERT(EISERR(n) && ERRCODE(n) == -ENOMEM);
-                ASSERT(free->avail == avail);
+                ASSERT(atomic_load(&p->budget) == budget && free->total == 0);
         }
         utest("wait");
-        WITH_LOCK_VOID(free->avail = 0, &free->lock);
+        urcu_memb_barrier();
+        pool_clean(mod); /* Nodes freed by the initialisation. */
+        budget = atomic_exchange(&p->budget, 0);
+        ASSERT(pool_have(p) == 0);
         NOFAIL(pthread_create(&waiter, NULL, &pool_ut_wait, mod));
-        while (atomic_load(&free->want) == 0) {
+        while (atomic_load(&p->want) == 0) {
                 usleep(1000);
         }
-        pool_unget(mod, taddr_make(0, POOL_UT_SHIFT));
+        ASSERT(atomic_load(&p->waiting) == 1);
+        pool_grow(mod, 64);
         NOFAIL(pthread_join(waiter, NULL));
-        WITH_LOCK_VOID(free->avail = avail - 1, &free->lock);
+        urcu_memb_barrier();
+        ASSERT(free->nr == 1 && free->total == 1 && atomic_load(&p->budget) == 32);
+        utest("convert");
+        pool_ut_cycle(mod, TADDR_MIN_SHIFT + 1, 32); /* 16 from the budget, 16 from the large node. */
+        ASSERT(small->nr == 32 && small->total == 32 && free->total == 0 && atomic_load(&p->budget) == 0);
+        pool_ut_cycle(mod, POOL_UT_SHIFT, 1);
+        ASSERT(small->nr == 16 && small->total == 16 && free->nr == 1 && free->total == 1 && atomic_load(&p->budget) == 0);
+        pool_ut_cycle(mod, POOL_UT_SHIFT, 2);
+        ASSERT(small->total == 0 && free->nr == 2 && free->total == 2);
+        utest("mix");
+        pool_grow(mod, ((int64_t)POOL_UT_THREADS << (POOL_UT_CLASSES - 1)) - 64);
+        for (int i = 0; i < POOL_UT_THREADS; ++i) {
+                NOFAIL(pthread_create(&mix[i], NULL, &pool_ut_mix, mod));
+        }
+        for (int i = 0; i < POOL_UT_THREADS; ++i) {
+                NOFAIL(pthread_join(mix[i], NULL));
+        }
+        urcu_memb_barrier();
+        pool_grow(mod, budget - ((int64_t)POOL_UT_THREADS << (POOL_UT_CLASSES - 1)));
+        ASSERT(pool_ut_units(p) == units && atomic_load(&p->waiting) == 0);
+        ASSERT(cache_used(&mod->cache) == used);
         utest("fini");
         t2_fini(mod);
         utestdone();
