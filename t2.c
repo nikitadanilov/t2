@@ -1944,6 +1944,7 @@ void t2_fini(struct t2 *mod) {
                 SCALL(mod, fini);
                 __attribute__((fallthrough));
         case HT_INIT:
+                urcu_memb_barrier(); /* Nodes were evicted until cache_fini() stopped maxwelld: wait for free_callback(). */
                 ht_clean(&mod->ht);
                 ht_fini(&mod->ht);
                 __attribute__((fallthrough));
