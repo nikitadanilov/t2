@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+
+# Copyright 2023--2026 Nikita Danilov <danilov@gmail.com>
+# See https://github.com/nikitadanilov/t2/blob/master/LICENCE for licencing information.
+
+# Runs YCSB against t2. Build it first: ./build -f -y
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+root=$(dirname "$here")
+
+case "$1" in
+    (load) set -- site.ycsb.Client -load -db site.ycsb.db.t2.T2Client "${@:2}"
+;;  (run)  set -- site.ycsb.Client -t    -db site.ycsb.db.t2.T2Client "${@:2}"
+;;  (test) set -- site.ycsb.db.t2.T2ClientTest "${@:2}"
+;;  (*)
+        echo "Usage: $0 load|run [-P WORKLOAD] [-p NAME=VALUE] [-threads NR] [-s] ..."
+        echo "       $0 test"
+        exit 1
+esac
+
+lib=$(ls "$here"/out/libt2ycsb.so "$here"/out/libt2ycsb.dylib 2>/dev/null)
+if [ -z "$lib" ] ;then
+    echo "Not built. Run ./build -f -y in $root."
+    exit 1
+fi
+java=${JAVA_HOME:-$(cat "$here/out/java-home")}/bin/java
+# Since 24 java warns about native libraries without this option. Old versions do not have it.
+if "$java" --enable-native-access=ALL-UNNAMED -version >/dev/null 2>&1 ;then
+    native=--enable-native-access=ALL-UNNAMED
+fi
+ulimit -n 32000 2>/dev/null # t2 opens hundreds of files.
+exec "$java" $native $JAVA_OPTS -Dt2.lib="$lib" \
+    -cp "$here/out/classes:$root/ycsb-src/core/target/*:$root/ycsb-src/core/target/dependency/*" "$@"

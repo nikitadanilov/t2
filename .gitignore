@@ -25,3 +25,5 @@ libt2*.dylib
 t2.pc
 t2Config.cmake
 t2ConfigVersion.cmake
+ycsb-src
+t2-ycsb-data

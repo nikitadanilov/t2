@@ -246,6 +246,33 @@ function setup_backend() {
     esac
 }
 
+function java_home() {
+    if [ -n "$JAVA_HOME" ] ;then
+        echo "$JAVA_HOME"
+    elif [ "$distro" = darwin ] ;then
+        # openjdk of Homebrew is not visible to java_home, unless it is linked in /Library/Java.
+        /usr/libexec/java_home 2>/dev/null || echo "$(brew --prefix openjdk)/libexec/openjdk.jdk/Contents/Home"
+    else
+        dirname "$(dirname "$(readlink -f "$(command -v javac)")")"
+    fi
+}
+
+function setup_ycsb() {
+    revision=ae02b31fa7784b3892f121c06638aa0cd972fa06
+    case "$distro" in
+        (ubuntu)
+            run as_root apt install -y default-jdk-headless maven
+    ;;  (darwin)
+            run brew install openjdk maven
+    esac
+    if [ ! -d ycsb-src ] ;then
+        run git clone https://github.com/brianfrankcooper/YCSB.git ycsb-src
+    fi
+    run git -C ycsb-src checkout -q "$revision"
+    # Only the core: the bindings of other stores have hundreds of dependencies.
+    run env JAVA_HOME="$(java_home)" mvn -B -q -f ycsb-src/pom.xml -Psource-run -pl site.ycsb:core -am package -DskipTests
+}
+
 function setup_card() {
     setup_prereq_t2
     run "$VENV_PIP" install requests
@@ -315,6 +342,29 @@ function bft() {
     fi
 }
 
+function ycsb() {
+    local java out=ycsb/out lib_obj=t2-lib.o
+    java="$(java_home)"
+    if ! ls ycsb-src/core/target/core-*.jar >/dev/null 2>&1 ;then
+        echo "YCSB is not built in ycsb-src. Run without -x."
+        exit 1
+    fi
+    [ -f t2-dl.o ] && lib_obj=t2-dl.o # The library is loaded by dlopen(), see LIB_CFLAGS.
+    run rm -fr "$out"
+    run mkdir -p "$out/classes"
+    # As the core of YCSB, so that JAVA_HOME of ycsb/ycsb can be older than the compiler.
+    run "$java/bin/javac" -source 8 -target 8 -Xlint:-options -nowarn -d "$out/classes" -cp 'ycsb-src/core/target/*' ycsb/*.java
+    case "$platform" in
+        (*Darwin*)
+            run $CC $CFLAGS -I. -I"$java/include" -I"$java/include/darwin" -dynamiclib ycsb/t2-ycsb.c $lib_obj $lib_ldflags -o "$out/libt2ycsb.dylib"
+            ;;
+        (*)
+            run $CC $CFLAGS -I. -I"$java/include" -I"$java/include/linux" -fPIC -shared ycsb/t2-ycsb.c $lib_obj $lib_ldflags -o "$out/libt2ycsb.so"
+            ;;
+    esac
+    echo "$java" > "$out/java-home"
+}
+
 function coverage() {
     run rm -fr coverage
     run mkdir coverage
@@ -340,6 +390,7 @@ function library() {
     for f in $LDFLAGS ;do
         case "$f" in (-rdynamic|-ltcmalloc|-lprofiler) ;; (*) ldflags="$ldflags $f" ;; esac
     done
+    lib_ldflags="$ldflags"
     run $CC $CFLAGS $LIB_CFLAGS -fPIC -DUT=0 -DBN=0 -c t2.c -o t2-lib.o
     run rm -f libt2.a
     run ar rcs libt2.a t2-lib.o
@@ -444,8 +495,9 @@ function install_library() { # Into $DESTDIR$PREFIX, with root privileges if it 
 }
 
 function usage() {
-    echo "Usage: ./build [-d|-f] [-u] [-b] [-c] [-A] [-g] [-R] [-i] [-D SYM] [-o OPTION] [-B BACKEND] [-x]"
+    echo "Usage: ./build [-d|-f] [-u] [-b] [-c] [-A] [-g] [-R] [-i] [-D SYM] [-o OPTION] [-B BACKEND] [-y] [-x]"
     echo "  -B BACKEND  Enable backend: bftree|rocksdb|leveldb|lmdb|map (can be repeated)"
+    echo "  -y          Build YCSB and its binding for t2, see ycsb/ycsb; with -u, test the binding"
     echo "  -i          Install the library, t2.h, pkg-config and CMake files in \$DESTDIR\$PREFIX (default /usr/local)"
     echo "  -g          Build with coverage (gcov), run unit tests and report coverage"
     echo "  -R          Report coverage from existing data (e.g., after ./ut c...) and exit"
@@ -464,6 +516,7 @@ use_leveldb=0
 use_lmdb=0
 use_map=0
 use_bftree=0
+use_ycsb=0
 
 while [ $# != 0 ] ;do
     case "$1" in
@@ -508,6 +561,8 @@ while [ $# != 0 ] ;do
             exit
     ;;  ('-x')
             skipdeps=1
+    ;;  ('-y')
+            use_ycsb=1
     ;;  ('-i')
             install=1
     ;;  ('-h'|'--help')
@@ -528,6 +583,7 @@ if [ "$skipdeps" != 1 ]; then
     [ "$use_rocksdb" = 1 ] && setup_backend rocksdb
     [ "$use_lmdb" = 1 ] && setup_backend lmdb
     [ "$use_map" = 1 ] && setup_backend map
+    [ "$use_ycsb" = 1 ] && setup_ycsb
     [ "$builddocs" = 1 ] && setup_card
 fi
 
@@ -606,9 +662,11 @@ BN_CFLAGS="$BN_CFLAGS -DUSE_LMDB=$use_lmdb -DUSE_MAP=$use_map -DUSE_BFTREE=$use_
 [ $use_bftree == 1 ] && bft
 run $CC $CFLAGS $BN_CFLAGS bn.c t2.o $BN_LDFLAGS $LDFLAGS $BN_RPATH -o bn
 library
+[ "$use_ycsb" = 1 ] && ycsb
 if [ "$runut" = 1 ] ; then
     runprep
     run ./ut
+    [ "$use_ycsb" = 1 ] && run ./ycsb/ycsb test
     if [ "$gcov" = 1 ] ;then
         coverage
     fi

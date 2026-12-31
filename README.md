@@ -53,6 +53,7 @@ Other options:
 - `-g`: build with coverage (gcov), run all unit tests and report coverage in
   `coverage/`;
 - `-R`: report coverage from the existing data and exit;
+- `-y`: build YCSB and its binding, see [YCSB](#ycsb);
 - `-A`: build with the address sanitiser;
 - `-D SYM`: define a preprocessor symbol;
 - `-o OPTION`: set one of `debug`, `nodebug`, `counters`, `nocounters`, `opt`,
@@ -93,6 +94,43 @@ With `-T`, `bn` enables logging in the backends that have it. `rocksdb` and
 `leveldb` write the log without syncing it. An update of `bftree` additionally
 waits, up to a millisecond, until its log record is written, so updates are slow
 with few threads. `leveldb` always logs, `lmdb` and `map` never do.
+
+YCSB
+----
+
+`ycsb/` is a binding for [YCSB](https://github.com/brianfrankcooper/YCSB). To
+install Java and Maven, clone a fixed revision of YCSB into `ycsb-src`, build its
+core and the binding:
+
+    $ ./build -f -y
+
+With `-x`, only the binding is built, `ycsb-src` has to be there already. With
+`-u`, the binding is tested after the unit tests. To test it separately, use
+`./ycsb/ycsb test`.
+
+To load the records of a workload and to run it (other options are those of YCSB):
+
+    $ ./ycsb/ycsb load -P ycsb-src/workloads/workloada -p recordcount=1000000 -threads 16
+    $ ./ycsb/ycsb run  -P ycsb-src/workloads/workloada -p recordcount=1000000 -p operationcount=1000000 -threads 16
+
+Java is taken from `JAVA_HOME`, its options from `JAVA_OPTS`. Properties of the
+binding:
+
+- `t2.dir` (`t2-ycsb-data`): the directory of the store. It is created, if
+  necessary. To start afresh, delete it;
+- `t2.cacheshift` (22): the cache takes at most `512 << cacheshift` bytes;
+- `t2.leafshift`, `t2.twigshift`, `t2.internalshift` (14): binary logarithms of
+  node sizes. They matter only when the store is created;
+- `t2.wal` (`true`): use the write-ahead log;
+- `t2.sync` (`false`): an update waits until its log record is on the storage;
+- `t2.buffer` (1048576): the size of the buffer of each thread. A record has to
+  fit in it.
+
+t2 cannot overwrite a record, so an update reads the record, deletes it and
+inserts the new version. These are 3 tree operations, and the last 2 are logged
+separately: a crash between them loses the record. Updates of the same key are
+serialised by the binding, and a read that does not find a key repeats the lookup
+under the same lock. A scan can miss a record that is being updated.
 
 Installation
 ------------
