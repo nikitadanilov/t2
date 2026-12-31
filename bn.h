@@ -204,11 +204,6 @@ struct kvdata {
                         rocksdb_iterator_t *it;
                 } r;
 #endif
-#if USE_BFTREE
-                struct {
-                        void *it;
-                } b;
-#endif
         } u;
 };
 

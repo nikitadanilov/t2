@@ -1040,18 +1040,12 @@ static int l_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, en
 #include <dlfcn.h>
 
 struct bftree_api {
-        int  (*db_open) (const char *path, bool create_if_missing, void **out_db);
+        int  (*db_open) (const char *path, bool make, uint64_t cache, void **out_db);
         void (*db_close)(void *db);
         int  (*get)     (void *db, const void *key, int32_t ksize, void *val, int32_t *vsize);
         int  (*put)     (void *db, const void *key, int32_t ksize, const void *val, int32_t vsize);
         int  (*del)     (void *db, const void *key, int32_t ksize);
-        int  (*iter_new)(void *db, void **out_it);
-        void (*iter_del)(void *it);
-        int  (*iter_seek)(void *it, const void *key, int32_t ksize);
-        int  (*iter_next)(void *it);
-        int  (*iter_prev)(void *it);
-        int  (*iter_key)(void *it, const void **key, int32_t *ksize);
-        int  (*iter_val)(void *it, const void **val, int32_t *vsize);
+        int  (*scan)    (void *db, const void *key, int32_t ksize, int32_t nr);
 };
 
 static struct {
@@ -1086,19 +1080,13 @@ static void bft_load(void) {
         bft.api.get       = api_sym("bftree_bn_get");
         bft.api.put       = api_sym("bftree_bn_put");
         bft.api.del       = api_sym("bftree_bn_del");
-        bft.api.iter_new  = api_sym("bftree_bn_iter_new");
-        bft.api.iter_del  = api_sym("bftree_bn_iter_del");
-        bft.api.iter_seek = api_sym("bftree_bn_iter_seek");
-        bft.api.iter_next = api_sym("bftree_bn_iter_next");
-        bft.api.iter_prev = api_sym("bftree_bn_iter_prev");
-        bft.api.iter_key  = api_sym("bftree_bn_iter_key");
-        bft.api.iter_val  = api_sym("bftree_bn_iter_val");
+        bft.api.scan      = api_sym("bftree_bn_scan");
 }
 
 static void b_mount(struct benchmark *b) {
         int rc;
         bft_load();
-        rc = bft.api.db_open("testdb-bftree", true, &b->kv.u.b.db);
+        rc = bft.api.db_open("testdb-bftree", wal_flags & MAKE, 512ull << cache_shift, &b->kv.u.b.db);
         if (rc != 0) {
                 fprintf(stderr, "bf-tree backend open failed: %d\n", rc);
                 abort();
@@ -1113,18 +1101,9 @@ static void b_umount(struct benchmark *b) {
 }
 
 static void b_worker_init(struct rthread *rt, struct kvdata *d, int maxkey, int maxval) {
-        int rc = bft.api.iter_new(d->b->u.b.db, &d->u.b.it);
-        if (rc != 0) {
-                fprintf(stderr, "bf-tree iter_new failed: %d\n", rc);
-                abort();
-        }
 }
 
 static void b_worker_fini(struct rthread *rt, struct kvdata *d) {
-        if (d->u.b.it != NULL) {
-                bft.api.iter_del(d->u.b.it);
-                d->u.b.it = NULL;
-        }
 }
 
 static int b_lookup(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize, void *val, int vsize) {
@@ -1133,43 +1112,20 @@ static int b_lookup(struct rthread *rt, struct kvdata *d, void *key, void *cpy, 
 }
 
 static int b_insert(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize, void *val, int vsize) {
-        return bft.api.put(d->b->u.b.db, key, ksize, val, vsize);
+        int result = bft.api.put(d->b->u.b.db, key, ksize, val, vsize);
+        assert(result == 0);
+        return result;
 }
 
 static int b_delete(struct rthread *rt, struct kvdata *d, void *key, void *cpy, int ksize) {
         return bft.api.del(d->b->u.b.db, key, ksize);
 }
 
-/*
- * Benchmark-oriented iteration:
- * - best effort;
- * - status is always success (0);
- * - fetch key/value to account for lookup/decode work.
- */
+/* Always goes to the larger keys: bf-tree has no scans in the other direction. */
 static int b_next(struct rthread *rt, struct kvdata *d, void *key, int ksize, enum t2_dir dir, int nr) {
-        if (nr <= 0) {
-                return 0;
-        }
-        if (bft.api.iter_seek(d->u.b.it, key, ksize) != 0) {
-                return 0;
-        }
-        for (int i = 0; i < nr; ++i) {
-                const void *k = NULL;
-                const void *v = NULL;
-                int32_t kl = 0;
-                int32_t vl = 0;
-                if (bft.api.iter_key(d->u.b.it, &k, &kl) != 0) {
-                        break;
-                }
-                if (bft.api.iter_val(d->u.b.it, &v, &vl) != 0) {
-                        break;
-                }
-                int rc = (dir == T2_LESS) ? bft.api.iter_prev(d->u.b.it) : bft.api.iter_next(d->u.b.it);
-                if (rc != 0) {
-                        break;
-                }
-        }
-        return 0;
+        int result = nr > 0 ? bft.api.scan(d->b->u.b.db, key, ksize, nr) : 0;
+        assert(result >= 0);
+        return result == nr ? 0 : -ENOENT;
 }
 
 #endif

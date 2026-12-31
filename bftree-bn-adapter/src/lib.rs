@@ -1,21 +1,25 @@
-use bf_tree::{BfTree, LeafReadResult};
-use libc::{EINVAL, ENAMETOOLONG, EEXIST, ENOENT};
-use std::collections::BTreeMap;
+use bf_tree::{BfTree, Config, LeafInsertResult, LeafReadResult, ScanReturnField};
+use libc::{EINVAL, EIO, ENAMETOOLONG, ENOENT};
 use std::ffi::CStr;
+use std::hint::black_box;
+use std::io::ErrorKind;
 use std::os::raw::{c_char, c_int, c_void};
 use std::slice;
-use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const RECORD_MAX: usize = 4096; // More than the default cb_max_record_size of bf-tree.
 
 struct Db {
     tree: BfTree,
-    mirror: RwLock<BTreeMap<Vec<u8>, Vec<u8>>>,
+    updated: AtomicBool, // Since opened.
 }
 
-struct Iter {
-    db: *mut Db,
-    rows: Vec<(Vec<u8>, Vec<u8>)>,
-    pos: usize,
-    valid: bool,
+impl Db {
+    fn update(&self) {
+        if !self.updated.load(Ordering::Relaxed) { // Do not share a dirty cache line between all threads.
+            self.updated.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 fn as_slice<'a>(ptr: *const c_void, len: i32) -> Result<&'a [u8], c_int> {
@@ -25,8 +29,10 @@ fn as_slice<'a>(ptr: *const c_void, len: i32) -> Result<&'a [u8], c_int> {
     Ok(unsafe { slice::from_raw_parts(ptr as *const u8, len as usize) })
 }
 
+/// Opens the snapshot written by bftree_bn_db_close(). With `make`, or if there is none, creates an empty tree.
+/// `cache` is in bytes, a power of 2.
 #[no_mangle]
-pub extern "C" fn bftree_bn_db_open(path: *const c_char, _create_if_missing: bool, out_db: *mut *mut c_void) -> c_int {
+pub extern "C" fn bftree_bn_db_open(path: *const c_char, make: bool, cache: u64, out_db: *mut *mut c_void) -> c_int {
     if path.is_null() || out_db.is_null() {
         return -EINVAL;
     }
@@ -35,25 +41,30 @@ pub extern "C" fn bftree_bn_db_open(path: *const c_char, _create_if_missing: boo
         Ok(s) => s,
         Err(_) => return -EINVAL,
     };
-    let tree = match BfTree::new(path, 64 * 1024 * 1024) {
+    if make {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => return -EIO,
+            _ => (),
+        }
+    }
+    let tree = match BfTree::new_from_snapshot(Config::new(path, cache as usize), None) {
         Ok(t) => t,
         Err(_) => return -EINVAL,
     };
-    let db = Box::new(Db {
-        tree,
-        mirror: RwLock::new(BTreeMap::new()),
-    });
     unsafe {
-        *out_db = Box::into_raw(db) as *mut c_void;
+        *out_db = Box::into_raw(Box::new(Db { tree, updated: AtomicBool::new(make) })) as *mut c_void;
     }
     0
 }
 
+/// Writes a snapshot if the tree was updated. Lookups and scans do not change the file. After many lookups a snapshot
+/// takes minutes: bf-tree looks every cached page up in a linear list.
 #[no_mangle]
 pub extern "C" fn bftree_bn_db_close(db: *mut c_void) {
     if !db.is_null() {
-        unsafe {
-            let _ = Box::from_raw(db as *mut Db);
+        let db = unsafe { Box::from_raw(db as *mut Db) };
+        if db.updated.load(Ordering::Relaxed) {
+            db.tree.snapshot();
         }
     }
 }
@@ -80,10 +91,11 @@ pub extern "C" fn bftree_bn_get(db: *mut c_void, key: *const c_void, ksize: i32,
         }
         LeafReadResult::Deleted => -ENOENT,
         LeafReadResult::NotFound => -ENOENT,
-        _ => -ENAMETOOLONG,
+        LeafReadResult::InvalidKey => -ENAMETOOLONG,
     }
 }
 
+/// Replaces an existing record.
 #[no_mangle]
 pub extern "C" fn bftree_bn_put(db: *mut c_void, key: *const c_void, ksize: i32, val: *const c_void, vsize: i32) -> c_int {
     if db.is_null() {
@@ -98,11 +110,17 @@ pub extern "C" fn bftree_bn_put(db: *mut c_void, key: *const c_void, ksize: i32,
         Err(e) => return e,
     };
     let db = unsafe { &*(db as *mut Db) };
-    db.tree.insert(key, val);
-    db.mirror.write().expect("poisoned").insert(key.to_vec(), val.to_vec());
-    0
+    db.update();
+    match db.tree.insert(key, val) {
+        LeafInsertResult::Success => 0,
+        LeafInsertResult::InvalidKV(msg) => {
+            eprintln!("bf-tree: {msg}");
+            -EINVAL
+        }
+    }
 }
 
+/// Succeeds even if there is no such key: bf-tree does not tell.
 #[no_mangle]
 pub extern "C" fn bftree_bn_del(db: *mut c_void, key: *const c_void, ksize: i32) -> c_int {
     if db.is_null() {
@@ -113,143 +131,32 @@ pub extern "C" fn bftree_bn_del(db: *mut c_void, key: *const c_void, ksize: i32)
         Err(e) => return e,
     };
     let db = unsafe { &*(db as *mut Db) };
+    db.update();
     db.tree.delete(key);
-    match db.mirror.write().expect("poisoned").remove(key) {
-        Some(_) => 0,
-        None => -ENOENT,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn bftree_bn_iter_new(_db: *mut c_void, out_it: *mut *mut c_void) -> c_int {
-    if _db.is_null() || out_it.is_null() {
-        return -EINVAL;
-    }
-    let it = Box::new(Iter {
-        db: _db as *mut Db,
-        rows: Vec::new(),
-        pos: 0,
-        valid: false,
-    });
-    unsafe {
-        *out_it = Box::into_raw(it) as *mut c_void;
-    }
     0
 }
 
+/// Copies out up to `nr` records, in the ascending order from `key`: bf-tree has no descending scans. Returns the
+/// number of records, or an error.
 #[no_mangle]
-pub extern "C" fn bftree_bn_iter_del(it: *mut c_void) {
-    if !it.is_null() {
-        unsafe {
-            let _ = Box::from_raw(it as *mut Iter);
-        }
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn bftree_bn_iter_seek(it: *mut c_void, key: *const c_void, ksize: i32) -> c_int {
-    if it.is_null() {
+pub extern "C" fn bftree_bn_scan(db: *mut c_void, key: *const c_void, ksize: i32, nr: i32) -> c_int {
+    if db.is_null() || nr <= 0 {
         return -EINVAL;
     }
     let key = match as_slice(key, ksize) {
         Ok(k) => k,
         Err(e) => return e,
     };
-    let it = unsafe { &mut *(it as *mut Iter) };
-    it.rows.clear();
-    it.pos = 0;
-    it.valid = false;
-    if it.db.is_null() {
-        return -EINVAL;
+    let db = unsafe { &*(db as *mut Db) };
+    let mut scan = match db.tree.scan_with_count(key, nr as usize, ScanReturnField::KeyAndValue) {
+        Ok(s) => s,
+        Err(_) => return -EINVAL,
+    };
+    let mut rec = [0u8; RECORD_MAX];
+    let mut done = 0;
+    while let Some(len) = scan.next(&mut rec) {
+        black_box((&rec, len));
+        done += 1;
     }
-    let db = unsafe { &*it.db };
-    let mirror = db.mirror.read().expect("poisoned");
-    for (k, v) in mirror.range(key.to_vec()..) {
-        it.rows.push((k.clone(), v.clone()));
-    }
-    if it.rows.is_empty() {
-        return -ENOENT;
-    }
-    it.valid = true;
-    0
-}
-
-fn current(it: &Iter) -> Option<&(Vec<u8>, Vec<u8>)> {
-    if it.valid && it.pos < it.rows.len() {
-        Some(&it.rows[it.pos])
-    } else {
-        None
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn bftree_bn_iter_next(it: *mut c_void) -> c_int {
-    if it.is_null() {
-        return -EINVAL;
-    }
-    let it = unsafe { &mut *(it as *mut Iter) };
-    if !it.valid {
-        return -ENOENT;
-    }
-    if it.pos + 1 >= it.rows.len() {
-        it.valid = false;
-        return -ENOENT;
-    }
-    it.pos += 1;
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn bftree_bn_iter_prev(it: *mut c_void) -> c_int {
-    if it.is_null() {
-        return -EINVAL;
-    }
-    let it = unsafe { &mut *(it as *mut Iter) };
-    if !it.valid || it.pos == 0 {
-        it.valid = false;
-        return -ENOENT;
-    }
-    it.pos -= 1;
-    0
-}
-
-#[no_mangle]
-pub extern "C" fn bftree_bn_iter_key(it: *mut c_void, key: *mut *const c_void, ksize: *mut i32) -> c_int {
-    if it.is_null() || key.is_null() || ksize.is_null() {
-        return -EINVAL;
-    }
-    let it = unsafe { &mut *(it as *mut Iter) };
-    match current(it) {
-        Some((k, _)) => {
-            unsafe {
-                *key = k.as_ptr() as *const c_void;
-                *ksize = k.len() as i32;
-            }
-            0
-        }
-        None => -ENOENT,
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn bftree_bn_iter_val(it: *mut c_void, val: *mut *const c_void, vsize: *mut i32) -> c_int {
-    if it.is_null() || val.is_null() || vsize.is_null() {
-        return -EINVAL;
-    }
-    let it = unsafe { &mut *(it as *mut Iter) };
-    match current(it) {
-        Some((_, v)) => {
-            unsafe {
-                *val = v.as_ptr() as *const c_void;
-                *vsize = v.len() as i32;
-            }
-            0
-        }
-        None => -ENOENT,
-    }
-}
-
-#[allow(dead_code)]
-fn _errno_examples() -> c_int {
-    -EEXIST
+    done
 }

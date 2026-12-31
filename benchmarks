@@ -48,7 +48,7 @@ cmd='o=$$((50000000/${scale})); ./bn ${constant_param} -k${version} -f "${scale}
 echo "    Cursors."
 cmd='o=$$((50000000/${scale}/1000)); ./bn ${constant_param} -k${version} -f "${scale}*$$o*100:next\$$rec8-16/1000" | awk "{ print \$$14 }"'
 ./experiment.py \
-    --title '50M cursor iterations' \
+    --title '50M cursor iterations (bftree: forward only)' \
     --constant_param "$c -M -i1" \
     --version bftree --version rocksdb --version t2 \
     --x_label 'Threads' \

@@ -49,12 +49,11 @@ run() { # LABEL VERSION RUN WORKLOAD: one bn run on a fresh store; appends "LABE
 }
 
 suite() { # VERSION: the workload of the suite run.
-        local w="100*$((N/100))*100:insert\$rec8-16/seq10-20" t
+        # Cursors go before lookups: bf-tree panics in a scan of a page that has only records cached by lookups.
+        local w="100*$((N/100))*100:insert\$rec8-16/seq10-20;16*$((N/16/1000))*100:next\$rec8-16/1000" t
         for t in $threads ;do
                 w="$w;$t*$((N/t))*100:lookup\$rec8-16/20"
         done
-        # bf-tree cursors run at a few operations per second: give it fewer, as only the rate is reported.
-        w="$w;16*$([ $1 = bftree ] && echo 10 || echo $((N/16/1000)))*100:next\$rec8-16/1000"
         echo "$w;16*$((N/16))*100:delete\$rec8-16"
 }
 echo "    5M inserts, lookups, cursor operations, deletes."
@@ -97,12 +96,12 @@ def stat(key):
 versions = sorted({k[1] for k in rate if k[0] == 'suite'}, key=lambda v: ['bftree', 'rocksdb', 't2', 'map'].index(v) if v in ['bftree', 'rocksdb', 't2', 'map'] else 9)
 colours = experiment.assign_colors_to_versions(versions)
 
-# Lookups: phases 1..len(threads) of the suite.
+# Lookups: phases 2..len(threads) + 1 of the suite.
 res = {}
 for v in versions:
     if v == 'map':
         continue
-    s = [stat(('suite', v, 1 + i)) for i in range(len(threads))]
+    s = [stat(('suite', v, 2 + i)) for i in range(len(threads))]
     res[v] = {'means': [x[0] for x in s], 'std_devs': [x[1] for x in s]}
 experiment.plot_results_2d(threads, res, f'{dir}/lookup-5M.png', 'Threads', 'Cumulative lookups per second', '5M lookups (warm)')
 
@@ -116,7 +115,7 @@ for v in versions:
 experiment.plot_results_2d(threads_rnd, res, f'{dir}/insert-rnd.png', 'Threads', 'Cumulative inserts per second', '2M parallel inserts, random 4-byte keys, 10-byte values')
 
 # Single-point operations: inserts (100 threads), cursor iterations and deletes (16 threads).
-ops = [('5M inserts, 100 threads', 0), ('cursor operations (up to 1000\nrecords each), 16 threads', 1 + len(threads)), ('5M deletes, 16 threads', 2 + len(threads))]
+ops = [('5M inserts, 100 threads', 0), ('cursor operations (up to 1000\nrecords each,\nbftree: forward only), 16 threads', 1), ('5M deletes, 16 threads', 2 + len(threads))]
 x = np.arange(len(ops))
 width = 0.8 / len(versions)
 plt.figure(figsize=(9, 5))
@@ -134,8 +133,8 @@ plt.savefig(f'{dir}/operations-5M.png')
 plt.close()
 
 # Text summary.
-rows = [('insert@100', 'suite', 0)] + [(f'lookup@{t}', 'suite', 1 + i) for i, t in enumerate(threads)] + \
-       [('next@16', 'suite', 1 + len(threads)), ('delete@16', 'suite', 2 + len(threads))] + \
+rows = [('insert@100', 'suite', 0)] + [(f'lookup@{t}', 'suite', 2 + i) for i, t in enumerate(threads)] + \
+       [('next@16', 'suite', 1), ('delete@16', 'suite', 2 + len(threads))] + \
        [(f'rnd-insert@{t}', f'rnd{t}', 0) for t in threads_rnd]
 with open(f'{dir}/summary.txt', 'w') as out:
     line = '+' + '-' * 16 + ''.join('+' + '-' * 21 for _ in versions) + '+'
