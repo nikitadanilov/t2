@@ -4,6 +4,7 @@
 # See https://github.com/nikitadanilov/t2/blob/master/LICENCE for licencing information.
 
 # Runs YCSB against t2. Build it first: ./build -f -y
+# With YCSB_KV=rocksdb, runs the same binding against rocksdb, if it was built with -B rocksdb. See also ycsb/compare.
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 root=$(dirname "$here")
@@ -18,9 +19,10 @@ case "$1" in
         exit 1
 esac
 
-lib=$(ls "$here"/out/libt2ycsb.so "$here"/out/libt2ycsb.dylib 2>/dev/null)
+kv=${YCSB_KV:-t2}
+lib=$(ls "$here/out/lib${kv}ycsb.so" "$here/out/lib${kv}ycsb.dylib" 2>/dev/null)
 if [ -z "$lib" ] ;then
-    echo "Not built. Run ./build -f -y in $root."
+    echo "No binding for $kv. Run ./build -f -y in $root, with -B rocksdb for rocksdb."
     exit 1
 fi
 java=${JAVA_HOME:-$(cat "$here/out/java-home")}/bin/java
@@ -29,5 +31,10 @@ if "$java" --enable-native-access=ALL-UNNAMED -version >/dev/null 2>&1 ;then
     native=--enable-native-access=ALL-UNNAMED
 fi
 ulimit -n 32000 2>/dev/null # t2 opens hundreds of files.
+# librocksdb can depend on tcmalloc, which crashes when loaded into a running JVM. Once it is built, t2 uses it too, to compare.
+malloc=$(ldd "$here/out/librocksdbycsb.so" 2>/dev/null | awk '/tcmalloc/ { print $3; exit }')
+if [ -n "$malloc" ] ;then
+    export LD_PRELOAD="$malloc${LD_PRELOAD:+:$LD_PRELOAD}"
+fi
 exec "$java" $native $JAVA_OPTS -Dt2.lib="$lib" \
     -cp "$here/out/classes:$root/ycsb-src/core/target/*:$root/ycsb-src/core/target/dependency/*" "$@"

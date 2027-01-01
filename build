@@ -364,6 +364,10 @@ function ycsb() {
             ;;
         (*)
             run $CC $CFLAGS -I. -I"$java/include" -I"$java/include/linux" -fPIC -shared ycsb/t2-ycsb.c $lib_obj $lib_ldflags -o "$out/libt2ycsb.so"
+            if [ "$use_rocksdb" = 1 ] ;then
+                run $CC $CFLAGS -I"$java/include" -I"$java/include/linux" -fPIC -shared ycsb/rocksdb-ycsb.c \
+                    -L/usr/local/lib -Wl,-rpath,/usr/local/lib -lrocksdb -o "$out/librocksdbycsb.so"
+            fi
             ;;
     esac
     echo "$java" > "$out/java-home"
@@ -502,6 +506,7 @@ function usage() {
     echo "Usage: ./build [-d|-f] [-u] [-b] [-c] [-A] [-g] [-R] [-i] [-D SYM] [-o OPTION] [-B BACKEND] [-y] [-x]"
     echo "  -B BACKEND  Enable backend: bftree|rocksdb|leveldb|lmdb|map (can be repeated)"
     echo "  -y          Build YCSB and its binding for t2, see ycsb/ycsb; with -u, test the binding"
+    echo "              With -B rocksdb (Linux only), build a binding for rocksdb too, see ycsb/compare"
     echo "  -i          Install the library, t2.h, pkg-config and CMake files in \$DESTDIR\$PREFIX (default /usr/local)"
     echo "  -g          Build with coverage (gcov), run unit tests and report coverage"
     echo "  -R          Report coverage from existing data (e.g., after ./ut c...) and exit"

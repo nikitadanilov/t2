@@ -136,6 +136,18 @@ separately: a crash between them loses the record. Updates of the same key are
 serialised by the binding, and a read that does not find a key repeats the lookup
 under the same lock. A scan can miss a record that is being updated.
 
+To compare t2 with rocksdb on Linux, build the same binding for rocksdb and run the
+comparison. It repeats loading and workloads A to F 3 times, takes over an hour, and
+uses `sudo` to drop the page cache before each load:
+
+    $ ./build -f -y -B rocksdb
+    $ ./ycsb/compare
+
+The Java code, the format of records and the locks are common to both stores. The
+properties above, except for the sizes of nodes, have the same meaning for rocksdb.
+To run a single workload against it, use `YCSB_KV=rocksdb ./ycsb/ycsb ...`.
+Parameters of the comparison are environment variables, see `ycsb/compare`.
+
 Installation
 ------------
 

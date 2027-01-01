@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+
+# Compares t2 and rocksdb on the standard workloads of YCSB. Build first: ./build -f -y -B rocksdb
+#
+# For each round and store, prints the phase, operations per second while the clients run, the same with the time that it
+# takes to close the store (this is what YCSB reports), and that time in seconds. Loading is reported only with the closing.
+
+here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+workloads=$here/../ycsb-src/workloads
+records=${RECORDS:-10000000}
+seconds=${SECONDS_PER_RUN:-60}
+rounds=${ROUNDS:-3}
+threads=${THREADS:-16}
+cacheshift=${CACHESHIFT:-23}
+out=${1:-ycsb-$(date +%Y-%m-%d-%H-%M)}
+mkdir -p "$out" || exit 1
+store=$out/store
+
+function run() { # STORE PHASE ROUND ARGS...
+    local name="$out/$1-$2-$3" kv=$1 phase=$2 round=$3
+    shift 3
+    if ! YCSB_KV=$kv "$here/ycsb" "$@" -threads "$threads" -p t2.dir="$store" -p t2.cacheshift="$cacheshift" \
+            -p measurementtype=hdrhistogram > "$name.out" 2> "$name.err" ;then
+        echo "$kv $phase $round failed, see $name.err"
+        exit 1
+    fi
+    awk -F', ' -v tag="$kv $phase $round" -v limit="$([ "$phase" = load ] || echo "$seconds")" '
+        /RunTime/             { time = $3 / 1000 }
+        /OVERALL.*Throughput/ { rate = $3 }
+        END {
+            window = limit == "" || time < limit ? time : limit
+            printf "%-16s %10.0f %10.0f %6.1f\n", tag, rate * time / window, rate, time - window
+        }' "$name.out"
+}
+
+for round in $(seq "$rounds") ;do
+    [ $((round % 2)) = 1 ] && order="t2 rocksdb" || order="rocksdb t2"
+    for kv in $order ;do
+        rm -rf "$store"
+        mkdir "$store"
+        sync
+        sudo sh -c "echo 3 > /proc/sys/vm/drop_caches"
+        run $kv load "$round" load -P "$workloads/workloada" -p recordcount="$records"
+        nr=$records
+        for w in a b c f e d ;do
+            # YCSB reserves keys for the insertions of all operations, whether they are executed or not.
+            case $w in (d) ops=40000000 ;; (e) ops=4000000 ;; (*) ops=2000000000 ;; esac
+            run $kv $w "$round" run -P "$workloads/workload$w" -p recordcount="$nr" -p operationcount=$ops \
+                -p maxexecutiontime="$seconds"
+            new=$(awk -F', ' '$1 == "[INSERT]" && $2 == "Return=OK" { print $3 }' "$out/$kv-$w-$round.out")
+            nr=$((nr + ${new:-0}))
+        done
+    done
+done
+rm -rf "$store"
