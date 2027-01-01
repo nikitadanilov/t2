@@ -178,13 +178,13 @@ Benchmarks
 ----------
 
 The plots below are made by `./benchmarks` script, which runs a "typical" set of
-workloads against t2 and rocksdb (additionally C++ `std::map` is used in some
-cases). Warning: the script takes a lot of time (a few hours) to complete, in
+workloads against t2, rocksdb, leveldb and bf-tree (additionally C++ `std::map` is
+used in some cases), with `-T`. Warning: the script takes a lot of time (a few hours) to complete, in
 part because, by default, it repeats each experiment 3 times (see `nr` variable).
 
 Configuration:
 
-    16-core i7-12650H, 32GB memory, Kingston 501b ssd
+    16-thread i7-12650H, 64GB memory, Kingston OM8PGP41024Q ssd
 
 Insert 50M records:
 
@@ -199,18 +199,21 @@ Now that the key-value store is populated, benchmark lookups at various concurre
 ![lookup 50M records](https://github.com/nikitadanilov/t2/blob/master/doc/images/lookup-50M.png?raw=true)
 
 Next, iterate over the keys: create 50K cursors, each doing 1000 iterations
-(50M iterations total with varying concurrency levels).
+(50M iterations total with varying concurrency levels). The page cache is dropped
+before each run, so with few threads this mostly measures reads from the storage.
 
 ![iterate over 50M records](https://github.com/nikitadanilov/t2/blob/master/doc/images/iterations-50M.png?raw=true)
 
-Delete the records:
+Delete 10M records from a freshly populated store:
 
-![delete 50M records](https://github.com/nikitadanilov/t2/blob/master/doc/images/deletes-50M.png?raw=true)
+![delete 10M records](https://github.com/nikitadanilov/t2/blob/master/doc/images/deletes-10M.png?raw=true)
 
-Insertion of random and sequential keys in a freshly re-initialised key-value store:
+Insertion of random keys in a freshly re-initialised key-value store:
 
 ![insert random keys](https://github.com/nikitadanilov/t2/blob/master/doc/images/insert-rnd.png?raw=true)
 
+The remaining plots are from October 2024, `./benchmarks` no longer makes them.
+Insertion of sequential keys:
 
 ![insert sequential keys](https://github.com/nikitadanilov/t2/blob/master/doc/images/insert-seq.png?raw=true)
 
