@@ -111,7 +111,7 @@ public class T2Client extends DB {
         saved.setProperty("id", "0");
         saved.setProperty("table", table);
         saved.setProperty("wal", "" + wal);
-        saved.setProperty("leaf", "" + number("t2.leafshift", 14, 9, 20));
+        saved.setProperty("leaf", "" + number("t2.leafshift", 12, 9, 20));
         saved.setProperty("twig", "" + number("t2.twigshift", 14, 9, 20));
         saved.setProperty("internal", "" + number("t2.internalshift", 14, 9, 20));
       }

@@ -241,7 +241,7 @@ public final class T2ClientTest {
     String[][] variants = {
         {"t2.wal", "true"},
         {"t2.wal", "false"},
-        {"t2.wal", "true", "t2.leafshift", "12", "t2.twigshift", "13", "t2.internalshift", "15"}
+        {"t2.wal", "true", "t2.leafshift", "14", "t2.twigshift", "13", "t2.internalshift", "15"}
     };
     for (String[] variant : variants) {
       Path dir = Files.createTempDirectory("t2-ycsb");
