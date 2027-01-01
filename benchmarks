@@ -21,7 +21,8 @@ nr=3
 echo "    Inserting 50M records."
 eval $prepare
 eval $clean
-cmd='./bn ${constant_param} -k${version} -f "100*500000*100:insert\$$rec8-16/seq10-20" | grep "^ - " | awk "{ printf(\"%f %f\n\", \$$9, \$$15) }"'
+# sed: the last report covers only the few operations left, but divides them by the whole interval.
+cmd='./bn ${constant_param} -k${version} -f "100*500000*100:insert\$$rec8-16/seq10-20" | grep "^ - " | sed \$$d | awk "{ printf(\"%f %f\n\", \$$9, \$$15) }"'
 ./experiment.py \
     --title '50M inserts, 100 threads' \
     --constant_param "$c -v -r1.0" \
