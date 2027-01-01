@@ -5124,7 +5124,7 @@ static int traverse(struct path *p) {
                                  * After NEXT_ROUNDS discarded rounds, or if the neighbour is not cached, the iterator
                                  * leaves RCU and pins and locks the path. Unpinning in path_fini() is costly, because
                                  * it has to take the lock on the root node hash bucket. To amortise this overhead few
-                                 * upper tree layers are cached in the cursor, see next_cache().
+                                 * upper T2_CURSOR_CACHED layers are cached in the cursor, see next_cache().
                                  */
                                 if (LIKELY(!p->locked)) {
                                         bool valid;
