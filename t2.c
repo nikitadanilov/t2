@@ -1279,6 +1279,7 @@ static bool stress(struct pool *p, int *pressure);
 static int64_t pool_have(struct pool *p);
 static int val_copy(struct t2_rec *r, struct node *n, struct slot *s);
 static int32_t data_vmax(const struct t2 *mod);
+static int64_t rec_max(int shift);
 static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r);
 static void data_free(struct path *p);
 static void buf_clip(struct t2_buf *b, uint32_t mask, void *origin);
@@ -4266,10 +4267,19 @@ static int plan_enter(struct path *p) {
  * under RCU has only to check that the leaf did not change: while the leaf refers to the node, it is not freed.
  */
 
+/*
+ * Records of a leaf are shorter than this. shift() leaves the halves of a split leaf different by at most a record, hence,
+ * either has room for one more if three records fit in a leaf. The rest is for the overhead of the formats.
+ */
+static int64_t rec_max(int shift) {
+        int64_t size = 1ll << shift;
+        return (size - size / 16 - 64) / 3;
+}
+
 static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r) {
         const struct t2_node_type *nt  = t->ttype->ntype(t, 0);
         int32_t                    max = nt->ops->inline_max;
-        return UNLIKELY(4 * (int64_t)rec_len(r) >= 1ll << nt->shift || buf_len(r->val) > max) && max != 0;
+        return UNLIKELY(rec_len(r) >= rec_max(nt->shift) || buf_len(r->val) > max) && max != 0;
 }
 
 enum { DATA_CACHE_SHIFT = 4 }; /* A value takes at most 1/16 of the cache. */
@@ -5304,13 +5314,13 @@ static int next(struct t2_cursor *c) {
 }
 
 /*
- * A split balances the node before it inserts, see shift(). The record has to be smaller than a quarter of a leaf, and its
- * key with a child address, than a quarter of an internal node. The formats have 16-bit lengths, see also HEAP_END.
+ * A split balances the node before it inserts, see shift(). The record has to be shorter than rec_max(), and its key with
+ * a child address, than a quarter of an internal node. The formats have 16-bit lengths, see also HEAP_END.
  */
 static bool rec_is_valid(struct t2_tree *t, const struct t2_rec *r) {
         int64_t vlen = UNLIKELY(rec_is_ext(t, r)) ? SOF(struct dref) : buf_len(r->val);
         return  buf_len(r->key) < UINT16_MAX && vlen <= UINT16_MAX &&
-                4 * (buf_len(r->key) + vlen) < 1ll << t->ttype->ntype(t, 0)->shift &&
+                buf_len(r->key) + vlen < rec_max(t->ttype->ntype(t, 0)->shift) &&
                 4 * ((int64_t)buf_len(r->key) + SOF(taddr_t)) < 1ll << t->ttype->ntype(t, 1)->shift;
 }
 
@@ -9926,7 +9936,7 @@ static int shift(struct page *dst, struct page *src, const struct slot *point, e
         ASSERT(dir == LEFT || dir == RIGHT);
         ASSERT(point->idx >= 0 && point->idx <= nr(s));
         ASSERT(NCALL(d, free(d)) > NCALL(s, free(s)));
-        ASSERT(4 * rec_len(&point->rec) < min_32(nsize(d), nsize(s)));
+        ASSERT(rec_len(&point->rec) < rec_max(ilog2(min_32(nsize(d), nsize(s)))));
         NINC(d, shift);
         while (LIKELY(result == 0)) {
                 SLOT_DEFINE(slot, s);
