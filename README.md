@@ -148,6 +148,28 @@ properties above, except for the sizes of nodes, have the same meaning for rocks
 To run a single workload against it, use `YCSB_KV=rocksdb ./ycsb/ycsb ...`.
 Parameters of the comparison are environment variables, see `ycsb/compare`.
 
+Results for 10M records of 1KB, 16 threads and the default 4KB leaves, in operations
+per second:
+
+                                    4GB cache              16GB cache
+                                  t2     rocksdb         t2     rocksdb
+    load                      59,415      76,621     81,011      68,405
+    A: 50% read, 50% update  169,395      36,242    434,640      30,128
+    B: 95% read, 5% update   775,078     518,248  1,266,076     578,081
+    C: read only           1,178,935     972,198  1,549,971   1,119,774
+    D: read latest           669,164     615,588    774,455     602,317
+    E: short scans            39,316      48,650     65,084      56,562
+    F: read-modify-write     145,569     131,335    400,756     118,368
+
+These are medians of 3 runs of a minute per workload, on an Intel i7-12650H with 64GB of
+memory and an NVMe SSD, with rocksdb 9.1. Both stores write the log without syncing it.
+The records mostly fit in the page cache.
+
+The time to close the store is not included. t2 writes all modified nodes when it is
+closed: this takes up to 35 seconds with the 4GB cache and up to 65 seconds with the
+16GB one, against less than 5 seconds for rocksdb. `ycsb/compare` prints the rates both
+with and without this time, except for the load, where it is always included.
+
 Installation
 ------------
 
