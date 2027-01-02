@@ -737,11 +737,13 @@ struct radixmap {
         int32_t       rebuild;
 };
 
-struct heads { /* Key heads of an internal node, see heads_update(). */
+struct heads { /* Key heads of a node, see heads_update(). */
         struct rcu_head rcu;
         int32_t         cap;
         int32_t         plen; /* The heads start after this many bytes, common to all keys. */
+        int32_t         peak; /* Leaf: the most records since the heads were built. */
         bool            valid;
+        uint8_t         prefix[MAX_PREFIX]; /* Leaf: the common bytes, internal nodes have them in the radixmap. */
         uint64_t        h[];
 };
 
@@ -2954,7 +2956,7 @@ static void radixmap_update(struct node *n) {
 /*
  * Key heads.
  *
- * An internal node keeps, in memory, the head of each of its keys: the first 8 bytes of the key (padded with zeroes)
+ * A node keeps, in memory, the head of each of its keys: the first 8 bytes of the key (padded with zeroes)
  * after the common prefix of the keys in the node, read as a big-endian integer, so that comparing heads as integers
  * orders keys as memcmp() does. The search in odir, heap and internal compares heads in this dense array and reads a key
  * only when the heads are equal.
@@ -2967,9 +2969,26 @@ static void radixmap_update(struct node *n) {
  * after the node is loaded and are then kept up to date by inserts and deletes, under the node write lock
  * (so lockless readers validate them, as other node contents, with the node sequence number). The array grows by
  * replacement: the old array is freed after an rcu grace period. A reader indexes the array only below its cap.
+ *
+ * Leaves are different:
+ *
+ *     - there are many of them, and heads are outside of the cache budget. The heads of a leaf are built only when the
+ *       cache is not under pressure, see stress(), and are freed when the leaf is evicted under pressure;
+ *
+ *     - a load of many records splits leaves all the time and has little use for the heads. They are built by lookups,
+ *       see heads_lookup(). Inserts and deletes only maintain the heads that are already there;
+ *
+ *     - by default, leaves have no radixmaps. The common prefix is kept together with the heads and is checked by
+ *       heads_get(). A new key without the prefix invalidates the heads. The prefix can only get longer when the leaf
+ *       loses many records, e.g., in a split: the heads are then invalidated too, see ->peak.
  */
 
-enum { HEADS_MIN_LEVEL = 1, HEADS_MIN_CAP = 64 };
+enum {
+        HEADS_MIN_CAP    = 64,
+        HEADS_LEAF_CAP   = 16,
+        HEADS_LEAF_MIN   = 8, /* Smaller leaves have no heads. */
+        HEADS_LEAF_SHIFT = 5  /* A lookup in 1 << HEADS_LEAF_SHIFT builds the missing heads. */
+};
 
 static uint64_t hhead(const void *key, int32_t klen) {
         uint64_t head = 0;
@@ -2988,14 +3007,26 @@ static int32_t heads_prefix(const struct node *n) {
         return n->radix != NULL ? max_32(n->radix->prefix.len, 0) : 0;
 }
 
+static bool heads_fit(const struct node *n, const struct heads *hb, const void *key, int32_t klen) { /* Is the prefix there? */
+        return !is_leaf(n) || (klen >= hb->plen && memcmp(key, hb->prefix, hb->plen) == 0);
+}
+
 static void heads_free_cb(struct rcu_head *head) {
         mem_free(COF(head, struct heads, rcu));
+}
+
+static void heads_drop(struct node *n) {
+        struct heads *hb = n->heads;
+        if (hb != NULL) {
+                rcu_assign_pointer(n->heads, NULL);
+                call_rcu_memb(&hb->rcu, &heads_free_cb);
+        }
 }
 
 static struct heads *heads_grow(struct node *n, int32_t need, int32_t nr) { /* Replaces the array, keeping nr heads. */
         struct heads *old = n->heads;
         struct heads *hb;
-        int32_t       cap = HEADS_MIN_CAP;
+        int32_t       cap = is_leaf(n) ? HEADS_LEAF_CAP : HEADS_MIN_CAP;
         while (cap < need) {
                 cap *= 2;
         }
@@ -3004,7 +3035,9 @@ static struct heads *heads_grow(struct node *n, int32_t need, int32_t nr) { /* R
                 hb->cap = cap;
                 hb->plen = old != NULL ? old->plen : 0;
                 if (old != NULL && old->valid) {
+                        memcpy(hb->prefix, old->prefix, sizeof hb->prefix);
                         memcpy(hb->h, old->h, min_32(nr, old->cap) * sizeof hb->h[0]);
+                        hb->peak  = old->peak;
                         hb->valid = true;
                 }
                 rcu_assign_pointer(n->heads, hb);
@@ -3028,17 +3061,53 @@ static void heads_build(struct node *n) {
                         return;
                 }
         }
-        hb->plen = heads_prefix(n);
+        if (is_leaf(n)) {
+                struct t2_buf first;
+                rec_get(&s, 0);
+                first = *s.rec.key;
+                rec_get(&s, cnt - 1);
+                hb->plen = min_32(buf_prefix(&first, s.rec.key), SOF(hb->prefix));
+                hb->peak = cnt;
+                memcpy(hb->prefix, first.addr, hb->plen);
+        } else {
+                hb->plen = heads_prefix(n);
+        }
         for (int32_t i = 0; i < cnt; ++i) {
                 rec_get(&s, i);
                 buf_clip_node(s.rec.key, n);
                 hb->h[i] = heads_head(hb, s.rec.key->addr, s.rec.key->len);
         }
-        hb->valid = true;
+        __atomic_store_n(&hb->valid, true, __ATOMIC_RELEASE); /* Lookups can be using the leaf, see heads_lookup(). */
 }
 
 static bool has_heads(const struct node_type_ops *ops) {
         return ops == &odir_ops || ops == &heap_ops || ops == &internal_ops;
+}
+
+static void heads_leaf(struct node *n) {
+        int pressure;
+        if ((n->heads == NULL || !n->heads->valid) && has_heads(nops(n, n->ntype)) && nr(n) >= HEADS_LEAF_MIN &&
+            !stress(&n->mod->cache.pool, &pressure)) {
+                heads_build(n);
+        }
+}
+
+/*
+ * Called under rcu, after a lookup in the leaf. The leaf does not change, hence, neither does its sequence number: other
+ * lookups use the heads as soon as they are valid.
+ */
+static void heads_lookup(struct node *n, uint64_t seq) {
+        static __thread uint32_t hand;
+        struct heads            *hb = (void *)((uintptr_t)rcu_dereference(n->heads) & ~HEADS_SKIP);
+        if (LIKELY((hb != NULL && READ_ONCE(hb->valid)) || (++hand & MASK(HEADS_LEAF_SHIFT)) != 0)) {
+                return;
+        }
+        if (LIKELY(pthread_rwlock_trywrlock(&n->lock) == 0)) {
+                if (LIKELY(node_seq_is_valid(n, seq))) {
+                        heads_leaf(n);
+                }
+                NOFAIL(pthread_rwlock_unlock(&n->lock));
+        }
 }
 
 static void heads_update(struct node *n) { /* Called by unlock(n, WRITE). */
@@ -3047,7 +3116,7 @@ static void heads_update(struct node *n) { /* Called by unlock(n, WRITE). */
                 if (n->heads != NULL) {
                         n->heads->valid = false;
                 }
-        } else if (n->ntype != NULL && has_heads(nops(n, n->ntype)) && level(n) >= HEADS_MIN_LEVEL &&
+        } else if (n->ntype != NULL && has_heads(nops(n, n->ntype)) && !is_leaf(n) &&
                    (n->heads == NULL || !n->heads->valid || n->heads->plen != heads_prefix(n))) {
                 heads_build(n);
         }
@@ -3056,6 +3125,10 @@ static void heads_update(struct node *n) { /* Called by unlock(n, WRITE). */
 static void heads_insert(struct node *n, int32_t idx, int32_t nr, const void *key, int32_t klen) { /* nr: before. */
         struct heads *hb = n->heads;
         if (hb != NULL && hb->valid) {
+                if (UNLIKELY(!heads_fit(n, hb, key, klen))) {
+                        hb->valid = false;
+                        return;
+                }
                 if (UNLIKELY(nr + 1 > hb->cap)) {
                         hb = heads_grow(n, nr + 1, nr);
                         if (UNLIKELY(hb == NULL)) {
@@ -3065,19 +3138,25 @@ static void heads_insert(struct node *n, int32_t idx, int32_t nr, const void *ke
                 }
                 memmove(&hb->h[idx + 1], &hb->h[idx], (nr - idx) * sizeof hb->h[0]);
                 hb->h[idx] = heads_head(hb, key, klen);
+                hb->peak   = max_32(hb->peak, nr + 1);
         }
 }
 
 static void heads_delete(struct node *n, int32_t idx, int32_t nr) { /* nr: before. */
         struct heads *hb = n->heads;
         if (hb != NULL && hb->valid) {
-                memmove(&hb->h[idx], &hb->h[idx + 1], (nr - idx - 1) * sizeof hb->h[0]);
+                if (is_leaf(n) && UNLIKELY(nr - 1 < hb->peak - hb->peak / 4)) {
+                        hb->valid = false;
+                } else {
+                        memmove(&hb->h[idx], &hb->h[idx + 1], (nr - idx - 1) * sizeof hb->h[0]);
+                }
         }
 }
 
 static void heads_set(struct node *n, int32_t idx, const void *key, int32_t klen) {
         struct heads *hb = n->heads;
         if (hb != NULL && hb->valid && idx < hb->cap) {
+                hb->valid  = heads_fit(n, hb, key, klen);
                 hb->h[idx] = heads_head(hb, key, klen);
         }
 }
@@ -5106,6 +5185,7 @@ static int traverse(struct path *p) {
                                                 break;
                                         }
                                 } else {
+                                        heads_lookup(n, p->rung[p->used].page.seq);
                                         rcu_unlock();
                                         break;
                                 }
@@ -8970,7 +9050,11 @@ static void node_reset(struct node *n) {
 }
 
 static struct node *node_recycle(struct node *n) {
+        int pressure;
         CINC(alloc_pool);
+        if (n->heads != NULL && n->ntype != NULL && is_leaf(n) && stress(&n->mod->cache.pool, &pressure)) {
+                heads_drop(n);
+        }
         if (LIKELY(n->ntype != NULL) && NCALLD(n, fini) != NULL) {
                 NCALLD(n, fini(n));
         }
@@ -11144,9 +11228,10 @@ static int okeycmph(struct node *n, const struct heads *hb, int32_t idx, uint64_
 /* Returns NULL, if the heads cannot be used for a key of which the first plen bytes are known to match the prefix. */
 static struct heads *heads_get(struct node *n, int32_t plen, const void *key, int32_t klen, uint64_t *head) {
         struct heads *hb = (void *)((uintptr_t)rcu_dereference(n->heads) & ~HEADS_SKIP);
-        if (hb != NULL && READ_ONCE(hb->valid)) {
+        if (hb != NULL && __atomic_load_n(&hb->valid, __ATOMIC_ACQUIRE)) {
                 int32_t skip = READ_ONCE(hb->plen);
-                if (LIKELY(skip <= plen)) { /* False only when racing with an update, or without the radixmap. */
+                /* False only for a key without the prefix of the leaf, when racing with an update, or without the radixmap. */
+                if (LIKELY(skip <= plen || (is_leaf(n) && klen >= skip && memcmp(key, hb->prefix, skip) == 0))) {
                         *head = hhead(key + skip, klen - skip);
                         return hb;
                 }
@@ -17455,6 +17540,9 @@ static void nf_sync(struct nf_node *x) { /* As unlock() does. */
         if (nf_native()) { /* Both read keys through NCALL(). */
                 radixmap_update(&x->n);
                 heads_update(&x->n);
+                if (nf.level == 0) { /* As heads_lookup() does. */
+                        heads_leaf(&x->n);
+                }
         }
 }
 
@@ -17657,8 +17745,10 @@ static void nf_verify(struct nf_node *x) {
         if (hb != NULL && !hb->valid) {
                 hb = NULL;
         }
-        NF_ASSERT((hb != NULL) == (nf_native() && has_heads(nf.ops) && nf.level >= HEADS_MIN_LEVEL));
-        NF_ASSERT(hb == NULL || hb->plen == heads_prefix(&x->n));
+        /* A small leaf can keep the heads that it had when it was larger. */
+        NF_ASSERT((hb != NULL) == (nf_native() && has_heads(nf.ops) && (nf.level > 0 || x->nr >= HEADS_LEAF_MIN)) ||
+                  (nf.level == 0 && x->nr < HEADS_LEAF_MIN));
+        NF_ASSERT(hb == NULL || nf.level == 0 || hb->plen == heads_prefix(&x->n));
         NF_ASSERT(nf.ops->nr(&x->n) == x->nr);
         NF_ASSERT(nf.ops->free(&x->n) >= 0);
         for (int32_t i = 0; i < x->nr; ++i) {
@@ -17676,6 +17766,7 @@ static void nf_verify(struct nf_node *x) {
                 NF_ASSERT(s.ext == x->rec[i].ext || nf.ops == &internal_ops);
                 s.ext = false;
                 NF_ASSERT(hb == NULL || (i < hb->cap && hb->h[i] == heads_head(hb, key.addr, key.len)));
+                NF_ASSERT(hb == NULL || heads_fit(&x->n, hb, key.addr, key.len));
                 NF_ASSERT(nf_at(nf_search(x, &x->rec[i], &found), i) && (found || (nf.level > 0 && i == 0)));
         }
         for (int i = 0; i < 16; ++i) {
@@ -17904,6 +17995,39 @@ static void nf_heap_directory(void) { /* Entries that keep the total length of t
         mem_free(x);
 }
 
+static void nf_heads_pressure(void) { /* A leaf gets heads only without pressure, and loses them when recycled under it. */
+        struct pool    *p = &nf.mod->cache.pool;
+        struct nf_node *x = SAFE_ALLOC(mem_alloc(sizeof *x));
+        struct node     n;
+        int64_t         budget;
+        ASSERT(x != NULL);
+        nf_make(x);
+        for (int32_t i = 0; i < 2 * HEADS_LEAF_MIN; ++i) {
+                struct nf_rec r = { .klen = 4, .vlen = 4, .key = { 'k', 'e', 'y', 'a' + i }, .val = { i } };
+                NF_ASSERT(nf_insert(x, &r));
+        }
+        NF_ASSERT(x->n.heads->valid && x->n.heads->plen == 3);
+        x->n.heads->valid = false;
+        budget = atomic_exchange(&p->budget, 0);
+        nf_sync(x);
+        NF_ASSERT(!x->n.heads->valid);
+        n = x->n;
+        n.typedata = NULL;
+        n.data = SAFE_ALLOC(mem_alloc_align(nsize(&x->n), nsize(&x->n))); /* Recycling finalises the node. */
+        ASSERT(n.data != NULL);
+        memcpy(n.data, x->n.data, nsize(&x->n));
+        node_recycle(&n);
+        NF_ASSERT(n.heads == NULL);
+        mem_free(n.data);
+        x->n.heads = NULL;
+        atomic_fetch_add(&p->budget, budget);
+        nf_sync(x);
+        NF_ASSERT(x->n.heads->valid);
+        nf_verify(x);
+        nf_fini(x);
+        mem_free(x);
+}
+
 static void node_format_ut() {
         if (!usuite("node-format"))
                 return;
@@ -17930,6 +18054,8 @@ static void node_format_ut() {
         if (nf_native()) {
                 utest("cache-load");
                 nf_cache_load();
+                utest("heads-pressure");
+                nf_heads_pressure();
         }
         utest("fini");
         t2_fini(nf.mod);
