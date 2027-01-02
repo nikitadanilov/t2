@@ -16190,7 +16190,7 @@ void bn_counters_clear(void) {
 }
 
 static bool is_sorted(struct node *n) {
-        if (n->ntype->id == SB_NTYPE_ID) {
+        if (n->ntype->id >= SB_NTYPE_ID) { /* Not a tree node. */
                 return true;
         }
         SLOT_DEFINE(ss, n);
