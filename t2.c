@@ -13433,8 +13433,10 @@ static int wal_write(struct wal_te *en, struct wal_buf *buf) {
                 }
                 ASSERT(lsn >= en->max_written);
                 if (lsn > en->max_written) {
+                        struct wal_prec *last = &en->persisted[(lsn - 1) & MASK(en->persisted_shift)];
                         en->max_written = lsn;
-                        en->start_written = max_64(en->start_written, bstart);
+                        /* The last buffer of the prefix can have a later start than this one, see wal_log_sync(). */
+                        en->start_written = max_64(en->start_written, LIKELY(last->lsn == lsn - 1) ? last->start : bstart);
                         if (en->directio) {
                                 wal_log_sync_at(en, bstart, bend, max_written, start_synced);
                         }
