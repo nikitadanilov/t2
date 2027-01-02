@@ -121,8 +121,9 @@ binding:
 - `t2.cacheshift` (22): the cache takes at most `512 << cacheshift` bytes;
 - `t2.leafshift` (12), `t2.twigshift`, `t2.internalshift` (14): binary logarithms of
   node sizes. They matter only when the store is created. A record that takes
-  more than about 0.3 of a leaf has its value in a node of its own. The default
-  records of 1KB are stored in the leaves. Larger leaves make scans faster, but
+  more than about 0.6 of a leaf has its value in a node of its own. Other records,
+  including the default ones of 1KB, are stored in the leaves, and a large value can
+  be split between two neighbouring leaves. Larger leaves make scans faster, but
   loading and updates slower;
 - `t2.wal` (`true`): use the write-ahead log. An existing store keeps the setting that
   it was created with, and does not open with the other one;

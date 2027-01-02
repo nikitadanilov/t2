@@ -870,8 +870,15 @@ enum policy_id {
         POLICY_NR
 };
 
+struct cut { /* See @split. Records are counted as if the new one were already inserted in the leaf. */
+        int32_t idx; /* The first record that does not stay in the leaf, or stays there only in part. */
+        int32_t len; /* So many bytes of its value stay. */
+        bool    on;
+};
+
 struct pstate {
         enum policy_id id;
+        struct cut     cut;
         union {
                 struct split_right {
                 } sr;
@@ -913,6 +920,12 @@ struct dref { /* The place of an external value, see @data. */
         int32_t size;
 } PACKED;
 
+enum {
+        DONE   = 1,
+        AGAIN  = 2,
+        JOINED = 3 /* See delete_complete(). */
+};
+
 struct path {
         int             used;
         taddr_t         next;
@@ -926,7 +939,7 @@ struct path {
         struct page     sb;
         int             reset;
         int32_t         round;  /* Discarded rounds of cursor call-backs, see next_nolock(). */
-        bool            locked; /* Iterate with locks, see traverse(). */
+        bool            locked; /* Iterate, or look a split record up, with locks, see traverse(). */
         int32_t         vcap;   /* LOOKUP: the caller's value buffer size, restored by path_reset(). */
         struct page     data;   /* The node of the external value. path_reset() keeps it. */
         taddr_t         load;   /* Not 0: the data node to be loaded, see data_load(). */
@@ -949,7 +962,7 @@ enum {
 
 struct header {
         int8_t   level;
-        uint8_t  pad8;
+        uint8_t  flags; /* enum split_flags. */
         uint16_t ntype;
         uint32_t magix;
         uint32_t csum;
@@ -1002,6 +1015,8 @@ struct counters { /* Must be all 64-bit integers, see counters_fold(). */
         int64_t delete_merge;
         int64_t delete_cousin;
         int64_t delete_sepchg;
+        int64_t rec_cut;
+        int64_t rec_join;
         int64_t delete_split;
         int64_t delete_root;
         int64_t delete_prefix;
@@ -1280,6 +1295,11 @@ static int64_t pool_have(struct pool *p);
 static int val_copy(struct t2_rec *r, struct node *n, struct slot *s);
 static int32_t data_vmax(const struct t2 *mod);
 static int64_t rec_max(int shift);
+static int64_t rec_big(int shift);
+static int32_t rest_max(const struct node *n);
+static struct rec_batch shift_slack(const struct node *n, struct rec_batch b);
+static bool path_is_valid(const struct path *p);
+static void ext_merge(struct ext *ext, int32_t start, int32_t end);
 static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r);
 static void data_free(struct path *p);
 static void buf_clip(struct t2_buf *b, uint32_t mask, void *origin);
@@ -1601,6 +1621,7 @@ static __thread volatile struct {
 static __thread int shepherd_hand;
 static __thread struct scratch *scratch[MAX_TREE_HEIGHT]; /* Allocated lazily, see scratch_reserve(). */
 static __thread struct scratch *compact_scratch; /* See compact_reserve(). */
+static __thread struct scratch *glue; /* See glue_get(). */
 
 static struct node_type_ops simple_ops;
 static struct node_type_ops lazy_ops;
@@ -2833,6 +2854,23 @@ static uint8_t level(const struct node *n) {
         return nheader(n)->level;
 }
 
+enum split_flags { /* See @split. */
+        SPLIT_HEAD = 1 << 0, /* The first record is the rest of the last record of the left neighbour. */
+        SPLIT_TAIL = 1 << 1  /* The rest of the last record is in the right neighbour. */
+};
+
+static uint8_t split_flags(const struct node *n) {
+        return READ_ONCE(((const struct header *)n->data)->flags);
+}
+
+static int32_t rec_first(const struct node *n) { /* The index of the first record with a key of its own. */
+        return !!(split_flags(n) & SPLIT_HEAD);
+}
+
+static bool rec_is_split(const struct node *n, int32_t idx, int32_t nr) {
+        return UNLIKELY((split_flags(n) & SPLIT_TAIL) && idx == nr - 1);
+}
+
 static bool is_leaf(const struct node *n) {
         return level(n) == 0;
 }
@@ -2888,6 +2926,7 @@ static void radixmap_update(struct node *n) {
         int32_t          prev = -1;
         int32_t          pidx = -1;
         int32_t          plen;
+        int32_t          low = is_leaf(n) ? rec_first(n) : 1; /* The first key of an internal node is empty. */
         SLOT_DEFINE(s, n);
         if (UNLIKELY((uintptr_t)n->radix & RADIX_SKIP)) { /* Skip updates during recovery or read. */
                 n->radix = (void *)((uintptr_t)n->radix & ~RADIX_SKIP);
@@ -2914,7 +2953,7 @@ static void radixmap_update(struct node *n) {
                 if (m->utmost || m->prefix.len == -1) {
                         struct t2_buf l;
                         struct t2_buf r;
-                        rec_get(&s, !is_leaf(n)); /* The first key of an internal node is empty. */
+                        rec_get(&s, low);
                         l = *s.rec.key;
                         rec_get(&s, nr(n) - 1);
                         r = *s.rec.key;
@@ -2929,15 +2968,21 @@ static void radixmap_update(struct node *n) {
                 plen = m->prefix.len = 0;
         }
         NMOD(n, prefix, plen);
-        /* The empty first key of an internal node lacks the prefix: a search that ends before the next key gets -1. */
-        for (i = !is_leaf(n); i < nr(n); ++i) {
+        /*
+         * The empty first key of an internal node lacks the prefix: a search that ends before the next key gets -1. In a
+         * leaf with SPLIT_HEAD it gets 0.
+         */
+        if (is_leaf(n)) {
+                pidx = low - 1;
+        }
+        for (i = low; i < nr(n); ++i) {
                 rec_get(&s, i);
                 if (LIKELY(s.rec.key->len > plen)) {
                         ch = ((uint8_t *)s.rec.key->addr)[plen];
                 } else { /* Equal to the prefix. */
                         ch = -1;
                         pidx = i;
-                        ASSERT(i == !is_leaf(n));
+                        ASSERT(i == low);
                 }
                 if (prev < ch) {
                         for (; prev < ch; ++prev) {
@@ -3144,10 +3189,10 @@ static bool nodes_ordered(struct node *left, struct node *right) {
         rec_get(&s, utmost(left, RIGHT));
         l = *s.rec.key;
         s.node = right;
-        if (!is_leaf(right) && nr(right) < 2) {
+        if (nr(right) <= (is_leaf(right) ? rec_first(right) : 1)) {
                 return true;
         }
-        rec_get(&s, is_leaf(right) ? utmost(left, LEFT) : 1); /* The first key of an internal node is empty. */
+        rec_get(&s, is_leaf(right) ? rec_first(right) : 1); /* The first key of an internal node is empty. */
         r = *s.rec.key;
         return mcmp(l.addr, l.len, r.addr, r.len) < 0;
 }
@@ -3200,6 +3245,441 @@ static int internal_parent_rec(struct path *p, int idx) {
         return scratch_reserve(p, idx, maxlen);
 }
 
+/* @split */
+
+/*
+ * Split records.
+ *
+ * A record with a large enough value can be split between two neighbouring leaves. The left leaf ends with a record that
+ * has the key and the beginning of the value, its header has SPLIT_TAIL. The right leaf starts with a record that has an
+ * empty key and the rest of the value, its header has SPLIT_HEAD. Formats see 2 ordinary records, only searches skip the
+ * first record of the right leaf.
+ *
+ *     - The separator of the right leaf is the key of the split record followed by a zero byte. No key is between the two,
+ *       so nothing can be inserted after the left part. This is also the only separator that exists if the right leaf has
+ *       no other records.
+ *
+ *     - A record has at most 2 parts. When the right leaf is next to change its first record, e.g., because the left one
+ *       shifts records to it, the parts are joined first, see split_join().
+ *
+ *     - Both leaves are changed under their locks and in one transaction. A lockless reader copies the parts and then checks
+ *       that neither leaf has changed.
+ *
+ * Insertion cuts a record only if whole records do not fit, see cut_shift() and cut_plan().
+ */
+
+#if !defined(SPLIT_FORCE)
+#define SPLIT_FORCE (0) /* For testing: cut whenever possible. */
+#endif
+
+enum {
+        SPLIT_MIN       = SPLIT_FORCE ? 1 : 64, /* The smallest part of a value. */
+        SPLIT_TRY_SHIFT = 3                     /* Smaller values, relative to the leaf, are cut only if there is no other way. */
+};
+
+static void split_set(struct page *g, uint8_t flags, bool on) {
+        struct header *h = nheader(g->node);
+        h->flags = on ? h->flags | flags : h->flags & ~flags;
+        if (TRANSACTIONS) {
+                ext_merge(&g->cap.ext[HDR], offsetof(struct header, flags), offsetof(struct header, flags) + SOF(h->flags));
+        }
+}
+
+/*
+ * A per-thread buffer for a whole value. Planning reserves it, if execution is going to join or to cut. Readers give it to
+ * a call-back, which can start another operation, hence, the buffer is detached while in use.
+ */
+static struct scratch *glue_get(int32_t size) {
+        struct scratch *buf = glue;
+        glue = NULL;
+        if (UNLIKELY(buf == NULL || buf->cap < size)) {
+                mem_free(buf);
+                buf = mem_alloc(sizeof *buf + size);
+                if (LIKELY(buf != NULL)) {
+                        buf->cap = size;
+                }
+        }
+        return buf;
+}
+
+static void glue_put(struct scratch *buf) {
+        if (LIKELY(glue == NULL)) {
+                glue = buf;
+        } else {
+                mem_free(buf);
+        }
+}
+
+static int glue_reserve(const struct node *n) {
+        struct scratch *buf = glue_get(taddr_ssize(n->addr));
+        glue_put(buf);
+        return LIKELY(buf != NULL) ? 0 : ERROR(-ENOMEM);
+}
+
+/* Removes the last record of the left leaf and its rest, if any, from the right one. Returns the copy, in glue. */
+static void split_join(struct page *left, struct page *right, struct t2_rec *out) {
+        struct node *l = left->node;
+        SLOT_DEFINE(s, l);
+        rec_get(&s, nr(l) - 1);
+        ASSERT(!s.ext && glue != NULL && glue->cap >= rec_len(&s.rec));
+        out->key->addr = glue->data;
+        out->key->len  = buf_len(s.rec.key);
+        buf_copy(out->key, s.rec.key);
+        out->val->addr = out->key->addr + out->key->len;
+        out->val->len  = buf_len(s.rec.val);
+        buf_copy(out->val, s.rec.val);
+        if (split_flags(l) & SPLIT_TAIL) {
+                ASSERT(split_flags(right->node) & SPLIT_HEAD);
+                s.node = right->node;
+                rec_get(&s, 0);
+                ASSERT(glue->cap >= rec_len(out) + buf_len(s.rec.val));
+                memcpy(out->val->addr + out->val->len, s.rec.val->addr, buf_len(s.rec.val));
+                out->val->len += buf_len(s.rec.val);
+                rec_delete(right->node, 0, &right->cap);
+                split_set(right, SPLIT_HEAD, false);
+                split_set(left,  SPLIT_TAIL, false);
+                CINC(rec_join);
+        }
+        rec_delete(l, nr(l) - 1, &left->cap);
+}
+
+/* Moves the last record of the left leaf to the start of the right one. */
+static void leaf_shift_right(struct page *left, struct page *right) {
+        if (UNLIKELY(split_flags(left->node) & SPLIT_TAIL)) {
+                if (split_flags(right->node) & SPLIT_HEAD) {
+                        SLOT_DEFINE(s, NULL);
+                        split_join(left, right, &s.rec);
+                        NOFAIL(rec_insert(right->node, 0, &s.rec, false, &right->cap));
+                        return;
+                }
+                split_set(left,  SPLIT_TAIL, false); /* The right leaf is new: now it is the one before the rest. */
+                split_set(right, SPLIT_TAIL, true);
+        }
+        NOFAIL(shift_one(right, left, RIGHT));
+}
+
+static void leaf_merge(struct page *left, struct page *right) { /* Moves everything to the left leaf. */
+        if (UNLIKELY(split_flags(left->node) & SPLIT_TAIL)) {
+                SLOT_DEFINE(s, NULL);
+                split_join(left, right, &s.rec);
+                NOFAIL(rec_insert(left->node, nr(left->node), &s.rec, false, &left->cap));
+        }
+        ASSERT(!(split_flags(right->node) & SPLIT_HEAD));
+        if (UNLIKELY(split_flags(right->node) & SPLIT_TAIL)) {
+                split_set(right, SPLIT_TAIL, false);
+                split_set(left,  SPLIT_TAIL, true);
+        }
+        NOFAIL(merge(left, right, LEFT));
+}
+
+/* Sets r->keyout to the separator of the right leaf. */
+static void leaf_separator(struct rung *r, struct node *left, struct node *right) {
+        struct t2_buf last;
+        SLOT_DEFINE(s, left);
+        rec_get(&s, nr(left) - 1);
+        buf_clip_node(s.rec.key, left);
+        last = *s.rec.key;
+        if (UNLIKELY(split_flags(left) & SPLIT_TAIL)) {
+                int32_t len = buf_len(&last);
+                ASSERT(buf_len(&r->scratch) > len);
+                memcpy(r->scratch.addr, last.addr, len);
+                ((uint8_t *)r->scratch.addr)[len] = 0;
+                r->keyout = (struct t2_buf) { .addr = r->scratch.addr, .len = len + 1 };
+        } else {
+                ASSERT(rec_first(right) == 0);
+                s.node = right;
+                rec_get(&s, 0);
+                r->keyout = *s.rec.key;
+                prefix_separator(&last, &r->keyout, level(left));
+        }
+}
+
+/* The i-th record of the leaf, as if the new one were inserted at pos. */
+static void cut_rec(struct path *p, int32_t pos, int32_t i, struct slot *s) {
+        s->node = p->rung[p->used].page.node;
+        if (i == pos) {
+                rec_todo(p, p->used, s);
+        } else {
+                rec_get_nolock(s, i - (i > pos));
+        }
+}
+
+static void batch_add(struct rec_batch *b, int32_t klen, int32_t vlen) {
+        ++b->nr;
+        b->klen += klen;
+        b->vlen += vlen;
+}
+
+/* How many of vlen more bytes fit in the last record of add. -1: the record does not fit. */
+static int32_t cut_max(const struct node *n, const struct rec_batch *del, struct rec_batch add, int32_t vlen) {
+        int32_t lo   = -1;
+        int32_t hi   = vlen + 1;
+        int32_t base = add.vlen;
+        while (lo + 1 < hi) {
+                int32_t mid = (lo + hi) / 2;
+                add.vlen = base + mid;
+                if (NCALL(n, can_fit(n, del, &add))) {
+                        lo = mid;
+                } else {
+                        hi = mid;
+                }
+        }
+        return lo;
+}
+
+static int cut_reserve(struct path *p, const struct cut *cut) { /* Plans the separator. */
+        struct rung *r   = &p->rung[p->used];
+        int32_t      pos = r->pos + 1;
+        int          result;
+        SLOT_DEFINE(s, NULL);
+        cut_rec(p, pos, cut->idx, &s);
+        result = scratch_reserve(p, p->used, buf_len(s.rec.key) + 1) ?: glue_reserve(r->page.node);
+        if (LIKELY(result == 0)) {
+                r->keyout.addr = r->scratch.addr;
+                r->keyout.len  = buf_len(s.rec.key) + (cut->len > 0);
+                memcpy(r->keyout.addr, s.rec.key->addr, buf_len(s.rec.key));
+                if (cut->len > 0) {
+                        ((uint8_t *)r->keyout.addr)[buf_len(s.rec.key)] = 0;
+                } else {
+                        struct t2_buf key = r->keyout;
+                        cut_rec(p, pos, cut->idx - 1, &s);
+                        r->keyout.len = min_32(buf_len(&key), buf_lcp(s.rec.key, &key) + 1);
+                }
+                r->pd.cut = *cut;
+        }
+        return result;
+}
+
+/*
+ * Looks for a cut that lets the new record in the leaf by moving the end of the leaf to the right neighbour, such that both
+ * have the slack of shift_slack(). Returns false, if there is none. As the rest of planning, this can read garbage.
+ */
+static bool cut_shift(struct path *p, struct node *right, struct cut *out) {
+        struct rung     *r    = &p->rung[p->used];
+        struct node     *left = r->page.node;
+        int32_t          pos  = r->pos + 1;
+        struct rec_batch none = {};
+        struct rec_batch gone = {}; /* Leaves the left node. */
+        struct rec_batch move = {}; /* Arrives in the right one. */
+        int32_t          last = nr_nolock(left);
+        bool             tail = split_flags(left) & SPLIT_TAIL;
+        SLOT_DEFINE(s, left);
+        for (int32_t i = last; i >= rec_first(left); --i) {
+                int32_t klen;
+                int32_t vlen;
+                cut_rec(p, pos, i, &s);
+                klen = buf_len(s.rec.key);
+                vlen = buf_len(s.rec.val);
+                if (!s.ext && vlen >= 2 * SPLIT_MIN && !(tail && i == last) && (SPLIT_FORCE || vlen >= nsize(left) >> SPLIT_TRY_SHIFT)) {
+                        struct rec_batch del  = gone;
+                        struct rec_batch stay = {};
+                        struct rec_batch rest = move;
+                        int32_t          len;
+                        if (i != pos) {
+                                batch_add(&del, klen, vlen);
+                        }
+                        if (pos < i) {
+                                SLOT_DEFINE(t, left);
+                                cut_rec(p, pos, pos, &t);
+                                batch_add(&stay, buf_len(t.rec.key), buf_len(t.rec.val));
+                        }
+                        batch_add(&stay, klen, 0);
+                        len = min_32(cut_max(left, &del, shift_slack(left, stay), vlen), vlen - SPLIT_MIN);
+                        if (len >= max_32(SPLIT_MIN, vlen - rest_max(left))) {
+                                batch_add(&rest, 0, vlen - len);
+                                rest = shift_slack(right, rest);
+                                *out = (struct cut) { .idx = i, .len = len, .on = true };
+                                return NCALL(right, can_fit(right, &none, &rest));
+                        }
+                }
+                batch_add(&move, klen, vlen);
+                if (i != pos) {
+                        batch_add(&gone, klen, vlen);
+                }
+                if (!NCALL(right, can_fit(right, &none, &move))) {
+                        break;
+                }
+        }
+        return false;
+}
+
+/*
+ * Divides the records of the leaf and the new one between the leaf and a new node, when shift() cannot be trusted to do
+ * this: records are large or split. Takes the most even division into whole records, if there is any, otherwise cuts a
+ * record. Returns 0 and out->on == false if shift() is sufficient.
+ *
+ * The last record is never cut, it moves. If it is split already, it has to be next to its rest. If it is not, a cut would
+ * leave the new node without keys, and the separator of the new node could be equal to the next one: if k and k'0' are
+ * neighbours and k is cut, both separators are k'0'.
+ *
+ * The first record of a leaf with SPLIT_HEAD always stays, together with the next one: a leaf must have a key to compute
+ * the next separator.
+ */
+static int cut_plan(struct path *p, struct cut *out) {
+        struct rung     *r     = &p->rung[p->used];
+        struct node     *left  = r->page.node;
+        struct node     *right = r->allocated.node;
+        int32_t          pos   = r->pos + 1;
+        int32_t          last  = nr_nolock(left);
+        int32_t          low   = rec_first(left);
+        bool             plain = split_flags(left) == 0;
+        struct rec_batch none  = {};
+        struct rec_batch gone  = {};
+        struct rec_batch move  = {};
+        int32_t          whole = -1; /* The smallest free space after the best division... */
+        int32_t          part  = -1; /* ... and with a cut. */
+        struct cut       cut   = {};
+        int32_t          nlen;
+        SLOT_DEFINE(s, left);
+        *out = (struct cut) {};
+        cut_rec(p, pos, pos, &s);
+        nlen = rec_len(&s.rec);
+        for (int32_t i = 0; plain && i <= last; ++i) {
+                cut_rec(p, pos, i, &s);
+                plain = rec_len(&s.rec) < rec_max(ilog2(nsize(left)));
+        }
+        if (LIKELY(plain && !SPLIT_FORCE)) {
+                return 0;
+        }
+        for (int32_t i = last; i >= low; --i) {
+                struct rec_batch stay = {};
+                int32_t          klen;
+                int32_t          vlen;
+                if (pos < i) {
+                        batch_add(&stay, 0, nlen);
+                }
+                cut_rec(p, pos, i, &s);
+                klen  = buf_len(s.rec.key);
+                vlen  = buf_len(s.rec.val);
+                if (!s.ext && vlen >= 2 * SPLIT_MIN && i < last) {
+                        struct rec_batch del  = gone;
+                        struct rec_batch keep = stay;
+                        struct rec_batch rest = move;
+                        int32_t          max;
+                        int32_t          min;
+                        int32_t          len;
+                        if (i != pos) {
+                                batch_add(&del, klen, vlen);
+                        }
+                        batch_add(&keep, klen, 0);
+                        batch_add(&rest, 0, 0);
+                        max = cut_max(left, &del, keep, vlen);
+                        min = vlen - min_32(cut_max(right, &none, rest, vlen), rest_max(left));
+                        len = max_32(min_32((min + max) / 2, vlen - SPLIT_MIN), SPLIT_MIN);
+                        if (min <= len && len <= max && min_32(len - min, max - len) > part) {
+                                part = min_32(len - min, max - len);
+                                cut  = (struct cut) { .idx = i, .len = len, .on = true };
+                        }
+                }
+                batch_add(&move, klen, vlen);
+                if (i != pos) {
+                        batch_add(&gone, klen, vlen);
+                }
+                if (i > low) { /* All records to the right of the cut are there. */
+                        int32_t free;
+                        if (pos >= i) {
+                                stay = (struct rec_batch) {};
+                        }
+                        free = min_32(cut_max(left, &gone, stay, nsize(left)), cut_max(right, &none, move, nsize(left)));
+                        if (free > whole) {
+                                whole = free;
+                                *out  = (struct cut) { .idx = i, .on = true };
+                        }
+                }
+        }
+        if (part >= 0 && (whole < 0 || (SPLIT_FORCE && pos % 2 == 0))) {
+                *out = cut;
+        } else if (plain) {
+                *out = (struct cut) {};
+        } else if (UNLIKELY(whole < 0)) {
+                if (path_is_valid(p)) {
+                        nprint(left);
+                        IMMANENTISE("Cannot divide a leaf: %i %i.", pos, nlen);
+                }
+                return ERROR(-ESTALE);
+        }
+        return 0;
+}
+
+/* Inserts the new record and moves the end of the leaf to the right one: to the neighbour or to a new node. */
+static void cut_exec(struct path *p, struct page *right) {
+        struct rung  *r    = &p->rung[p->used];
+        struct page  *left = &r->page;
+        struct cut   *cut  = &r->pd.cut;
+        int32_t       pos  = r->pos + 1;
+        int32_t       i    = nr(left->node);
+        struct t2_buf key  = *p->rec->key;
+        struct t2_buf val  = *p->rec->val;
+        struct t2_rec rec  = { .key = &key, .val = &val };
+        for (; i > cut->idx || (i == cut->idx && cut->len == 0); --i) {
+                if (i == pos) {
+                        NOFAIL(rec_insert(right->node, 0, p->rec, p->big != NULL, &right->cap));
+                } else {
+                        leaf_shift_right(left, right);
+                }
+        }
+        if (cut->len > 0 && cut->idx != pos) {
+                split_join(left, right, &rec);
+        }
+        if (pos < cut->idx) {
+                NOFAIL(rec_insert(left->node, pos, p->rec, p->big != NULL, &left->cap));
+        }
+        if (cut->len > 0) {
+                struct t2_buf none = { .len = 0, .addr = key.addr };
+                struct t2_buf rest = { .len = buf_len(&val) - cut->len, .addr = val.addr + cut->len };
+                struct t2_rec next = { .key = &none, .val = &rest };
+                ASSERT(0 < cut->len && cut->len < buf_len(&val));
+                ASSERT(!((split_flags(left->node) & SPLIT_TAIL) | (split_flags(right->node) & SPLIT_HEAD)));
+                val.len = cut->len;
+                NOFAIL(rec_insert(left->node, nr(left->node), &rec, false, &left->cap));
+                split_set(left, SPLIT_TAIL, true);
+                split_set(right, SPLIT_HEAD, true);
+                NOFAIL(rec_insert(right->node, 0, &next, false, &right->cap));
+                CINC(rec_cut);
+        }
+        ASSERT(nr(left->node) > rec_first(left->node) && nr(right->node) > 0);
+}
+
+/* Returns the buffer with the value of a split record and sets *val to it. */
+static struct scratch *split_value(struct t2_buf *val, struct node *right) {
+        struct scratch *buf;
+        int32_t         len = buf_len(val);
+        SLOT_DEFINE(s, right);
+        rec_get_nolock(&s, 0);
+        buf = glue_get(len + buf_len(s.rec.val));
+        if (LIKELY(buf != NULL)) {
+                memcpy(buf->data, val->addr, len);
+                memcpy(buf->data + len, s.rec.val->addr, buf_len(s.rec.val));
+                *val = (struct t2_buf) { .addr = buf->data, .len = len + buf_len(s.rec.val) };
+        }
+        return buf;
+}
+
+static int split_copy(struct t2_rec *r, struct node *n, struct slot *s, struct node *right) { /* As val_copy(). */
+        int result;
+        if (r->vcb != NULL) {
+                struct scratch *buf = split_value(s->rec.val, right);
+                if (UNLIKELY(buf == NULL)) {
+                        return ERROR(-ENOMEM);
+                }
+                result = val_copy(r, n, s);
+                glue_put(buf);
+        } else {
+                int32_t len = buf_len(s->rec.val);
+                SLOT_DEFINE(rest, right);
+                rec_get_nolock(&rest, 0);
+                if (UNLIKELY(buf_len(r->val) < len + buf_len(rest.rec.val))) {
+                        *s->rec.val = (struct t2_buf) { .len = len + buf_len(rest.rec.val) }; /* Only the size is returned. */
+                        return val_copy(r, n, s);
+                }
+                result = val_copy(r, n, s);
+                memcpy(r->val->addr + len, rest.rec.val->addr, buf_len(rest.rec.val));
+        }
+        return result;
+}
+
+/* @policy */
+
 static int newnode_alloc(struct path *p, int idx, int8_t lev) { /* On error, leaves no error pointers in the path. */
         struct rung *r = &p->rung[idx];
         struct node *n;
@@ -3237,7 +3717,18 @@ static int newnode(struct path *p, int idx) {
 }
 
 static int split_right_plan_insert(struct path *p, int idx) {
-        int result = newnode(p, idx);
+        struct rung *r      = &p->rung[idx];
+        int          result = newnode(p, idx);
+        if (result >= 0 && idx == p->used) {
+                struct cut cut;
+                int        rc = cut_plan(p, &cut);
+                if (UNLIKELY(rc != 0)) {
+                        return rc;
+                } else if (UNLIKELY(cut.on)) {
+                        ptr_buf(r->allocated.node, &r->valout);
+                        return cut_reserve(p, &cut) ?: result;
+                }
+        }
         if (result >= 0) {
                 result = internal_parent_rec(p, idx) ?: result;
         }
@@ -3250,6 +3741,20 @@ static int split_right_exec_insert(struct path *p, int idx) {
         struct node *right = r->allocated.node;
         SLOT_DEFINE(s, NULL);
         int result = 0;
+        if (UNLIKELY(r->pd.cut.on)) {
+                ASSERT(is_leaf(left) && right != NULL);
+                cut_exec(p, &r->allocated);
+                r->flags |= ALUSED;
+                leaf_separator(r, left, right);
+                if (r->keyout.addr != r->scratch.addr) {
+                        key_save(r, &r->keyout);
+                }
+                ptr_buf(right, &r->valout);
+                cap_normalise(&r->allocated.cap, nsize(right));
+                cap_normalise(&r->page.cap, nsize(left));
+                EXPENSIVE_ASSERT(is_sorted(left) && is_sorted(right));
+                return +1;
+        }
         rec_todo(p, idx, &s);
         EXPENSIVE_ASSERT(is_sorted(left));
         EXPENSIVE_ASSERT(right != NULL ? is_sorted(right) : true);
@@ -3390,7 +3895,11 @@ static void delete_merge(struct page *dst, struct page *src, struct t2_buf *sep)
                 NOFAIL(rec_insert(dst->node, nr(dst->node), &s.rec, false, &dst->cap));
                 rec_delete(src->node, 0, &src->cap);
         }
-        NOFAIL(merge(dst, src, LEFT));
+        if (is_leaf(dst->node)) {
+                leaf_merge(dst, src);
+        } else {
+                NOFAIL(merge(dst, src, LEFT));
+        }
         ASSERT(nr(src->node) == 0);
         EXPENSIVE_ASSERT(is_sorted(dst->node));
 }
@@ -3433,6 +3942,9 @@ static void delete_prefix(struct path *p, int idx, struct t2_buf *sep) { /* See 
         int32_t      len  = buf_len(sep);
         SLOT_DEFINE(s, leaf);
         ASSERT(is_leaf(leaf) && nr(leaf) > 0);
+        if (UNLIKELY(nr(leaf) == rec_first(leaf))) {
+                return; /* No key to compare with. */
+        }
         rec_get(&s, nr(leaf) - 1);
         buf_clip_node(s.rec.key, leaf);
         if (prefix_separator(s.rec.key, sep, level(p->rung[idx].page.node)) < len) {
@@ -3451,6 +3963,8 @@ static void scratch_fini(void) {
         }
         mem_free(compact_scratch);
         compact_scratch = NULL;
+        mem_free(glue);
+        glue = NULL;
 }
 
 /*
@@ -3609,6 +4123,16 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                         struct rec_batch add;
                         int32_t          pos  = r->pos + 1;
                         int32_t          cnt  = nr_nolock(left);
+                        struct cut       cut;
+                        if (SPLIT_FORCE && cut_shift(p, right, &cut)) {
+                                goto cut;
+                        }
+                        if (UNLIKELY(split_flags(left) & SPLIT_TAIL)) {
+                                int result = glue_reserve(left);
+                                if (result != 0) {
+                                        return result;
+                                }
+                        }
                         s.node = left;
                         rec_todo(p, idx, &s);
                         one = (struct rec_batch) { .nr = 1, .klen = buf_len(s.rec.key), .vlen = buf_len(s.rec.val) };
@@ -3632,7 +4156,7 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                         break;
                                 }
                         }
-                        if (pos + r->pd.u.sh.moved == cnt) {
+                        if (pos + r->pd.u.sh.moved == cnt && pos > rec_first(left)) {
                                 add = move; /* The slack is in one. */
                                 add.klen += one.klen;
                                 add.vlen += one.vlen;
@@ -3647,6 +4171,16 @@ static int shift_right_plan_insert(struct path *p, int idx) {
                                         return 0;
                                 }
                         }
+                        if (cut_shift(p, right, &cut)) {
+                                int result;
+                        cut:
+                                result = cut_reserve(p, &cut);
+                                if (LIKELY(result == 0)) {
+                                        ptr_buf(right, &r->valout);
+                                        (r - 1)->flags |= MUSTPL;
+                                }
+                                return result;
+                        }
                 }
         }
         return split_right_plan_insert(p, idx); /* Fallback to split. */
@@ -3660,13 +4194,19 @@ static int shift_right_exec_insert(struct path *p, int idx) {
         struct page *right = brother(r, RIGHT);
         struct page *left  = &r->page;
         struct page *dst;
-        if (idx == p->used && r->allocated.node == NULL) {
+        if (idx == p->used && r->allocated.node == NULL && UNLIKELY(r->pd.cut.on)) {
+                cut_exec(p, right);
+                cap_normalise(&left->cap, nsize(left->node));
+                cap_normalise(&right->cap, nsize(right->node));
+                EXPENSIVE_ASSERT(is_sorted(left->node) && is_sorted(right->node));
+                return +1;
+        } else if (idx == p->used && r->allocated.node == NULL) {
                 int32_t idx;
                 ASSERT(pos + moved <= nr(left->node));
                 ASSERT(right->node != NULL);
                 ASSERT(moved > 0 || (r->flags & SELFSH));
                 for (int32_t i = 0; i < moved; ++i) {
-                        NOFAIL(shift_one(right, left, RIGHT));
+                        leaf_shift_right(left, right);
                 }
                 if (r->flags & SELFSH) {
                         dst = right;
@@ -3691,16 +4231,10 @@ static int shift_right_exec_insert(struct path *p, int idx) {
                  */
                 struct node  *nephew = brother(child, RIGHT)->node;
                 struct node  *leaf   = child->page.node;
-                SLOT_DEFINE(s, nephew);
                 struct t2_rec sep    = { .key = &child->keyout, .val = &child->valout };
                 ASSERT(is_leaf(leaf) && nr(leaf) > 0);
-                rec_get(&s, 0);
-                child->keyout = *s.rec.key;
+                leaf_separator(child, leaf, nephew);
                 ptr_buf(nephew, &child->valout);
-                s.node = leaf;
-                rec_get(&s, nr(leaf) - 1);
-                buf_clip_node(s.rec.key, leaf);
-                prefix_separator(s.rec.key, &child->keyout, level(leaf));
                 if (rec_replace(left->node, pos, &sep, &left->cap) == 0) {
                         return 0;
                 }
@@ -4268,18 +4802,39 @@ static int plan_enter(struct path *p) {
  */
 
 /*
- * Records of a leaf are shorter than this. shift() leaves the halves of a split leaf different by at most a record, hence,
- * either has room for one more if three records fit in a leaf. The rest is for the overhead of the formats.
+ * Records without a divisible value, see @split, are shorter than this. If all records are, shift() leaves the halves of a
+ * split leaf different by at most a record, hence, either has room for one more if three records fit in a leaf. The rest
+ * is for the overhead of the formats.
  */
 static int64_t rec_max(int shift) {
         int64_t size = 1ll << shift;
         return (size - size / 16 - 64) / 3;
 }
 
+/*
+ * Longer records have external values. cut_plan() has to divide the records of a full leaf and a new one between two nodes.
+ * Fill the left node, until the next record does not fit. Let the free space there be F, then the right node needs at
+ * most rec_big() + F. This fits, because the next record either:
+ *
+ *     - is indivisible, then F < rec_max() (plus a small value), or
+ *     - would leave more than rest_max() in the right node, if it were cut, then F < rec_big() - rest_max(),
+ *
+ * otherwise, the record is cut and F is 0.
+ */
+static int64_t rec_big(int shift) {
+        int64_t size = 1ll << shift;
+        int64_t big  = min_64(size - rec_max(shift) - 320, (2 * size - 384) / 3);
+        return shift <= 16 ? max_64(big, rec_max(shift)) : rec_max(shift); /* Items of larger nodes are padded, see nscale(). */
+}
+
+static int32_t rest_max(const struct node *n) { /* The rest of a split record always has room for a whole record next to it. */
+        return nsize(n) - rec_big(ilog2(nsize(n))) - 128;
+}
+
 static bool rec_is_ext(struct t2_tree *t, const struct t2_rec *r) {
         const struct t2_node_type *nt  = t->ttype->ntype(t, 0);
         int32_t                    max = nt->ops->inline_max;
-        return UNLIKELY(rec_len(r) >= rec_max(nt->shift) || buf_len(r->val) > max) && max != 0;
+        return UNLIKELY(rec_len(r) >= rec_big(nt->shift) || buf_len(r->val) > max) && max != 0;
 }
 
 enum { DATA_CACHE_SHIFT = 4 }; /* A value takes at most 1/16 of the cache. */
@@ -4579,6 +5134,13 @@ static int delete_prep(struct path *p) {
         }
         p->rung[idx].pos = s.idx;
         data_plan_delete(p, &s);
+        if (UNLIKELY(split_flags(p->rung[idx].page.node) & SPLIT_TAIL)) { /* Can be joined by a merge. */
+                result = glue_reserve(p->rung[idx].page.node);
+                if (result == 0 && rec_is_split(p->rung[idx].page.node, s.idx, nr_nolock(p->rung[idx].page.node))) {
+                        page_write(&p->rung[idx].page, p->tx);
+                        result = split_right_plan_delete(p, idx); /* The rest is there. */
+                }
+        }
         if (nr(p->rung[idx].page.node) == 1) {
                 for (top = idx; top > 0 && nr(p->rung[top - 1].page.node) == 1; --top) {
                         ;
@@ -4610,6 +5172,84 @@ static int delete_prep(struct path *p) {
 
 SASSERT((enum dir)T2_LESS == LEFT && (enum dir)T2_MORE == RIGHT);
 
+/* The separator of the left neighbour of the leaf, see neighbour(). Empty: the neighbour is the first leaf. */
+static void next_separator(struct path *p, struct slot *s) {
+        int32_t pos = 0;
+        bool    on  = false; /* Was the common ancestor visited? */
+        for (int i = p->used - 1; i >= 0 && pos == 0; --i) {
+                struct rung *r    = &p->rung[i];
+                struct node *left = brother(r, LEFT)->node;
+                if (left != NULL) {
+                        s->node = left;
+                        pos = nr_nolock(left) - 1;
+                } else {
+                        s->node = r->page.node;
+                        pos = r->pos - !on;
+                        on  = true;
+                }
+        }
+        *s->rec.key = (struct t2_buf) {};
+        if (pos > 0) {
+                rec_get_nolock(s, pos);
+        }
+}
+
+/*
+ * Positions the cursor at the first record of the neighbour that has a key. If the neighbour has only the rest of a split
+ * record, that is, no keys, the next step goes through it: to the right, it starts immediately after the split record
+ * (T2_MORE), to the left, from the split record itself, whose key is the separator of the neighbour without the last byte.
+ */
+static int next_position(struct path *p, struct t2_cursor *c, struct node *n, struct node *sib, struct slot *s) {
+        int32_t snr = nr_nolock(sib);
+        int32_t len;
+        s->node = sib;
+        if (LIKELY(snr > rec_first(sib))) {
+                rec_get_nolock(s, (enum dir)c->dir == LEFT ? snr - 1 : rec_first(sib));
+                len = buf_len(s->rec.key);
+        } else if ((enum dir)c->dir == RIGHT) {
+                s->node = n;
+                rec_get_nolock(s, nr_nolock(n) - 1);
+                len = buf_len(s->rec.key);
+                c->after = true;
+        } else {
+                next_separator(p, s);
+                len = max_32(buf_len(s->rec.key) - 1, 0);
+        }
+        if (LIKELY(len <= c->maxlen)) {
+                s->rec.key->len = c->curkey.len = len;
+                buf_copy(&c->curkey, s->rec.key);
+                return +1;
+        } else {
+                return ERROR(-ENAMETOOLONG);
+        }
+}
+
+/* Calls the cursor back with a whole value. Returns false, if the rest of the value is not available. */
+static bool next_split(struct path *p, struct slot *s, struct node *right, int *result) {
+        struct t2_cursor *c = (void *)p->rec->vcb;
+        struct scratch   *buf;
+        if (UNLIKELY(right == NULL || EISERR(right))) {
+                return false;
+        }
+        buf = split_value(s->rec.val, right);
+        if (LIKELY(buf != NULL)) {
+                *result = c->op->next(c, &s->rec, p->round, s->idx);
+                glue_put(buf);
+        } else {
+                *result = ERROR(-ENOMEM);
+        }
+        return true;
+}
+
+static void next_restore(struct path *p) { /* A discarded round could change ->curkey, see next(). */
+        struct t2_cursor *c = (void *)p->rec->vcb;
+        c->after = false;
+        if (UNLIKELY(p->rec->key != &c->curkey)) {
+                c->curkey.len = buf_len(p->rec->scr) - 1;
+                memcpy(c->curkey.addr, p->rec->scr->addr, c->curkey.len);
+        }
+}
+
 static int next_prep(struct path *p) {
         struct node      *sibling;
         struct rung      *r      = &p->rung[p->used];
@@ -4624,6 +5264,35 @@ static int next_prep(struct path *p) {
         sibling = neighbour(p, p->used, (enum dir)c->dir, READ, false);
         if (EISERR(sibling)) {
                 result = ERROR(ERRCODE(sibling));
+        } else if ((enum dir)c->dir == LEFT) {
+                if (sibling != NULL && UNLIKELY(nr_nolock(sibling) <= rec_first(sibling))) { /* See next_separator(). */
+                        for (int i = 0; i < p->used; ++i) {
+                                p->rung[i].page.lm = READ;
+                        }
+                }
+                if (rec_is_split(r->page.node, s.idx, nr_nolock(r->page.node))) {
+                        sibling = neighbour(p, p->used, RIGHT, READ, false);
+                        if (EISERR(sibling)) {
+                                result = ERROR(ERRCODE(sibling));
+                        }
+                }
+        }
+        return path_lock(p) ?: result;
+}
+
+static int lookup_prep(struct path *p) { /* Only if the rest of a split record is not cached. */
+        struct rung *r      = &p->rung[p->used];
+        int          result = 0;
+        SLOT_DEFINE(s, r->page.node);
+        r->page.lm = READ;
+        if (LIKELY(leaf_search(r->page.node, p, &s) && rec_is_split(r->page.node, s.idx, nr_nolock(r->page.node)))) {
+                struct node *right = neighbour(p, p->used, RIGHT, READ, false);
+                if (EISERR(right)) {
+                        result = ERROR(ERRCODE(right));
+                }
+        } else { /* Not split any longer: start again, without locks. */
+                p->locked = false;
+                result = -ESTALE;
         }
         return path_lock(p) ?: result;
 }
@@ -4632,6 +5301,15 @@ static int lookup_complete(struct path *p, struct node *n) {
         SLOT_DEFINE(s, NULL);
         if (!leaf_search(n, p, &s)) {
                 return -ENOENT;
+        }
+        if (rec_is_split(n, s.idx, nr_nolock(n))) {
+                struct node *right = p->locked ? brother(&p->rung[p->used], RIGHT)->node : neighbour(p, p->used, RIGHT, NONE, true);
+                if (UNLIKELY(right == NULL || EISERR(right))) {
+                        ASSERT(!p->locked);
+                        p->locked = true;
+                        return 0;
+                }
+                return split_copy(p->rec, n, &s, right);
         }
         if (UNLIKELY(s.ext)) {
                 int32_t size = data_ref(s.rec.val).size;
@@ -4745,9 +5423,26 @@ static int delete_balance(struct path *p) {
 }
 
 static int delete_complete(struct path *p, struct node *n) {
-        int result = 0;
-        rec_delete(n, p->rung[p->used].pos, &p->rung[p->used].page.cap);
-        if (!keep(n)) {
+        struct rung *r      = &p->rung[p->used];
+        int          result = 0;
+        bool         split  = rec_is_split(n, r->pos, nr(n));
+        if (split) {
+                struct page *right = brother(r, RIGHT);
+                ASSERT(right->node != NULL && right->lm == WRITE && (split_flags(right->node) & SPLIT_HEAD));
+                if (nr(n) == 1 && nr(right->node) == 1) {
+                        /* Both leaves would become empty. Remove the right one and delete the record again. */
+                        leaf_merge(&r->page, right);
+                        result = delete_balance(p);
+                        ASSERT(r->flags & DELDEX);
+                        path_txadd(p);
+                        return result ?: JOINED;
+                }
+                rec_delete(right->node, 0, &right->cap);
+                split_set(right,    SPLIT_HEAD, false);
+                split_set(&r->page, SPLIT_TAIL, false);
+        }
+        rec_delete(n, r->pos, &r->page.cap);
+        if (!keep(n) || split) {
                 result = delete_balance(p);
         }
         if (UNLIKELY(p->dref.addr != 0)) {
@@ -4787,13 +5482,26 @@ static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid
         if (EISERR(sib)) {
                 return false;
         }
+        next_restore(p);
         if (!leaf_search(n, p, &s) && d == RIGHT) {
                 s.idx++;
         }
         *result = +1;
         start   = s.idx;
-        for (int32_t lim = NCALL(n, nr_nolock(n)); 0 <= s.idx && s.idx < lim; s.idx += d) {
+        for (int32_t low = rec_first(n), lim = NCALL(n, nr_nolock(n)); low <= s.idx && s.idx < lim; s.idx += d) {
                 NCALL(n, get_nolock(&s));
+                if (rec_is_split(n, s.idx, lim)) {
+                        if (!next_split(p, &s, d == RIGHT ? sib : neighbour(p, p->used, RIGHT, NONE, true), result)) {
+                                if (s.idx == start) {
+                                        return false;
+                                }
+                                *valid = false; /* Without a neighbour there is no rest: n has changed. */
+                                return true;
+                        } else if (*result <= 0) {
+                                break;
+                        }
+                        continue;
+                }
                 if (UNLIKELY(s.ext && !data_get(p, s.rec.val, false))) {
                         if (s.idx != start) { /* The next step starts with this record and loads the value. */
                                 p->load = 0;
@@ -4807,17 +5515,14 @@ static bool next_nolock(struct path *p, struct node *n, int *result, bool *valid
                 }
         }
         if (*result > 0 && sib != n) {
-                int32_t snr = sib != NULL ? NCALL(sib, nr_nolock(sib)) : 0;
-                if (snr > 0) { /* Only the only leaf can be empty. */
-                        s.node = sib;
-                        s.idx  = d == LEFT ? snr - 1 : 0;
-                        NCALL(sib, get_nolock(&s));
+                end = true;
+                if (sib != NULL && NCALL(sib, nr_nolock(sib)) > 0) { /* Only the only leaf can be empty. */
+                        *result = next_position(p, c, n, sib, &s);
                 } else {
-                        *result = 0;
-                        end     = true; /* As next_complete(): no record, so the cursor key stays. */
+                        *result = 0; /* As next_complete(): no record, so the cursor key stays. */
                 }
         }
-        if (*result >= 0 && !end && s.node == (*result > 0 ? sib : n)) {
+        if (*result >= 0 && !end) {
                 int32_t keylen = buf_len(s.rec.key);
                 if (LIKELY(keylen <= c->maxlen)) {
                         c->curkey.len = keylen;
@@ -4836,8 +5541,17 @@ static int next_complete(struct path *p, struct node *n) {
         int               result = +1;
         bool              stop   = false;
         SLOT_DEFINE(s, n);
-        for (s.idx = r->pos; 0 <= s.idx && s.idx < nr(n); s.idx += c->dir) {
+        next_restore(p);
+        for (s.idx = r->pos; rec_first(n) <= s.idx && s.idx < nr(n); s.idx += c->dir) {
                 NCALL(n, get(&s));
+                if (rec_is_split(n, s.idx, nr(n))) {
+                        if (!next_split(p, &s, brother(r, RIGHT)->node, &result)) {
+                                IMMANENTISE("No rest of a split record.");
+                        } else if (result <= 0) {
+                                break;
+                        }
+                        continue;
+                }
                 if (UNLIKELY(s.ext && !data_get_locked(p, s.rec.val))) { /* As next_nolock(). */
                         if (s.idx == r->pos) {
                                 return 0;
@@ -4857,13 +5571,11 @@ static int next_complete(struct path *p, struct node *n) {
         if (result > 0 && !stop) {
                 struct node *sibling = brother(r, (enum dir)c->dir)->node;
                 if (LIKELY(sibling != NULL && nr(sibling) > 0)) { /* Only the only leaf can be empty. */
-                        s.node = sibling;
-                        rec_get(&s, utmost(sibling, -c->dir)); /* Cute. */
+                        result = next_position(p, c, n, sibling, &s);
                 } else {
                         return 0;
                 }
-        }
-        if (result >= 0) {
+        } else if (result >= 0) {
                 int32_t keylen = buf_len(s.rec.key); /* Check that keys are monotone. */
                 EXPENSIVE_ASSERT(mcmp(c->curkey.addr, c->curkey.len, s.rec.key->addr, keylen) * c->dir < 0);
                 if (LIKELY(keylen <= c->maxlen)) {
@@ -4937,11 +5649,6 @@ static void touch(struct node *n) {
         kmod(&n->kelvin, bolt(n), 1);
         ++ci.touched;
 }
-
-enum {
-        DONE  = 1,
-        AGAIN = 2
-};
 
 static int traverse_complete(struct path *p, int result) {
         if (UNLIKELY(rcu_try(p, NULL))) {
@@ -5096,9 +5803,17 @@ static int traverse(struct path *p) {
                 }
                 path_add(p, n, flags);
                 if (is_leaf(n)) {
-                        if (p->opt == LOOKUP) {
+                        if (p->opt == LOOKUP && UNLIKELY(p->locked)) {
+                                result = PREPARE(p, lookup_prep(p)); /* Leaves RCU. */
+                                if (LIKELY(result == DONE)) {
+                                        result = COMPLETE(lookup_complete(p, n));
+                                        break;
+                                } else if (result < 0) {
+                                        break;
+                                }
+                        } else if (p->opt == LOOKUP) {
                                 result = COMPLETE(lookup_complete(p, n));
-                                if (UNLIKELY(!path_is_valid(p))) {
+                                if (UNLIKELY(!path_is_valid(p) || p->locked)) {
                                         path_reset(p);
                                 } else if (UNLIKELY(p->load != 0)) {
                                         result = data_load(p);
@@ -5298,7 +6013,31 @@ static int insert(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx) {
 }
 
 static int delete(struct t2_tree *t, struct t2_rec *r, struct t2_tx *tx) {
-        return traverse_result(t, r, tx, DELETE);
+        int result;
+        do {
+                result = traverse_result(t, r, tx, DELETE);
+        } while (UNLIKELY(result == JOINED));
+        return result;
+}
+
+static int next_after(struct t2_cursor *c) { /* Starts from the least key greater than ->curkey. */
+        struct t2_buf   val = {};
+        int32_t         len = buf_len(&c->curkey) + 1;
+        struct scratch *buf = glue_get(2 * len);
+        int             result;
+        if (LIKELY(buf != NULL)) {
+                struct t2_buf key = { .addr = buf->data,       .len = len };
+                struct t2_buf scr = { .addr = buf->data + len, .len = len };
+                struct t2_rec r   = { .key = &key, .val = &val, .scr = &scr, .vcb = (void *)c };
+                memcpy(key.addr, c->curkey.addr, len - 1);
+                buf->data[len - 1] = 0;
+                result = traverse_result(c->tree, &r, NULL, NEXT);
+                glue_put(buf);
+        } else {
+                result = ERROR(-ENOMEM);
+        }
+        c->after |= result < 0;
+        return result;
 }
 
 static int next(struct t2_cursor *c) {
@@ -5309,18 +6048,22 @@ static int next(struct t2_cursor *c) {
                 .scr = &c->scr,
                 .vcb = (void *)c /* Erm... */
         };
+        if (UNLIKELY(c->after)) {
+                return next_after(c);
+        }
         r.scr->len = buf_len(r.key);
         return traverse_result(c->tree, &r, NULL, NEXT);
 }
 
 /*
- * A split balances the node before it inserts, see shift(). The record has to be shorter than rec_max(), and its key with
- * a child address, than a quarter of an internal node. The formats have 16-bit lengths, see also HEAP_END.
+ * A split balances the node before it inserts, see shift() and cut_plan(). The key with a child address has to be shorter
+ * than a quarter of an internal node. The formats have 16-bit lengths, see also HEAP_END.
  */
 static bool rec_is_valid(struct t2_tree *t, const struct t2_rec *r) {
         int64_t vlen = UNLIKELY(rec_is_ext(t, r)) ? SOF(struct dref) : buf_len(r->val);
         return  buf_len(r->key) < UINT16_MAX && vlen <= UINT16_MAX &&
-                buf_len(r->key) + vlen < rec_max(t->ttype->ntype(t, 0)->shift) &&
+                buf_len(r->key) + min_64(vlen, SOF(struct dref)) < rec_max(t->ttype->ntype(t, 0)->shift) &&
+                buf_len(r->key) + vlen < rec_big(t->ttype->ntype(t, 0)->shift) &&
                 4 * ((int64_t)buf_len(r->key) + SOF(taddr_t)) < 1ll << t->ttype->ntype(t, 1)->shift;
 }
 
@@ -5355,6 +6098,7 @@ int t2_cursor_init(struct t2_cursor *c, struct t2_buf *key) {
         buf_copy(&c->curkey, key);
         c->maxlen = buf_len(&c->curkey);
         c->curkey.len = buf_len(key);
+        c->after  = false;
         return 0;
 }
 
@@ -8246,6 +8990,8 @@ static void counters_print(uint64_t flags) {
                 printf("delete.merge:        %10"PRId64"\n", GVAL(delete_merge));
                 printf("delete.cousin:       %10"PRId64"\n", GVAL(delete_cousin));
                 printf("delete.sepchg:       %10"PRId64"\n", GVAL(delete_sepchg));
+                printf("rec.cut:             %10"PRId64"\n", GVAL(rec_cut));
+                printf("rec.join:            %10"PRId64"\n", GVAL(rec_join));
                 printf("delete.split:        %10"PRId64"\n", GVAL(delete_split));
                 printf("delete.root:         %10"PRId64"\n", GVAL(delete_root));
                 printf("delete.prefix:       %10"PRId64"\n", GVAL(delete_prefix));
@@ -9423,9 +10169,10 @@ static bool simple_search(struct node *n, struct path *p, struct slot *out) {
         struct t2_rec  *rec   = p->rec;
         bool            found = false;
         struct sheader *sh    = simple_header(n);
-        int             l     = -1;
+        int             low   = rec_first(n) - 1; /* The rest of a split record is not searched. */
+        int             l     = low;
         int32_t         nr    = simple_nr(n);
-        int             delta = nr + 1;
+        int             delta = nr - low;
         void           *kaddr = rec->key->addr;
         int32_t         klen  = rec->key->len;
         int             cmp   = -1;
@@ -9441,13 +10188,13 @@ static bool simple_search(struct node *n, struct path *p, struct slot *out) {
                 plen = n->radix->prefix.len;
                 cmp = memcmp(n->radix->prefix.addr, kaddr, min_32(plen, klen)) ?: klen < plen ? +1 : 0;
                 if (UNLIKELY(cmp != 0)) {
-                        l = cmp > 0 ? -1 : nr - 1;
+                        l = cmp > 0 ? low : nr - 1;
                         goto here;
                 }
                 ch = LIKELY(klen > plen) ? ((uint8_t *)kaddr)[plen] : -1;
                 l     = n->radix->idx[ch].l;
                 delta = n->radix->idx[ch].delta;
-                if (UNLIKELY(l < 0)) {
+                if (UNLIKELY(l <= low)) {
                         goto here;
                 }
                 cmp = skeycmp(sh, l, plen, kaddr, klen, mask);
@@ -9457,7 +10204,7 @@ static bool simple_search(struct node *n, struct path *p, struct slot *out) {
                         found = true;
                         goto here;
                 }
-                l = max_32(min_32(nr - 1, l), -1);
+                l = max_32(min_32(nr - 1, l), low);
                 delta = min_32(delta, nr - l);
         }
         node_counters(n, p, &out->rec, simple_free(n), nr, l, delta);
@@ -9674,7 +10421,7 @@ static void simple_fini(struct node *n) {
 
 static void update_utmost(struct node *n, int32_t nr, int32_t idx) {
         if (LIKELY(n->radix != NULL)) {
-                n->radix->utmost |= (idx <= !is_leaf(n) || idx >= nr - 1); /* See radixmap_update(). */
+                n->radix->utmost |= (idx <= (is_leaf(n) ? rec_first(n) : 1) || idx >= nr - 1); /* See radixmap_update(). */
         }
 }
 
@@ -10435,7 +11182,8 @@ static int lkeycmp(struct node *n, struct ldir *d, int32_t idx, int32_t prefix, 
 static bool lazy_search(struct node *n, struct path *p, struct slot *out) {
         struct t2_rec  *rec   = p->rec;
         bool            found = false;
-        int             l     = -1;
+        int             low   = rec_first(n) - 1; /* The rest of a split record is not searched. */
+        int             l     = low;
         void           *kaddr = rec->key->addr;
         int32_t         klen  = rec->key->len;
         int             cmp   = -1;
@@ -10450,7 +11198,7 @@ static bool lazy_search(struct node *n, struct path *p, struct slot *out) {
         rcu_lock();
         d = LDIR(n);
         nr = d->nr;
-        delta = nr + 1;
+        delta = nr - low;
         if (UNLIKELY(nr == 0)) {
                 goto here;
         } else if (LIKELY(n->radix != NULL && n->radix->prefix.len != -1)) {
@@ -10458,13 +11206,13 @@ static bool lazy_search(struct node *n, struct path *p, struct slot *out) {
                 plen = n->radix->prefix.len;
                 cmp = memcmp(n->radix->prefix.addr, kaddr, min_32(plen, klen)) ?: klen < plen ? +1 : 0;
                 if (UNLIKELY(cmp != 0)) {
-                        l = cmp > 0 ? -1 : nr - 1;
+                        l = cmp > 0 ? low : nr - 1;
                         goto here;
                 }
                 ch = LIKELY(klen > plen) ? ((uint8_t *)kaddr)[plen] : -1;
                 l     = n->radix->idx[ch].l;
                 delta = n->radix->idx[ch].delta;
-                if (UNLIKELY(l < 0)) {
+                if (UNLIKELY(l <= low)) {
                         goto here;
                 }
                 cmp = lkeycmp(n, d, l, plen, kaddr, klen, mask);
@@ -10474,7 +11222,7 @@ static bool lazy_search(struct node *n, struct path *p, struct slot *out) {
                         found = true;
                         goto here;
                 }
-                l = max_32(min_32(nr - 1, l), -1);
+                l = max_32(min_32(nr - 1, l), low);
                 delta = min_32(delta, nr - l);
         }
         node_counters(n, p, &out->rec, lazy_free(n), nr, l, delta);
@@ -11157,14 +11905,15 @@ static struct heads *heads_get(struct node *n, int32_t plen, const void *key, in
 static bool odir_search(struct node *n, struct path *p, struct slot *out) {
         struct t2_rec  *rec   = p->rec;
         bool            found = false;
-        int             l     = -1;
+        int             low   = rec_first(n) - 1; /* The rest of a split record is not searched. */
+        int             l     = low;
         void           *kaddr = rec->key->addr;
         int32_t         klen  = rec->key->len;
         int             cmp   = -1;
         uint32_t        mask  = nsize(n) - 1;
         int32_t         plen  = 0;
         int32_t         nr    = onr(n);
-        int             delta = nr + 1;
+        int             delta = nr - low;
         struct heads   *hb;
         uint64_t        head  = 0;
         int32_t         span;
@@ -11177,13 +11926,13 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                 plen = n->radix->prefix.len;
                 cmp = memcmp(n->radix->prefix.addr, kaddr, min_32(plen, klen)) ?: klen < plen ? +1 : 0;
                 if (UNLIKELY(cmp != 0)) {
-                        l = cmp > 0 ? -1 : nr - 1;
+                        l = cmp > 0 ? low : nr - 1;
                         goto here;
                 }
                 ch = LIKELY(klen > plen) ? ((uint8_t *)kaddr)[plen] : -1;
                 l     = n->radix->idx[ch].l;
                 delta = n->radix->idx[ch].delta;
-                if (UNLIKELY(l < 0)) {
+                if (UNLIKELY(l <= low)) {
                         goto here;
                 }
                 hb = heads_get(n, plen, kaddr, klen, &head);
@@ -11194,7 +11943,7 @@ static bool odir_search(struct node *n, struct path *p, struct slot *out) {
                         found = true;
                         goto here;
                 }
-                l = max_32(min_32(nr - 1, l), -1);
+                l = max_32(min_32(nr - 1, l), low);
                 delta = min_32(delta, nr - l);
         } else {
                 hb = heads_get(n, 0, kaddr, klen, &head);
@@ -12096,7 +12845,8 @@ static int hkeycmph(struct node *n, int32_t top, const struct heads *hb, int32_t
 static bool heap_search(struct node *n, struct path *p, struct slot *out) {
         struct t2_rec  *rec   = p->rec;
         bool            found = false;
-        int             l     = -1;
+        int             low   = rec_first(n) - 1; /* The rest of a split record is not searched. */
+        int             l     = low;
         void           *kaddr = rec->key->addr;
         int32_t         klen  = rec->key->len;
         int             cmp   = -1;
@@ -12104,7 +12854,7 @@ static bool heap_search(struct node *n, struct path *p, struct slot *out) {
         int32_t         plen  = 0;
         int32_t         nr    = hnr(n);
         int32_t         top   = htop(n);
-        int             delta = nr + 1;
+        int             delta = nr - low;
         struct heads   *hb;
         uint64_t        head  = 0;
         int32_t         span;
@@ -12117,13 +12867,13 @@ static bool heap_search(struct node *n, struct path *p, struct slot *out) {
                 plen = n->radix->prefix.len;
                 cmp = memcmp(n->radix->prefix.addr, kaddr, min_32(plen, klen)) ?: klen < plen ? +1 : 0;
                 if (UNLIKELY(cmp != 0)) {
-                        l = cmp > 0 ? -1 : nr - 1;
+                        l = cmp > 0 ? low : nr - 1;
                         goto here;
                 }
                 ch = LIKELY(klen > plen) ? ((uint8_t *)kaddr)[plen] : -1;
                 l     = n->radix->idx[ch].l;
                 delta = n->radix->idx[ch].delta;
-                if (UNLIKELY(l < 0)) {
+                if (UNLIKELY(l <= low)) {
                         goto here;
                 }
                 hb = heads_get(n, plen, kaddr, klen, &head);
@@ -12134,7 +12884,7 @@ static bool heap_search(struct node *n, struct path *p, struct slot *out) {
                         found = true;
                         goto here;
                 }
-                l = max_32(min_32(nr - 1, l), -1);
+                l = max_32(min_32(nr - 1, l), low);
                 delta = min_32(delta, nr - l);
         } else {
                 hb = heads_get(n, 0, kaddr, klen, &head);
@@ -17029,6 +17779,12 @@ static void delete_ut() {
         }                                                       \
 })
 
+static struct { /* The last record of the previous leaf. */
+        bool    tail;
+        int32_t len;
+        uint8_t key[1 << 14];
+} tree_check_last;
+
 static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const struct t2_buf *lo, const struct t2_buf *hi, bool only) {
         struct node  *n   = get(mod, addr);
         int64_t       cnt = 0;
@@ -17051,7 +17807,9 @@ static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const stru
                 TREE_CHECK(n, i == 0 || buf_cmp(&prev, &key) < 0);
                 TREE_CHECK(n, i > 0 || is_leaf(n) || buf_len(&key) == 0);
                 TREE_CHECK(n, hb == NULL || (i < hb->cap && hb->h[i] == heads_head(hb, key.addr, key.len)));
-                if (i > 0 || is_leaf(n)) {
+                if (is_leaf(n) && i < rec_first(n)) {
+                        TREE_CHECK(n, buf_len(&key) == 0 && buf_len(s.rec.val) > 0 && !s.ext);
+                } else if (i > 0 || is_leaf(n)) {
                         TREE_CHECK(n, lo == NULL || buf_cmp(lo, &key) <= 0);
                         TREE_CHECK(n, hi == NULL || buf_cmp(&key, hi) < 0);
                 }
@@ -17074,14 +17832,34 @@ static int64_t tree_check_node(struct t2 *mod, taddr_t addr, int lev, const stru
                 prev = key;
         }
         if (is_leaf(n)) {
-                cnt = nr(n);
+                TREE_CHECK(n, tree_check_last.tail == !!(split_flags(n) & SPLIT_HEAD));
+                if (tree_check_last.tail) { /* The separator is the split key and a zero byte. */
+                        TREE_CHECK(n, lo != NULL && buf_len(lo) == tree_check_last.len + 1 &&
+                                   memcmp(lo->addr, tree_check_last.key, tree_check_last.len) == 0 &&
+                                   ((uint8_t *)lo->addr)[tree_check_last.len] == 0);
+                }
+                cnt = nr(n) - rec_first(n);
+                tree_check_last.tail = split_flags(n) & SPLIT_TAIL;
+                if (tree_check_last.tail) {
+                        TREE_CHECK(n, cnt > 0);
+                        rec_get(&s, nr(n) - 1);
+                        ASSERT(!s.ext && buf_len(s.rec.key) <= SOF(tree_check_last.key));
+                        tree_check_last.len = buf_len(s.rec.key);
+                        memcpy(tree_check_last.key, s.rec.key->addr, tree_check_last.len);
+                }
+        } else {
+                TREE_CHECK(n, split_flags(n) == 0);
         }
         put(n);
         return cnt;
 }
 
 static int64_t tree_check(struct t2_tree *t) {
-        return tree_check_node(t->ttype->mod, t->root, -1, NULL, NULL, true);
+        int64_t cnt;
+        tree_check_last.tail = false;
+        cnt = tree_check_node(t->ttype->mod, t->root, -1, NULL, NULL, true);
+        ASSERT(!tree_check_last.tail);
+        return cnt;
 }
 
 /*
@@ -18395,6 +19173,7 @@ enum {
         DU_SMALL   = 100,    /* Mostly inline. */
         DU_MAX     = 200000,
         DU_CSHIFT  = 15,     /* Few large nodes: evict them. */
+        DU_SPLIT   = 12,
         DU_THREADS = 8,
         DU_MT_OPS  = 1000
 };
@@ -18407,11 +19186,27 @@ static struct du {
         int64_t         nr;
         int64_t         prev;
         bool            exact;
+        bool            split; /* Test records split between leaves. */
 } du;
 
 static int32_t du_size(uint64_t version) {
         uint64_t h = ht_hash64(version);
+        if (du.split) { /* Mostly large inline. */
+                return SOF(version) + (h >> 8) % (h % 8 == 0 ? DU_SMALL : h % 8 == 1 ? 3 << DU_SPLIT : rec_big(DU_SPLIT) - 2 * SOF(version));
+        }
         return SOF(version) + (h >> 8) % (h % 3 == 0 ? DU_SMALL : h % 3 == 1 ? DU_MAX / 50 : DU_MAX);
+}
+
+/* Split: 4 keys that differ only in the number of zero bytes at the end, as do a split key and the separator after it. */
+static int32_t du_key(uint64_t id, uint64_t *key) {
+        *key = du.split ? htobe32(id >> 2) : htobe64(id);
+        return du.split ? 4 + (id & 3) : SOF(*key);
+}
+
+static uint64_t du_id(const struct t2_buf *key) {
+        uint64_t id = 0;
+        memcpy(&id, key->addr, buf_len(key));
+        return du.split ? ((uint64_t)be32toh((uint32_t)id) << 2) + buf_len(key) - 4 : be64toh(id);
 }
 
 static uint8_t du_byte(uint64_t version, int32_t i) {
@@ -18447,10 +19242,10 @@ static void du_vcb(struct t2_buf *val, void *arg) {
 }
 
 static int du_lookup(uint64_t id, uint8_t *area, int32_t size, struct t2_buf *val) {
-        uint64_t      key = htobe64(id);
+        uint64_t      key;
         uint64_t      scr;
-        struct t2_buf kb  = BUF_VAL(key);
-        struct t2_buf sb  = BUF_VAL(scr);
+        struct t2_buf kb  = { .addr = &key, .len = du_key(id, &key) };
+        struct t2_buf sb  = { .addr = &scr, .len = kb.len };
         struct t2_rec rec = { .key = &kb, .scr = &sb, .val = val };
         int           result;
         *val = (struct t2_buf) { .addr = area, .len = size };
@@ -18471,16 +19266,18 @@ static int du_lookup(uint64_t id, uint8_t *area, int32_t size, struct t2_buf *va
 }
 
 static int du_insert(uint64_t id, uint8_t *area, uint64_t version, struct t2_tx *tx) {
-        uint64_t key  = htobe64(id);
+        uint64_t key;
         uint64_t scr;
+        int32_t  klen = du_key(id, &key);
         int32_t  size = du_fill(area, version);
-        return WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, SOF(key), area, size, tx));
+        return WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, klen, area, size, tx));
 }
 
 static int du_delete(uint64_t id, struct t2_tx *tx) {
-        uint64_t key = htobe64(id);
+        uint64_t key;
         uint64_t scr;
-        return WITH_TX(du.mod, tx, t2_delete_ptr(du.t, &key, &scr, SOF(key), tx));
+        int32_t  klen = du_key(id, &key);
+        return WITH_TX(du.mod, tx, t2_delete_ptr(du.t, &key, &scr, klen, tx));
 }
 
 static int du_next(struct t2_cursor *c, const struct t2_rec *rec, int32_t round, int32_t idx) {
@@ -18488,11 +19285,9 @@ static int du_next(struct t2_cursor *c, const struct t2_rec *rec, int32_t round,
         if (buf_len(rec->key) == 0) { /* Inserted by t2_tree_create(). */
                 return +1;
         }
-        ASSERT(buf_len(rec->key) == SOF(id));
         if (du.exact) { /* Otherwise, the record can be inconsistent, until the round is known to be valid. */
                 ASSERT(round == 0);
-                memcpy(&id, rec->key->addr, sizeof id);
-                id = be64toh(id);
+                id = du_id(rec->key);
                 ASSERT(id < DU_KEYS && du.version[id] == du_check_val(rec->val));
                 ASSERT(du.nr == 0 || (c->dir == T2_MORE ? du.prev < (int64_t)id : du.prev > (int64_t)id));
                 du.prev = id;
@@ -18509,6 +19304,10 @@ static int du_scan(enum t2_dir dir) {
         struct t2_cursor_op op    = { .next = &du_next };
         struct t2_cursor    c     = { .dir = dir, .curkey = BUF_VAL(cur), .scr = BUF_VAL(scr), .tree = du.t, .op = &op };
         int                 result;
+        if (du.split) {
+                kb.len = dir == T2_MORE ? 4 : 7; /* The longest key: a cursor has no room for a byte more. */
+                c.curkey.len = c.scr.len = 7;
+        }
         if (du.exact) {
                 du.nr = 0;
         }
@@ -18601,16 +19400,20 @@ static void *du_thread(void *arg) {
         return NULL;
 }
 
-static void data_ut_with(struct t2_te *(*te)(bool make)) {
+static void data_ut_with(struct t2_te *(*te)(bool make), bool split) {
         uint8_t        *area = SAFE_ALLOC(mem_alloc((1 << (TADDR_MIN_SHIFT + TADDR_SIZE_MASK)) + 1));
         struct t2_tx   *tx   = NULL;
         struct plan_ut  gap  = { .rate = 2 };
         struct t2_tree *other;
         pthread_t       tid[DU_THREADS];
         uint32_t        id;
+        int             shift = ntype.shift;
         ASSERT(area != NULL);
         utest("init");
-        du     = (struct du) { .exact = true };
+        du     = (struct du) { .exact = true, .split = split };
+        if (split) {
+                ntype.shift = DU_SPLIT;
+        }
         du.mod = T2_INIT(ut_storage, te != NULL ? (*te)(true) : NULL, HT_SHIFT, DU_CSHIFT, ttypes, ntypes);
         if (te != NULL) {
                 tx = t2_tx_make(du.mod);
@@ -18621,16 +19424,17 @@ static void data_ut_with(struct t2_te *(*te)(bool make)) {
         ASSERT(EISOK(other));
         utest("limit");
         {
-                uint64_t      key  = 0;
+                uint64_t      key;
                 uint64_t      scr;
+                int32_t       klen = du_key(0, &key);
                 int32_t       vmax = du.mod->vmax;
                 ASSERT(vmax > DU_MAX);
-                ASSERT(WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, SOF(key), area, vmax + 1, tx)) == -E2BIG);
+                ASSERT(WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, klen, area, vmax + 1, tx)) == -E2BIG);
                 eclear();
                 memset(area, '#', vmax);
-                ASSERT(WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, SOF(key), area, vmax, tx)) == 0);
+                ASSERT(WITH_TX(du.mod, tx, t2_insert_ptr(du.t, &key, &scr, klen, area, vmax, tx)) == 0);
                 memset(area, 0, vmax);
-                ASSERT(t2_lookup_ptr(du.t, &key, &scr, SOF(key), area, vmax) == 0 && FORALL(i, vmax, area[i] == '#'));
+                ASSERT(t2_lookup_ptr(du.t, &key, &scr, klen, area, vmax) == 0 && FORALL(i, vmax, area[i] == '#'));
                 ASSERT(du_delete(0, tx) == 0);
         }
         utest("ops");
@@ -18670,6 +19474,7 @@ static void data_ut_with(struct t2_te *(*te)(bool make)) {
         utest("fini");
         t2_tree_close(du.t);
         t2_fini(du.mod);
+        ntype.shift = shift;
         mem_free(area);
         utestdone();
 }
@@ -18678,7 +19483,17 @@ static void data_ut() {
         if (!usuite("data")) {
                 return;
         }
-        data_ut_with(NULL);
+        data_ut_with(NULL, false);
+}
+
+static void split_ut() {
+        if (!usuite("split")) {
+                return;
+        }
+        data_ut_with(NULL, true);
+#if COUNTERS
+        ASSERT(GVAL(rec_cut) > 0 && GVAL(rec_join) > 0);
+#endif
 }
 
 enum { POOL_UT_SHIFT = 14 };
@@ -19896,7 +20711,8 @@ static void data_tx_ut() {
         if (!usuite("data-tx")) {
                 return;
         }
-        data_ut_with(&data_ut_te);
+        data_ut_with(&data_ut_te, false);
+        data_ut_with(&data_ut_te, true);
 }
 
 static void ut_with_tx(void (*ut)(struct t2 *, struct t2_tx *), const char *label) {
@@ -21248,6 +22064,7 @@ static void ut() {
         error_ut();
         plan_ut();
         data_ut();
+        split_ut();
         retire_ut();
         pool_ut();
         oom_ut();

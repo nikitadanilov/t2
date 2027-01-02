@@ -265,6 +265,7 @@ struct t2_cursor {
         struct t2_cursor_op *op;
         int32_t              maxlen;
         void                *cached[T2_CURSOR_CACHED]; /* Zero before t2_cursor_init(), see t2_cursor_fini(). */
+        bool                 after;  /* Internal: the next step starts immediately after ->curkey. */
 };
 
 enum t2_node_type_flags {
