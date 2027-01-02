@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# Copyright 2023--2026 Nikita Danilov <danilov@gmail.com>
+# See https://github.com/nikitadanilov/t2/blob/master/LICENCE for licencing information.
+#
 # Compares t2 and rocksdb on the standard workloads of YCSB. Build first: ./build -f -y -B rocksdb
 #
 # For each round and store, prints the phase, operations per second while the clients run, the same with the time that it
